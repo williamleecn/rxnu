@@ -9,10 +9,10 @@
 //! `EPERM`, and `EFAULT` edge-case semantics.
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -38,13 +38,15 @@ pub const TIMEVAL_USEC_LIMIT: i64 = 1_000_000;
 const PROC_ITIMER_SHARDS: usize = 16;
 
 #[repr(align(64))]
-struct ProcItimerShard(IrqSpinLock<BTreeMap<(u32, i32), [i64; 4]>>);
+struct ProcItimerShard(IrqRwLock<BTreeMap<(u32, i32), [i64; 4]>>);
 
 impl ProcItimerShard {
     const fn new() -> Self {
-        Self(IrqSpinLock::new(BTreeMap::new()))
+        Self(IrqRwLock::new(BTreeMap::new()))
     }
 }
+
+static ACTIVE_PROC_ITIMERS: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 const fn itimer_splitmix64(mut x: u64) -> u64 {
@@ -80,6 +82,25 @@ static PROC_ITIMERS: [ProcItimerShard; PROC_ITIMER_SHARDS] = [
     ProcItimerShard::new(),
     ProcItimerShard::new(),
 ];
+
+/// Returns the number of currently armed per-process interval timers.
+#[inline]
+pub fn active_proc_itimer_count() -> usize {
+    ACTIVE_PROC_ITIMERS.load(Ordering::Acquire)
+}
+
+/// Removes all armed interval timers belonging to `pid` (0-lock fast-path when none active).
+pub fn clear_proc_itimers(pid: u32) {
+    if ACTIVE_PROC_ITIMERS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for which in [ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF] {
+        let shard = itimer_shard_idx(pid, which);
+        if PROC_ITIMERS[shard].0.write().remove(&(pid, which)).is_some() {
+            ACTIVE_PROC_ITIMERS.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
 
 /// Validates a Darwin `itimer` `which` selector (`ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`).
 #[inline]
@@ -127,13 +148,17 @@ pub fn handle_sys_getitimer_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdR
     let which = frame.arg0_rdi as i32;
     let out_va = frame.arg1_rsi;
     validate_itimer_which(which)?;
-    let shard = itimer_shard_idx(proc.pid, which);
-    let vals = PROC_ITIMERS[shard]
-        .0
-        .lock()
-        .get(&(proc.pid, which))
-        .copied()
-        .unwrap_or([0; 4]);
+    let vals = if ACTIVE_PROC_ITIMERS.load(Ordering::Acquire) == 0 {
+        [0; 4]
+    } else {
+        let shard = itimer_shard_idx(proc.pid, which);
+        PROC_ITIMERS[shard]
+            .0
+            .read()
+            .get(&(proc.pid, which))
+            .copied()
+            .unwrap_or([0; 4])
+    };
     if out_va != 0 {
         let out = encode_itimerval(vals);
         proc.task
@@ -164,18 +189,28 @@ pub fn handle_sys_setitimer_p67(proc: &BsdProcess, frame: &SyscallFrame) -> BsdR
         None
     };
 
-    let prev = {
+    let prev = if let Some(vals) = new_vals {
         let shard = itimer_shard_idx(proc.pid, which);
-        let mut table = PROC_ITIMERS[shard].0.lock();
+        let mut table = PROC_ITIMERS[shard].0.write();
         let prev = table.get(&(proc.pid, which)).copied().unwrap_or([0; 4]);
-        if let Some(vals) = new_vals {
-            if vals == [0; 4] {
-                table.remove(&(proc.pid, which));
-            } else {
-                table.insert((proc.pid, which), vals);
+        if vals == [0; 4] {
+            if table.remove(&(proc.pid, which)).is_some() {
+                ACTIVE_PROC_ITIMERS.fetch_sub(1, Ordering::Release);
             }
+        } else if table.insert((proc.pid, which), vals).is_none() {
+            ACTIVE_PROC_ITIMERS.fetch_add(1, Ordering::Release);
         }
         prev
+    } else if ACTIVE_PROC_ITIMERS.load(Ordering::Acquire) == 0 {
+        [0; 4]
+    } else {
+        let shard = itimer_shard_idx(proc.pid, which);
+        PROC_ITIMERS[shard]
+            .0
+            .read()
+            .get(&(proc.pid, which))
+            .copied()
+            .unwrap_or([0; 4])
     };
 
     if ovalue_va != 0 {

@@ -157,3 +157,129 @@ pub fn handle_sys_pipe_p73(proc: &BsdProcess) -> BsdResult<(i32, i32)> {
     }
     Ok((rfd, wfd))
 }
+
+/// Darwin `<sys/socket.h>` (`xnu-12377.121.6/bsd/sys/socket.h`) MAC socket label options.
+pub const SO_LABEL_DARWIN: i32 = 0x1010;
+pub const SO_PEERLABEL_DARWIN: i32 = 0x1011;
+
+const SOCKET_LABEL_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct SocketLabelShard(rxnu_hal::sync::IrqRwLock<alloc::collections::BTreeMap<u32, alloc::string::String>>);
+
+impl SocketLabelShard {
+    const fn new() -> Self {
+        Self(rxnu_hal::sync::IrqRwLock::new(alloc::collections::BTreeMap::new()))
+    }
+}
+
+static SOCKET_LABEL_ACTIVE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+static SOCKET_LABEL_MAP: [SocketLabelShard; SOCKET_LABEL_SHARDS] = [
+    SocketLabelShard::new(), SocketLabelShard::new(),
+    SocketLabelShard::new(), SocketLabelShard::new(),
+    SocketLabelShard::new(), SocketLabelShard::new(),
+    SocketLabelShard::new(), SocketLabelShard::new(),
+    SocketLabelShard::new(), SocketLabelShard::new(),
+    SocketLabelShard::new(), SocketLabelShard::new(),
+    SocketLabelShard::new(), SocketLabelShard::new(),
+    SocketLabelShard::new(), SocketLabelShard::new(),
+];
+
+#[inline]
+fn socket_label_shard_idx(sid: u32) -> usize {
+    let mut h = (sid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    (h as usize) & (SOCKET_LABEL_SHARDS - 1)
+}
+
+/// Looks up the per-socket MAC label override for `sid`, falling back to `fallback_pid`'s label
+/// from `MacLabelSubsystem` (0-lock fast-path when no overrides are active).
+#[inline]
+pub fn lookup_socket_mac_label(
+    proc: &BsdProcess,
+    sid: u32,
+    fallback_pid: u32,
+) -> alloc::string::String {
+    if SOCKET_LABEL_ACTIVE.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        if let Some(lbl) = SOCKET_LABEL_MAP[socket_label_shard_idx(sid)]
+            .0
+            .read()
+            .get(&sid)
+            .cloned()
+        {
+            return lbl;
+        }
+    }
+    proc.vfs.mac_label.lookup_proc_label(fallback_pid)
+}
+
+/// Handles `setsockopt(fd, SOL_SOCKET, SO_LABEL | SO_PEERLABEL, optval, optlen)`.
+pub fn handle_so_label_setsockopt(
+    proc: &Arc<BsdProcess>,
+    sid: u32,
+    optname: i32,
+    optval_va: u64,
+    optlen: usize,
+) -> BsdResult<i64> {
+    if optname == SO_PEERLABEL_DARWIN {
+        return Err(Errno::Enoprotoopt);
+    }
+    if optval_va == 0 {
+        return Err(Errno::Efault);
+    }
+    if optlen == 0 {
+        return Err(Errno::Einval);
+    }
+    let read_len = optlen.min(crate::mac_label::MAC_MAX_LABEL_LEN + 1);
+    let raw = proc
+        .task
+        .vm
+        .lock()
+        .read_user_bytes(optval_va, read_len)
+        .map_err(Errno::from_kern_return)?;
+    let nul_pos = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let label_str = core::str::from_utf8(&raw[..nul_pos]).map_err(|_| Errno::Einval)?;
+    if !crate::mac_label::is_valid_mac_label(label_str) {
+        return Err(Errno::Einval);
+    }
+    let owned = alloc::string::String::from(label_str);
+    let mut guard = SOCKET_LABEL_MAP[socket_label_shard_idx(sid)].0.write();
+    if guard.insert(sid, owned).is_none() {
+        SOCKET_LABEL_ACTIVE.fetch_add(1, core::sync::atomic::Ordering::Release);
+    }
+    Ok(0)
+}
+
+/// Handles `getsockopt(fd, SOL_SOCKET, SO_LABEL | SO_PEERLABEL, optval, optlenp)`.
+pub fn handle_so_label_getsockopt(
+    proc: &Arc<BsdProcess>,
+    sid: u32,
+    optname: i32,
+    optval_va: u64,
+    optlen_va: u64,
+) -> BsdResult<i64> {
+    let label = if optname == SO_PEERLABEL_DARWIN {
+        let peer_sid = proc
+            .vfs
+            .net_stack
+            .connected_peer_socket_id(sid)
+            .ok_or(Errno::Enotconn)?;
+        let peer_pid = proc
+            .vfs
+            .net_stack
+            .get_socket_peer_cred(sid)
+            .map(|c| c.pid)
+            .unwrap_or(proc.pid);
+        lookup_socket_mac_label(proc, peer_sid, peer_pid)
+    } else {
+        lookup_socket_mac_label(proc, sid, proc.pid)
+    };
+    let mut bytes = label.into_bytes();
+    bytes.push(0);
+    crate::connectx::ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &bytes)?;
+    Ok(0)
+}

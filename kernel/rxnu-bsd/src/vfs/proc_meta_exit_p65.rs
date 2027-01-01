@@ -88,6 +88,8 @@ impl RamFs {
         self.phase41.on_process_exit(pid);
         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.on_process_exit(pid);
         crate::macos_cli_clang_git::drop_shared_file_mmaps_for_pid(pid);
+        crate::syscall::rlimit_rusage_p66::cleanup_darwin_nonui(pid);
+        crate::syscall::timer_cred_pgrp_p67::clear_proc_itimers(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

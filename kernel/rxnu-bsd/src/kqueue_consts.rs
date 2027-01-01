@@ -70,6 +70,10 @@ pub const EV_EOF: u16 = 0x8000;
 
 pub const NOTE_TRIGGER: u32 = 0x0100_0000;
 
+// `EVFILT_READ` / `EVFILT_WRITE` & `EVFILT_EXCEPT` fflags (`xnu/bsd/sys/event.h:234-237`)
+pub const NOTE_LOWAT: u32 = 0x0000_0001;
+pub const NOTE_OOB: u32 = 0x0000_0002;
+
 // `EVFILT_PROC` fflags (`xnu/bsd/sys/event.h`)
 pub const NOTE_EXIT: u32 = 0x8000_0000;
 pub const NOTE_FORK: u32 = 0x4000_0000;
@@ -78,12 +82,22 @@ pub const NOTE_REAP: u32 = 0x1000_0000;
 pub const NOTE_SIGNAL: u32 = 0x0800_0000;
 pub const NOTE_EXITSTATUS: u32 = 0x0400_0000;
 pub const NOTE_EXIT_DETAIL: u32 = 0x0200_0000;
+pub const NOTE_EXIT_DETAIL_MASK: u32 = 0x0007_0000;
+pub const NOTE_EXIT_DECRYPTFAIL: u32 = 0x0001_0000;
 pub const NOTE_EXIT_MEMORY: u32 = 0x0002_0000;
 pub const NOTE_EXIT_CSERROR: u32 = 0x0004_0000;
 pub const NOTE_EXIT_REPARENTED: u32 = 0x0008_0000;
 pub const NOTE_TRACK: u32 = 0x0000_0001;
 pub const NOTE_TRACKERR: u32 = 0x0000_0002;
 pub const NOTE_CHILD: u32 = 0x0000_0004;
+
+// `EVFILT_VM` (`-12`) fflags (`xnu/bsd/sys/event.h:298-301`)
+pub const NOTE_VM_PRESSURE: u32 = 0x8000_0000;
+pub const NOTE_VM_PRESSURE_TERMINATE: u32 = 0x4000_0000;
+pub const NOTE_VM_PRESSURE_SUDDEN_TERMINATE: u32 = 0x2000_0000;
+pub const NOTE_VM_ERROR: u32 = 0x1000_0000;
+pub const NOTE_VM_ALL_MASK: u32 =
+    NOTE_VM_PRESSURE | NOTE_VM_PRESSURE_TERMINATE | NOTE_VM_PRESSURE_SUDDEN_TERMINATE | NOTE_VM_ERROR;
 
 // `EVFILT_TIMER` unit & mode fflags (`xnu/bsd/sys/event.h:310-326`)
 pub const NOTE_SECONDS: u32 = 0x0000_0001;
@@ -256,6 +270,298 @@ impl KeventQosWire {
         out.extend_from_slice(&self.data.to_le_bytes());
         for &e in &self.ext {
             out.extend_from_slice(&e.to_le_bytes());
+        }
+    }
+}
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqSpinLock;
+
+pub(crate) const VM_NOTE_BITS: [u32; 4] = [
+    NOTE_VM_PRESSURE,
+    NOTE_VM_PRESSURE_TERMINATE,
+    NOTE_VM_PRESSURE_SUDDEN_TERMINATE,
+    NOTE_VM_ERROR,
+];
+static ACTIVE_VM_KNOTES: AtomicUsize = AtomicUsize::new(0);
+static VM_PRESSURE_SEQ: [AtomicU64; 4] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+#[inline]
+pub fn active_vm_knote_count() -> usize { ACTIVE_VM_KNOTES.load(Ordering::Acquire) }
+
+#[inline]
+pub(crate) fn snap_vm_seq() -> [u64; 4] {
+    [
+        VM_PRESSURE_SEQ[0].load(Ordering::Acquire),
+        VM_PRESSURE_SEQ[1].load(Ordering::Acquire),
+        VM_PRESSURE_SEQ[2].load(Ordering::Acquire),
+        VM_PRESSURE_SEQ[3].load(Ordering::Acquire),
+    ]
+}
+
+/// Lock-free global VM pressure / sudden-termination / error notifier (`EVFILT_VM`).
+/// Performs zero lock acquisitions when `ACTIVE_VM_KNOTES == 0`.
+pub fn trigger_vm_pressure_event(vm_fflags: u32) {
+    let masked = vm_fflags & NOTE_VM_ALL_MASK;
+    if masked == 0 || ACTIVE_VM_KNOTES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for (i, &bit) in VM_NOTE_BITS.iter().enumerate() {
+        if (masked & bit) != 0 {
+            VM_PRESSURE_SEQ[i].fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LowatRule {
+    pub ident: u64, pub filter: i16, pub flags: u16, pub qos: i32, pub udata: u64,
+    pub watch_fflags: u32, pub lowat: i64, pub enabled: bool, pub vnode_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VmKnote {
+    pub ident: u64, pub flags: u16, pub qos: i32, pub udata: u64,
+    pub watch_fflags: u32, pub pending_fflags: u32, pub enabled: bool, pub last_seen_seq: [u64; 4],
+}
+
+pub(crate) struct LowatVmState {
+    pub lowat_rules: IrqSpinLock<BTreeMap<(i16, u64, u64), LowatRule>>,
+    pub lowat_count: AtomicUsize,
+    pub vm_knotes: IrqSpinLock<BTreeMap<(u64, u64), VmKnote>>,
+    pub vm_count: AtomicUsize,
+}
+
+impl Drop for LowatVmState {
+    fn drop(&mut self) {
+        let prev = self.vm_count.swap(0, Ordering::AcqRel);
+        if prev != 0 { ACTIVE_VM_KNOTES.fetch_sub(prev, Ordering::AcqRel); }
+    }
+}
+
+impl LowatVmState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            lowat_rules: IrqSpinLock::new(BTreeMap::new()),
+            lowat_count: AtomicUsize::new(0),
+            vm_knotes: IrqSpinLock::new(BTreeMap::new()),
+            vm_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_vm_count(&self, new_len: usize) {
+        let old = self.vm_count.swap(new_len, Ordering::AcqRel);
+        if new_len > old { ACTIVE_VM_KNOTES.fetch_add(new_len - old, Ordering::AcqRel); }
+        else if old > new_len { ACTIVE_VM_KNOTES.fetch_sub(old - new_len, Ordering::AcqRel); }
+    }
+
+    pub(crate) fn remove_fd(&self, target_ident: u64) {
+        if self.lowat_count.load(Ordering::Acquire) != 0 {
+            let mut lr = self.lowat_rules.lock();
+            lr.retain(|&(_, ident, _), _| ident != target_ident);
+            self.lowat_count.store(lr.len(), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn notify_vm_pressure(&self, vm_fflags: u32) -> bool {
+        let masked = vm_fflags & NOTE_VM_ALL_MASK;
+        if masked == 0 || self.vm_count.load(Ordering::Acquire) == 0 { return false; }
+        let mut g = self.vm_knotes.lock();
+        let mut hit = false;
+        for kn in g.values_mut() {
+            let matched = kn.watch_fflags & masked;
+            if kn.enabled && matched != 0 { kn.pending_fflags |= matched; hit = true; }
+        }
+        hit
+    }
+
+    #[inline]
+    fn key_for(ch: &KeventQosWire) -> (i16, u64, u64) {
+        (ch.filter, ch.ident, if (ch.flags & EV_UDATA_SPECIFIC) != 0 { ch.udata } else { 0 })
+    }
+
+    #[inline]
+    fn push_receipt(ready: &mut Vec<KeventQosWire>, ch: &KeventQosWire, max_ev: usize, err_only: bool) {
+        if !err_only && max_ev > 0 && ready.len() < max_ev && (ch.flags & EV_RECEIPT) != 0 {
+            ready.push(KeventQosWire {
+                ident: ch.ident, filter: ch.filter, flags: EV_ERROR, qos: ch.qos,
+                udata: ch.udata, fflags: 0, xflags: 0, data: 0, ext: [0; 4],
+            });
+        }
+    }
+
+    #[inline]
+    fn push_err(ready: &mut Vec<KeventQosWire>, ch: &KeventQosWire, code: Errno, max_ev: usize) {
+        if max_ev > 0 && ready.len() < max_ev {
+            ready.push(KeventQosWire {
+                ident: ch.ident, filter: ch.filter, flags: ch.flags | EV_ERROR, qos: ch.qos,
+                udata: ch.udata, fflags: ch.fflags, xflags: 0, data: code.code() as i64, ext: ch.ext,
+            });
+        }
+    }
+
+    pub(crate) fn apply_changes(
+        &self,
+        changes: &[KeventQosWire],
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        max_events: usize,
+        error_events_only: bool,
+        ready: &mut Vec<KeventQosWire>,
+    ) -> Vec<KeventQosWire> {
+        let mut forwarded = Vec::with_capacity(changes.len());
+        let has_lowat = self.lowat_count.load(Ordering::Acquire) != 0;
+        let has_vm = self.vm_count.load(Ordering::Acquire) != 0;
+        for ch in changes {
+            if ch.filter == EVFILT_VM {
+                let uk = if (ch.flags & EV_UDATA_SPECIFIC) != 0 { ch.udata } else { 0 };
+                let mut g = self.vm_knotes.lock();
+                if (ch.flags & EV_DELETE) != 0 {
+                    if g.remove(&(ch.ident, uk)).is_none() {
+                        Self::push_err(ready, ch, Errno::Enoent, max_events);
+                    } else {
+                        Self::push_receipt(ready, ch, max_events, error_events_only);
+                    }
+                } else if (ch.flags & EV_ADD) != 0 {
+                    let valid = ch.fflags & NOTE_VM_ALL_MASK;
+                    if valid == 0 {
+                        Self::push_err(ready, ch, Errno::Einval, max_events);
+                    } else {
+                        let seq = snap_vm_seq();
+                        let en = (ch.flags & EV_DISABLE) == 0;
+                        let kn = g.entry((ch.ident, uk)).or_insert(VmKnote {
+                            ident: ch.ident, flags: ch.flags, qos: ch.qos, udata: ch.udata,
+                            watch_fflags: valid, pending_fflags: 0, enabled: en, last_seen_seq: seq,
+                        });
+                        kn.flags = ch.flags; kn.qos = ch.qos; kn.udata = ch.udata;
+                        kn.watch_fflags = valid; kn.last_seen_seq = seq; kn.enabled = en;
+                        if (ch.flags & EV_CLEAR) != 0 { kn.pending_fflags = 0; }
+                        Self::push_receipt(ready, ch, max_events, error_events_only);
+                    }
+                } else if let Some(kn) = g.get_mut(&(ch.ident, uk)) {
+                    if (ch.flags & EV_DISABLE) != 0 { kn.enabled = false; }
+                    else if (ch.flags & EV_ENABLE) != 0 { kn.enabled = true; }
+                    if (ch.flags & EV_CLEAR) != 0 { kn.pending_fflags = 0; }
+                    Self::push_receipt(ready, ch, max_events, error_events_only);
+                } else {
+                    Self::push_err(ready, ch, Errno::Enoent, max_events);
+                }
+                self.set_vm_count(g.len());
+                continue;
+            }
+            if matches!(ch.filter, EVFILT_READ | EVFILT_WRITE) {
+                let key = Self::key_for(ch);
+                if (ch.flags & EV_DELETE) != 0 {
+                    if has_lowat {
+                        let mut lr = self.lowat_rules.lock();
+                        if lr.remove(&key).is_some() {
+                            self.lowat_count.store(lr.len(), Ordering::Release);
+                            Self::push_receipt(ready, ch, max_events, error_events_only);
+                            continue;
+                        }
+                    }
+                } else if (ch.flags & EV_ADD) != 0 && (ch.fflags & NOTE_LOWAT) != 0 {
+                    let vp = if ch.filter == EVFILT_READ { fd_vnode_path.and_then(|f| f(ch.ident as i32)) } else { None };
+                    let mut lr = self.lowat_rules.lock();
+                    lr.insert(key, LowatRule {
+                        ident: ch.ident, filter: ch.filter, flags: ch.flags, qos: ch.qos, udata: ch.udata,
+                        watch_fflags: ch.fflags, lowat: ch.data.max(1), enabled: (ch.flags & EV_DISABLE) == 0, vnode_path: vp,
+                    });
+                    self.lowat_count.store(lr.len(), Ordering::Release);
+                    let mut del = *ch;
+                    del.flags = EV_DELETE | (ch.flags & EV_UDATA_SPECIFIC);
+                    forwarded.push(del);
+                    Self::push_receipt(ready, ch, max_events, error_events_only);
+                    continue;
+                } else if (ch.flags & EV_ADD) != 0 && has_lowat {
+                    let mut lr = self.lowat_rules.lock();
+                    lr.remove(&key);
+                    self.lowat_count.store(lr.len(), Ordering::Release);
+                } else if (ch.flags & (EV_ENABLE | EV_DISABLE)) != 0 && has_lowat {
+                    let mut lr = self.lowat_rules.lock();
+                    if let Some(rule) = lr.get_mut(&key) {
+                        if (ch.flags & EV_DISABLE) != 0 { rule.enabled = false; }
+                        else if (ch.flags & EV_ENABLE) != 0 { rule.enabled = true; }
+                        if (ch.fflags & NOTE_LOWAT) != 0 && ch.data > 0 { rule.lowat = ch.data; rule.watch_fflags = ch.fflags; }
+                        Self::push_receipt(ready, ch, max_events, error_events_only);
+                        continue;
+                    }
+                }
+            }
+            if !has_vm || ch.filter != EVFILT_VM { forwarded.push(*ch); }
+        }
+        forwarded
+    }
+
+    pub(crate) fn poll_ready(
+        &self,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
+        max_events: usize,
+        ready: &mut Vec<KeventQosWire>,
+    ) {
+        if ready.len() < max_events && self.lowat_count.load(Ordering::Acquire) != 0 {
+            if let Some(pfn) = fd_poll {
+                let mut lr = self.lowat_rules.lock();
+                let mut drop_keys = Vec::new();
+                for (&key, r) in lr.iter_mut() {
+                    if !r.enabled || ready.len() >= max_events { continue; }
+                    let (rd, wr) = pfn(r.ident as i32);
+                    let sock = fd_sock_poll.and_then(|f| f(r.ident as i32));
+                    let (avail, eof, ffl) = if r.filter == EVFILT_READ {
+                        let pty = r.vnode_path.as_deref().and_then(crate::ipc_tty::poll_pty_evfilt_read);
+                        let (bytes, peof) = pty.map(|(b, e)| (b as i64, e)).unwrap_or((rd as i64, false));
+                        let seof = sock.map(|s| s.read_closed || s.disconnected || s.conn_reset || s.last_error != 0).unwrap_or(false);
+                        let ffl = if (r.watch_fflags & NOTE_OOB) != 0 && bytes > 0 { NOTE_OOB } else { 0 };
+                        (bytes, peof || seof, ffl)
+                    } else {
+                        let seof = sock.map(|s| s.write_closed || s.disconnected || s.conn_reset || s.last_error != 0).unwrap_or(false);
+                        (if wr { 4096i64 } else { 0i64 }, seof, 0u32)
+                    };
+                    if avail >= r.lowat || eof {
+                        let extra = if eof { EV_EOF } else { 0 };
+                        ready.push(KeventQosWire {
+                            ident: r.ident, filter: r.filter,
+                            flags: (r.flags & !(EV_ADD | EV_ENABLE | EV_DISABLE | EV_RECEIPT | EV_VANISHED)) | extra,
+                            qos: r.qos, udata: r.udata, fflags: ffl, xflags: 0, data: avail, ext: [0; 4],
+                        });
+                        if (r.flags & EV_DISPATCH) != 0 { r.enabled = false; }
+                        if (r.flags & EV_ONESHOT) != 0 { drop_keys.push(key); }
+                    }
+                }
+                for k in drop_keys { lr.remove(&k); }
+                self.lowat_count.store(lr.len(), Ordering::Release);
+            }
+        }
+        if ready.len() < max_events && self.vm_count.load(Ordering::Acquire) != 0 {
+            let cur_seq = snap_vm_seq();
+            let mut g = self.vm_knotes.lock();
+            let mut drop_keys = Vec::new();
+            for (&key, kn) in g.iter_mut() {
+                if !kn.enabled || ready.len() >= max_events { continue; }
+                for (i, &bit) in VM_NOTE_BITS.iter().enumerate() {
+                    if cur_seq[i] > kn.last_seen_seq[i] {
+                        if (kn.watch_fflags & bit) != 0 { kn.pending_fflags |= bit; }
+                        kn.last_seen_seq[i] = cur_seq[i];
+                    }
+                }
+                if kn.pending_fflags != 0 {
+                    ready.push(KeventQosWire {
+                        ident: kn.ident, filter: EVFILT_VM,
+                        flags: kn.flags & !(EV_ADD | EV_ENABLE | EV_DISABLE | EV_RECEIPT | EV_VANISHED),
+                        qos: kn.qos, udata: kn.udata, fflags: kn.pending_fflags, xflags: 0, data: 0, ext: [0; 4],
+                    });
+                    kn.pending_fflags = 0;
+                    if (kn.flags & EV_DISPATCH) != 0 { kn.enabled = false; }
+                    if (kn.flags & EV_ONESHOT) != 0 { drop_keys.push(key); }
+                }
+            }
+            for k in drop_keys { g.remove(&k); }
+            self.set_vm_count(g.len());
         }
     }
 }

@@ -13,9 +13,9 @@
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use rxnu_hal::arch::{SyscallAction, SyscallFrame, XnuSyscall};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 
 const TRACE_RING_CAP: usize = 4096;
@@ -52,32 +52,46 @@ impl TraceRing {
     }
 }
 
+static TRACE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRACE_TARGET_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TRACE_TARGET_PID: AtomicI32 = AtomicI32::new(0);
 static TRACE_FLAGS: AtomicU32 = AtomicU32::new(0);
-static TRACE_COMM: IrqSpinLock<String> = IrqSpinLock::new(String::new());
-static TRACE_RING: IrqSpinLock<TraceRing> = IrqSpinLock::new(TraceRing::new());
+static TRACE_COMM: IrqRwLock<String> = IrqRwLock::new(String::new());
+static TRACE_RING: IrqRwLock<TraceRing> = IrqRwLock::new(TraceRing::new());
 
 /// Fast path guard checked at syscall entry/exit: single relaxed atomic load when disabled.
 #[inline]
 pub fn is_tracing_any() -> bool {
-    TRACE_TARGET_PID.load(Ordering::Relaxed) != 0
+    TRACE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Returns the number of active trace filter targets (`0` when idle).
+#[inline]
+pub fn trace_target_count() -> usize {
+    TRACE_TARGET_COUNT.load(Ordering::Acquire)
 }
 
 /// Returns `true` when the tracer selects processes by `comm` instead of PID.
 #[inline]
 pub fn is_comm_mode() -> bool {
-    TRACE_TARGET_PID.load(Ordering::Relaxed) == TRACE_PID_BY_COMM
+    TRACE_ACTIVE.load(Ordering::Relaxed) && TRACE_TARGET_PID.load(Ordering::Relaxed) == TRACE_PID_BY_COMM
 }
 
 /// Returns `true` iff `comm` contains the armed `kern.rxnu_trace_comm` pattern.
 pub fn comm_matches(comm: &str) -> bool {
-    let pat = TRACE_COMM.lock();
+    if !TRACE_ACTIVE.load(Ordering::Acquire) || TRACE_TARGET_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let pat = TRACE_COMM.read();
     !pat.is_empty() && comm.contains(pat.as_str())
 }
 
 /// Returns `true` iff `pid` matches the active `kern.rxnu_trace_pid` filter.
 #[inline]
 pub fn is_tracing_pid(pid: u32) -> bool {
+    if !TRACE_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
     let target = TRACE_TARGET_PID.load(Ordering::Relaxed);
     target != 0 && target != TRACE_PID_BY_COMM && (target < 0 || target as u32 == pid)
 }
@@ -85,7 +99,15 @@ pub fn is_tracing_pid(pid: u32) -> bool {
 /// Updates `kern.rxnu_trace_pid` and clears previously captured entries.
 pub fn set_trace_pid(pid: i32) {
     TRACE_TARGET_PID.store(pid, Ordering::Release);
-    let mut ring = TRACE_RING.lock();
+    let active = pid != 0;
+    let count = if pid == TRACE_PID_BY_COMM {
+        usize::from(!TRACE_COMM.read().is_empty())
+    } else {
+        usize::from(active)
+    };
+    TRACE_TARGET_COUNT.store(count, Ordering::Release);
+    TRACE_ACTIVE.store(active, Ordering::Release);
+    let mut ring = TRACE_RING.write();
     ring.entries.clear();
     ring.dropped = 0;
 }
@@ -102,13 +124,13 @@ pub fn get_trace_flags() -> u32 {
 
 /// Arms comm-mode tracing (`trace_pid = -2`) for `pattern`; an empty pattern disables tracing.
 pub fn set_trace_comm(pattern: &str) {
-    *TRACE_COMM.lock() = String::from(pattern);
+    *TRACE_COMM.write() = String::from(pattern);
     set_trace_pid(if pattern.is_empty() { 0 } else { TRACE_PID_BY_COMM });
 }
 
 /// Reads `kern.rxnu_trace_comm`.
 pub fn get_trace_comm() -> String {
-    TRACE_COMM.lock().clone()
+    TRACE_COMM.read().clone()
 }
 
 /// Reads the current `kern.rxnu_trace_pid` filter.
@@ -133,7 +155,7 @@ pub fn record_syscall_event(
     if !is_err && (TRACE_FLAGS.load(Ordering::Relaxed) & TRACE_FLAG_ERRORS_ONLY) != 0 {
         return;
     }
-    let mut ring = TRACE_RING.lock();
+    let mut ring = TRACE_RING.write();
     if ring.entries.len() >= TRACE_RING_CAP {
         ring.entries.pop_front();
         ring.dropped = ring.dropped.saturating_add(1);
@@ -193,7 +215,7 @@ pub fn record_bridge_action(
 /// Formats the captured trace ring for `sysctl kern.rxnu_trace_dump`.
 pub fn format_trace_dump() -> String {
     let target = get_trace_pid();
-    let ring = TRACE_RING.lock();
+    let ring = TRACE_RING.read();
     let mut out = format!(
         "trace_pid={} comm={} flags={} count={} dropped={}\n",
         target,

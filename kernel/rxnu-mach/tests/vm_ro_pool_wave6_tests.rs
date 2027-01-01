@@ -56,7 +56,7 @@ fn test_immutable_ro_hw_pool_concurrent_8_thread_retain_account_drain() {
     const FRAMES_PER_THREAD: usize = 32;
     const TOTAL_FRAMES: usize = THREADS * FRAMES_PER_THREAD;
 
-    with_host_frame_arena(TOTAL_FRAMES + 64, || {
+    with_host_frame_arena(TOTAL_FRAMES + 1024, || {
         // Ensure clean baseline inside the host arena scope
         let _ = immutable_ro_hw_pool_drain_all();
         let base_total = immutable_ro_frame_pool_count();

@@ -21,8 +21,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::FilePageSource;
 use rxnu_mach::KernReturn;
@@ -303,7 +303,14 @@ impl BootAuditState {
     }
 }
 
-static BOOT_AUDIT: IrqSpinLock<BootAuditState> = IrqSpinLock::new(BootAuditState::new());
+static BOOT_AUDIT_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static BOOT_AUDIT: IrqRwLock<BootAuditState> = IrqRwLock::new(BootAuditState::new());
+
+/// Returns the total mirrored count of recorded audit entries (`0` when empty).
+#[inline]
+pub fn entry_count() -> usize {
+    BOOT_AUDIT_ENTRIES.load(Ordering::Acquire)
+}
 
 /// Arms/disables the boot audit tracer.
 /// - `val == 0`: disable
@@ -313,7 +320,8 @@ pub fn control_from_sysctl(val: i32) {
     match val {
         0 => BOOT_AUDIT_ENABLED.store(false, Ordering::Release),
         2 => {
-            BOOT_AUDIT.lock().clear();
+            BOOT_AUDIT.write().clear();
+            BOOT_AUDIT_ENTRIES.store(0, Ordering::Release);
             BOOT_AUDIT_ENABLED.store(true, Ordering::Release);
         }
         _ => BOOT_AUDIT_ENABLED.store(true, Ordering::Release),
@@ -325,7 +333,8 @@ pub fn set_enabled(enabled: bool) {
 }
 
 pub fn reset_for_test() {
-    BOOT_AUDIT.lock().clear();
+    BOOT_AUDIT.write().clear();
+    BOOT_AUDIT_ENTRIES.store(0, Ordering::Release);
     BOOT_AUDIT_ENABLED.store(false, Ordering::Release);
 }
 
@@ -334,7 +343,7 @@ pub fn record_exec(pid: u32, ppid: u32, raw_path: &str, resolved_path: &str) {
         return;
     }
     let ts_us = monotonic_ns() / 1_000;
-    let mut g = BOOT_AUDIT.lock();
+    let mut g = BOOT_AUDIT.write();
     if let Some(sum) = g.exec_unique.get_mut(resolved_path) {
         sum.count = sum.count.saturating_add(1);
     } else {
@@ -348,6 +357,7 @@ pub fn record_exec(pid: u32, ppid: u32, raw_path: &str, resolved_path: &str) {
                 raw_path: String::from(raw_path),
             },
         );
+        BOOT_AUDIT_ENTRIES.fetch_add(1, Ordering::Release);
     }
     if g.exec_log.len() < MAX_EXEC_LOG {
         g.exec_log.push(ExecEvent {
@@ -357,6 +367,7 @@ pub fn record_exec(pid: u32, ppid: u32, raw_path: &str, resolved_path: &str) {
             raw_path: String::from(raw_path),
             resolved_path: String::from(resolved_path),
         });
+        BOOT_AUDIT_ENTRIES.fetch_add(1, Ordering::Release);
     } else {
         g.exec_log_dropped = g.exec_log_dropped.saturating_add(1);
     }
@@ -380,7 +391,7 @@ pub fn record_file_access(path: &str, vol_hint: u8, flags: u16, size: u64) {
         vol_hint
     };
     let ts_us = monotonic_ns() / 1_000;
-    let mut g = BOOT_AUDIT.lock();
+    let mut g = BOOT_AUDIT.write();
     if let Some(rec) = g.files.get_mut(path) {
         rec.vol_mask |= eff_vol;
         rec.flags |= flags;
@@ -399,6 +410,7 @@ pub fn record_file_access(path: &str, vol_hint: u8, flags: u16, size: u64) {
                 first_ts_us: ts_us,
             },
         );
+        BOOT_AUDIT_ENTRIES.fetch_add(1, Ordering::Release);
     } else {
         g.files_dropped = g.files_dropped.saturating_add(1);
     }
@@ -409,7 +421,7 @@ pub fn register_dsc_subcache(path: &str, file_len: u64) -> Option<Arc<DscSubcach
     if !is_enabled() || path.is_empty() {
         return None;
     }
-    let mut g = BOOT_AUDIT.lock();
+    let mut g = BOOT_AUDIT.write();
     for existing in &g.dsc_files {
         if existing.path == path {
             return Some(Arc::clone(existing));
@@ -421,6 +433,7 @@ pub fn register_dsc_subcache(path: &str, file_len: u64) -> Option<Arc<DscSubcach
     let idx = g.dsc_files.len() as u32;
     let tracker = DscSubcacheTracker::new(idx, String::from(path), file_len);
     g.dsc_files.push(Arc::clone(&tracker));
+    BOOT_AUDIT_ENTRIES.fetch_add(1, Ordering::Release);
     Some(tracker)
 }
 
@@ -450,9 +463,10 @@ pub fn record_dsc_segment(
         max_prot,
         is_slid,
     };
-    let mut g = BOOT_AUDIT.lock();
+    let mut g = BOOT_AUDIT.write();
     if !g.dsc_segments.contains(&rec) {
         g.dsc_segments.push(rec);
+        BOOT_AUDIT_ENTRIES.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -503,7 +517,13 @@ fn format_access_flags(flags: u16) -> String {
 }
 
 pub fn format_summary() -> String {
-    let g = BOOT_AUDIT.lock();
+    if BOOT_AUDIT_ENTRIES.load(Ordering::Acquire) == 0 {
+        return format!(
+            "enabled={}\nunique_execs=0\texec_log=0\texec_log_dropped=0\nunique_files=0\tfiles_dropped=0\tvol_sys=0\tvol_data=0\tvol_ovl=0\tvol_dsc=0\tvol_unk=0\ndsc_subcaches=0\tdsc_segments=0\tdsc_total_kib=0\tdsc_fault_kib=0\tdsc_read_kib=0\tdsc_union_kib=0\tdsc_used_pct=0.0\n",
+            get_enabled_i32(),
+        );
+    }
+    let g = BOOT_AUDIT.read();
     let mut sys_cnt = 0usize;
     let mut data_cnt = 0usize;
     let mut ovl_cnt = 0usize;
@@ -590,7 +610,10 @@ pub fn format_summary() -> String {
 }
 
 pub fn format_execs() -> String {
-    let g = BOOT_AUDIT.lock();
+    if BOOT_AUDIT_ENTRIES.load(Ordering::Acquire) == 0 {
+        return String::from("#UNIQUE_EXECS\tfirst_ts_us\tcount\tfirst_pid\tfirst_ppid\traw_path\tresolved_path\n#EXEC_LOG\tcount=0\tdropped=0\tts_us\tpid\tppid\traw_path\tresolved_path\n");
+    }
+    let g = BOOT_AUDIT.read();
     let mut out = String::with_capacity(g.exec_unique.len() * 96 + g.exec_log.len() * 80 + 128);
     out.push_str("#UNIQUE_EXECS\tfirst_ts_us\tcount\tfirst_pid\tfirst_ppid\traw_path\tresolved_path\n");
     for (resolved, s) in &g.exec_unique {
@@ -614,7 +637,10 @@ pub fn format_execs() -> String {
 }
 
 pub fn format_files() -> String {
-    let g = BOOT_AUDIT.lock();
+    if BOOT_AUDIT_ENTRIES.load(Ordering::Acquire) == 0 {
+        return String::from("#FILES\tcount=0\tdropped=0\tvol\tflags\tsize\thits\tfirst_ts_us\tpath\n");
+    }
+    let g = BOOT_AUDIT.read();
     let mut out = String::with_capacity(g.files.len() * 88 + 128);
     out.push_str(&format!(
         "#FILES\tcount={}\tdropped={}\tvol\tflags\tsize\thits\tfirst_ts_us\tpath\n",
@@ -636,7 +662,10 @@ pub fn format_files() -> String {
 }
 
 pub fn format_dsc_map() -> String {
-    let g = BOOT_AUDIT.lock();
+    if BOOT_AUDIT_ENTRIES.load(Ordering::Acquire) == 0 {
+        return String::from("#DSC_FILES\tidx\tfile_len\tnum_pages\tfault_pages\tread_pages\tunion_pages\tpath\n#DSC_SEGMENTS\tidx\tunslid_va\tslid_va\tregion_slide\tsize\tfile_off\tinit_prot\tmax_prot\tis_slid\tused_pages\ttotal_pages\n");
+    }
+    let g = BOOT_AUDIT.read();
     let mut out = String::with_capacity(4096);
     out.push_str("#DSC_FILES\tidx\tfile_len\tnum_pages\tfault_pages\tread_pages\tunion_pages\tpath\n");
     for d in &g.dsc_files {
@@ -678,7 +707,10 @@ pub fn format_dsc_map() -> String {
 }
 
 pub fn format_dsc_ranges() -> String {
-    let g = BOOT_AUDIT.lock();
+    if BOOT_AUDIT_ENTRIES.load(Ordering::Acquire) == 0 {
+        return String::from("#DSC_RANGES\tsubcache_idx\tkind\tstart_page\tpage_count\tfile_off\tbyte_len\n");
+    }
+    let g = BOOT_AUDIT.read();
     let mut out = String::with_capacity(32 * 1024);
     out.push_str("#DSC_RANGES\tsubcache_idx\tkind\tstart_page\tpage_count\tfile_off\tbyte_len\n");
     for d in &g.dsc_files {

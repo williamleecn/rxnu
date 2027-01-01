@@ -39,6 +39,7 @@ pub const IOPOL_TYPE_VFS_IGNORE_PERMISSIONS: i32 = 7;
 pub const IOPOL_TYPE_VFS_SKIP_MTIME_UPDATE: i32 = 8;
 pub const IOPOL_TYPE_VFS_ALLOW_LOW_SPACE_WRITES: i32 = 9;
 pub const IOPOL_TYPE_VFS_DISALLOW_RW_FOR_O_EVTONLY: i32 = 10;
+pub const IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS: i32 = 14;
 
 /// `#322 iopolicysys` target scopes (`xnu/bsd/sys/resource.h`).
 pub const IOPOL_SCOPE_PROCESS: i32 = 0;
@@ -52,6 +53,67 @@ pub const IOPOL_PASSIVE: i32 = 2;
 pub const IOPOL_THROTTLE: i32 = 3;
 pub const IOPOL_UTILITY: i32 = 4;
 pub const IOPOL_STANDARD: i32 = 5;
+
+/// Compatibility aliases matching `xnu/bsd/sys/resource.h`.
+pub const IOPOL_APPLICATION: i32 = IOPOL_STANDARD;
+pub const IOPOL_NORMAL: i32 = IOPOL_IMPORTANT;
+
+/// `IOPOL_TYPE_VFS_ATIME_UPDATES` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_ATIME_UPDATES_DEFAULT: i32 = 0;
+pub const IOPOL_ATIME_UPDATES_OFF: i32 = 1;
+
+/// `IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT: i32 = 0;
+pub const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: i32 = 1;
+pub const IOPOL_MATERIALIZE_DATALESS_FILES_ON: i32 = 2;
+pub const IOPOL_MATERIALIZE_DATALESS_FILES_ORIG: i32 = 4;
+pub const IOPOL_MATERIALIZE_DATALESS_FILES_BASIC_MASK: i32 = 3;
+
+/// `IOPOL_TYPE_VFS_STATFS_NO_DATA_VOLUME` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_STATFS_NO_DATA_VOLUME_DEFAULT: i32 = 0;
+pub const IOPOL_VFS_STATFS_FORCE_NO_DATA_VOLUME: i32 = 1;
+
+/// `IOPOL_TYPE_VFS_TRIGGER_RESOLVE` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_TRIGGER_RESOLVE_DEFAULT: i32 = 0;
+pub const IOPOL_VFS_TRIGGER_RESOLVE_OFF: i32 = 1;
+
+/// `IOPOL_TYPE_VFS_IGNORE_CONTENT_PROTECTION` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_CONTENT_PROTECTION_DEFAULT: i32 = 0;
+pub const IOPOL_VFS_CONTENT_PROTECTION_IGNORE: i32 = 1;
+
+/// `IOPOL_TYPE_VFS_IGNORE_PERMISSIONS` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_IGNORE_PERMISSIONS_OFF: i32 = 0;
+pub const IOPOL_VFS_IGNORE_PERMISSIONS_ON: i32 = 1;
+
+/// `IOPOL_TYPE_VFS_SKIP_MTIME_UPDATE` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_SKIP_MTIME_UPDATE_OFF: i32 = 0;
+pub const IOPOL_VFS_SKIP_MTIME_UPDATE_ON: i32 = 1;
+pub const IOPOL_VFS_SKIP_MTIME_UPDATE_IGNORE: i32 = 2;
+
+/// `IOPOL_TYPE_VFS_ALLOW_LOW_SPACE_WRITES` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_OFF: i32 = 0;
+pub const IOPOL_VFS_ALLOW_LOW_SPACE_WRITES_ON: i32 = 1;
+
+/// `IOPOL_TYPE_VFS_DISALLOW_RW_FOR_O_EVTONLY` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_DISALLOW_RW_FOR_O_EVTONLY_DEFAULT: i32 = 0;
+pub const IOPOL_VFS_DISALLOW_RW_FOR_O_EVTONLY_ON: i32 = 1;
+
+/// `IOPOL_VFS_NOCACHE_WRITE_FS_BLKSIZE` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_NOCACHE_WRITE_FS_BLKSIZE_DEFAULT: i32 = 0;
+pub const IOPOL_VFS_NOCACHE_WRITE_FS_BLKSIZE_ON: i32 = 1;
+
+/// Darwin 25 `IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS` policy values (`xnu/bsd/sys/resource.h`).
+pub const IOPOL_VFS_ENTITLED_RESERVE_ACCESS_OFF: i32 = 0;
+pub const IOPOL_VFS_ENTITLED_RESERVE_ACCESS_ON: i32 = 1;
+
+/// Number of cache-line-aligned `IrqRwLock` shards in `IoPolicySysSubsystem`.
+pub const IOPOL_SHARD_COUNT: usize = 16;
+
+/// Maps a process ID to its `IoPolicySysSubsystem` shard index (`0..16`).
+#[inline]
+pub const fn iopol_shard_index(pid: u32) -> usize {
+    ((pid as usize).wrapping_mul(0x9E37_79B1)) & (IOPOL_SHARD_COUNT - 1)
+}
 
 /// Wire byte length of 16-byte C struct `_iopol_param_t`
 /// (`iop_scope: i32, iop_iotype: i32, iop_policy: i32, iop_pad: i32`).
@@ -118,18 +180,38 @@ pub const fn is_valid_iopol_scope(scope: i32) -> bool {
     )
 }
 
-/// Returns `true` when `iotype` is a valid `IOPOL_TYPE_*` selector (`0` or `2..=10`).
+/// Returns `true` when `iotype` is a valid `IOPOL_TYPE_*` selector (`0`, `2..=10`, or `14`).
 #[inline]
 pub const fn is_valid_iopol_iotype(iotype: i32) -> bool {
     iotype == IOPOL_TYPE_DISK
         || (iotype >= IOPOL_TYPE_VFS_ATIME_UPDATES
             && iotype <= IOPOL_TYPE_VFS_DISALLOW_RW_FOR_O_EVTONLY)
+        || iotype == IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS
 }
 
 /// Returns `true` when `policy` is a valid `IOPOL_*` tier (`0..=5`).
 #[inline]
 pub const fn is_valid_iopol_policy(policy: i32) -> bool {
     policy >= IOPOL_DEFAULT && policy <= IOPOL_STANDARD
+}
+
+/// Returns `true` when `policy` is valid for `IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS` (`0` or `1`).
+#[inline]
+pub const fn is_valid_entitled_reserve_access_policy(policy: i32) -> bool {
+    policy == IOPOL_VFS_ENTITLED_RESERVE_ACCESS_OFF
+        || policy == IOPOL_VFS_ENTITLED_RESERVE_ACCESS_ON
+}
+
+/// Returns the default XNU policy value for `(scope, iotype)` on the 0-lock fast-path.
+#[inline]
+pub const fn default_iopol_policy(scope: i32, iotype: i32) -> i32 {
+    if iotype == IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS {
+        IOPOL_VFS_ENTITLED_RESERVE_ACCESS_OFF
+    } else if scope == IOPOL_SCOPE_DARWIN_BG {
+        IOPOL_THROTTLE
+    } else {
+        IOPOL_DEFAULT
+    }
 }
 
 /// Returns `true` when `policy` places an active scope into a throttled I/O tier

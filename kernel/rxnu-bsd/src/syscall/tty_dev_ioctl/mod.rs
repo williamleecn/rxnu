@@ -6,6 +6,32 @@ mod dev_dispatch;
 use super::*;
 use crate::tty_consts::{FIODTYPE, TIOCGSID, TIOCSTART, TIOCSTAT, TIOCSTOP};
 
+/// Darwin `<sys/filio.h>` (`xnu-12377.121.6/bsd/sys/filio.h`) generic descriptor ioctls.
+pub const FIOASYNC: u64 = 0x8004_667D;  // `_IOW('f', 125, int)`
+pub const FIOSETOWN: u64 = 0x8004_667C; // `_IOW('f', 124, int)`
+pub const FIOGETOWN: u64 = 0x4004_667B; // `_IOR('f', 123, int)`
+
+/// Darwin `<sys/fcntl.h>` `O_ASYNC` / `FASYNC` status flag toggled by `FIOASYNC`.
+pub const O_ASYNC_DARWIN: i32 = 0x0040;
+
+#[inline]
+pub(super) fn is_generic_filio_cmd(cmd: u64) -> bool {
+    matches!(
+        cmd,
+        FIOCLEX | FIONCLEX | FIONBIO | FIONREAD | FIODTYPE | FIOASYNC | FIOSETOWN | FIOGETOWN
+    )
+}
+
+#[inline]
+fn filio_get_owner(pid: u32, fd: i32) -> i32 {
+    super::fs_ops::fs_stat_attr_fcntl::get_fd_owner_pgid(pid, fd)
+}
+
+#[inline]
+fn filio_set_owner(pid: u32, fd: i32, owner: i32) {
+    super::fs_ops::fs_stat_attr_fcntl::set_fd_owner_pgid(pid, fd, owner);
+}
+
 pub(super) fn handle_sys_ioctl(
     proc: &Arc<BsdProcess>,
     fd: i32,
@@ -36,6 +62,55 @@ pub(super) fn handle_sys_ioctl(
                 .vm
                 .lock()
                 .write_user_bytes(arg_uptr, &dtype.to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+            return Ok(0);
+        }
+        FIOASYNC => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 4)
+                .map_err(Errno::from_kern_return)?;
+            let async_on = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) != 0;
+            let mut fg = proc.fds.lock();
+            let cur = fg.get_fd_flags(fd)?;
+            let next = if async_on {
+                cur | O_ASYNC_DARWIN
+            } else {
+                cur & !O_ASYNC_DARWIN
+            };
+            fg.set_fd_flags(fd, next)?;
+            return Ok(0);
+        }
+        FIOSETOWN => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let _ = proc.fds.lock().get_fd_flags(fd)?;
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 4)
+                .map_err(Errno::from_kern_return)?;
+            let owner = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            filio_set_owner(proc.pid, fd, owner);
+            return Ok(0);
+        }
+        FIOGETOWN => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let _ = proc.fds.lock().get_fd_flags(fd)?;
+            let owner = filio_get_owner(proc.pid, fd);
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &owner.to_le_bytes())
                 .map_err(Errno::from_kern_return)?;
             return Ok(0);
         }

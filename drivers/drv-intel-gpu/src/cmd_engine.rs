@@ -190,21 +190,23 @@ impl IntelCommandEngine {
         let base = engine.mmio_base();
         let fw_domain = engine.forcewake_domain(gen);
 
-        with_forcewake(self.mmio.as_ref(), gen, fw_domain, |mmio| {
-            if gen.is_gen12() {
-                mmio.write32(base + RING_ELSQ_LO_OFF, lo)?;
-                mmio.write32(base + RING_ELSQ_HI_OFF, hi)?;
-                mmio.write32(base + RING_ELSQ_CTL_OFF, ELSQ_CTL_LOAD)?;
-            } else {
-                // Gen9.5 ELSP requires HIGH dword first, LOW dword second to arm submission.
-                mmio.write32(base + RING_ELSP_OFF, hi)?;
-                mmio.write32(base + RING_ELSP_OFF, lo)?;
-            }
-            Ok(())
-        })?;
-
         {
+            // Serialize multi-dword ELSP/ELSQ MMIO port writes and Forcewake kernel-bit
+            // transitions across concurrent GPU command submitters while keeping all
+            // telemetry/descriptor queries lock-free or under shared `IrqRwLock::read()`.
             let mut st = self.state.write();
+            with_forcewake(self.mmio.as_ref(), gen, fw_domain, |mmio| {
+                if gen.is_gen12() {
+                    mmio.write32(base + RING_ELSQ_LO_OFF, lo)?;
+                    mmio.write32(base + RING_ELSQ_HI_OFF, hi)?;
+                    mmio.write32(base + RING_ELSQ_CTL_OFF, ELSQ_CTL_LOAD)?;
+                } else {
+                    // Gen9.5 ELSP requires HIGH dword first, LOW dword second to arm submission.
+                    mmio.write32(base + RING_ELSP_OFF, hi)?;
+                    mmio.write32(base + RING_ELSP_OFF, lo)?;
+                }
+                Ok(())
+            })?;
             st.submitted_descriptors.push((engine, desc));
         }
         self.submitted_batches.fetch_add(1, Ordering::AcqRel);
@@ -240,7 +242,7 @@ impl IntelCommandEngine {
 
         let ctx_id = self.next_ctx_id.fetch_add(1, Ordering::Relaxed);
         let desc = self.submit_execlist(IntelEngineId::Rcs0, self.rcs0_lrca_ggtt, ctx_id)?;
-        self.completed_fence.store(fence_val, Ordering::Release);
+        let _ = self.completed_fence.fetch_max(fence_val, Ordering::AcqRel);
         Ok(desc)
     }
 }

@@ -3,20 +3,57 @@
 use crate::sched::{qos_clutch, smp_preempt, SchedProcState, GLOBAL_PREEMPT_SCHED};
 use alloc::sync::Arc;
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
+
 type ExitedRingEntry = (u32, u64, i32, u64, [u8; 28]);
-static LAST_EXITED_RING: rxnu_hal::sync::IrqSpinLock<([ExitedRingEntry; 24], usize)> =
-    rxnu_hal::sync::IrqSpinLock::new(([(0, 0, 0, 0, [0; 28]); 24], 0));
-static LAST_STDERR_RING: rxnu_hal::sync::IrqSpinLock<([(u32, [u8; 160], usize); 16], usize)> =
-    rxnu_hal::sync::IrqSpinLock::new(([(0, [0; 160], 0); 16], 0));
+
+#[repr(align(64))]
+struct LastExitedRing(IrqRwLock<([ExitedRingEntry; 24], usize)>);
+
+#[repr(align(64))]
+struct LastStderrRing(IrqRwLock<([(u32, [u8; 160], usize); 16], usize)>);
+
+static LAST_EXITED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LAST_STDERR_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LAST_EXITED_RING: LastExitedRing =
+    LastExitedRing(IrqRwLock::new(([(0, 0, 0, 0, [0; 28]); 24], 0)));
+static LAST_STDERR_RING: LastStderrRing =
+    LastStderrRing(IrqRwLock::new(([(0, [0; 160], 0); 16], 0)));
+
+#[inline]
+pub fn last_exited_count() -> usize {
+    LAST_EXITED_COUNT.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn last_stderr_count() -> usize {
+    LAST_STDERR_COUNT.load(Ordering::Acquire)
+}
+
+fn snapshot_diag_rings() -> (([ExitedRingEntry; 24], usize), [(u32, [u8; 160], usize); 16]) {
+    let exited = if LAST_EXITED_COUNT.load(Ordering::Acquire) == 0 {
+        ([(0, 0, 0, 0, [0; 28]); 24], 0)
+    } else {
+        *LAST_EXITED_RING.0.read()
+    };
+    let stderr_snap = if LAST_STDERR_COUNT.load(Ordering::Acquire) == 0 {
+        [(0, [0; 160], 0); 16]
+    } else {
+        LAST_STDERR_RING.0.read().0
+    };
+    (exited, stderr_snap)
+}
 
 pub fn record_pid_fd2_tail(pid: u32, bytes: &[u8]) {
     if pid <= 1 || bytes.is_empty() {
         return;
     }
-    let mut g = LAST_STDERR_RING.lock();
+    let mut g = LAST_STDERR_RING.0.write();
     let slot = g.0.iter().position(|e| e.0 == pid).unwrap_or_else(|| {
         let s = g.1 % 16;
         g.1 = g.1.wrapping_add(1);
+        LAST_STDERR_COUNT.store(g.1, Ordering::Release);
         g.0[s] = (pid, [0; 160], 0);
         s
     });
@@ -122,10 +159,11 @@ pub fn record_last_exited_proc(pid: u32, tid: u64, code_or_sig: i32, rip: u64, c
     let src = comm.as_bytes();
     let n = src.len().min(28);
     name[..n].copy_from_slice(&src[..n]);
-    let mut g = LAST_EXITED_RING.lock();
+    let mut g = LAST_EXITED_RING.0.write();
     let idx = g.1 % 24;
     g.0[idx] = (pid, tid, code_or_sig, rip, name);
     g.1 = g.1.wrapping_add(1);
+    LAST_EXITED_COUNT.store(g.1, Ordering::Release);
 }
 
 pub fn format_rxnu_sched_dump() -> alloc::string::String {
@@ -193,8 +231,7 @@ pub fn format_rxnu_sched_dump() -> alloc::string::String {
         let comm = proc.comm.lock().clone();
         let _ = writeln!(out, "{}\t0x{:x}\t{:?}\t0x{:x}\t{}\t{}", proc.pid, tid, role, rip, comm, st);
     }
-    let (ring, total) = *LAST_EXITED_RING.lock();
-    let stderr_snap = LAST_STDERR_RING.lock().0;
+    let ((ring, total), stderr_snap) = snapshot_diag_rings();
     let count = total.min(24);
     let start = total.saturating_sub(count);
     let _ = writeln!(out, "=== LAST_EXITED ({}) ===", count);
@@ -254,8 +291,7 @@ pub fn format_rxnu_sched_exit_summary_for_proc(
         let comm = comm_lock.lock().clone();
         let _ = writeln!(out, "{}\t{}", pid, comm);
     }
-    let (ring, total) = *LAST_EXITED_RING.lock();
-    let stderr_snap = LAST_STDERR_RING.lock().0;
+    let ((ring, total), stderr_snap) = snapshot_diag_rings();
     let count = total.min(24);
     let start = total.saturating_sub(count);
     let _ = writeln!(out, "=== LAST_EXITED ({}) ===", count);

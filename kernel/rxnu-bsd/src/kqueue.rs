@@ -255,6 +255,7 @@ pub struct KqueueInstance {
     earliest_timer_ns: AtomicU64,
     earliest_mgr_timer_ns: AtomicU64,
     earliest_non_mgr_timer_ns: AtomicU64,
+    lowat_vm: LowatVmState,
 }
 
 impl KqueueInstance {
@@ -272,8 +273,15 @@ impl KqueueInstance {
             earliest_timer_ns: AtomicU64::new(u64::MAX),
             earliest_mgr_timer_ns: AtomicU64::new(u64::MAX),
             earliest_non_mgr_timer_ns: AtomicU64::new(u64::MAX),
+            lowat_vm: LowatVmState::new(),
         })
     }
+
+    #[inline]
+    pub fn active_lowat_knotes(&self) -> usize { self.lowat_vm.lowat_count.load(Ordering::Acquire) }
+
+    #[inline]
+    pub fn active_vm_knotes(&self) -> usize { self.lowat_vm.vm_count.load(Ordering::Acquire) }
 
     #[inline]
     pub fn active_fd_knote_count(&self) -> usize {
@@ -365,6 +373,11 @@ impl KqueueInstance {
     /// unless an enabled `EVFILT_MACHPORT` knote is registered.
     #[inline]
     pub fn may_have_ready_events_lockfree(&self, now_ns: u64) -> Option<bool> {
+        if self.lowat_vm.lowat_count.load(Ordering::Acquire) != 0
+            || self.lowat_vm.vm_count.load(Ordering::Acquire) != 0
+        {
+            return Some(true);
+        }
         if self.note_count.load(Ordering::Acquire) == 0 {
             return Some(false);
         }
@@ -465,6 +478,8 @@ impl KqueueInstance {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.note_count.load(Ordering::Acquire) == 0
+            && self.lowat_vm.lowat_count.load(Ordering::Acquire) == 0
+            && self.lowat_vm.vm_count.load(Ordering::Acquire) == 0
     }
 
     /// Fast lock-minimal readiness pre-check that avoids `vm.lock()`, `fds.lock()`, and
@@ -563,11 +578,76 @@ impl KqueueInstance {
                 self.refresh_summary(&mut g);
             }
         }
+        self.lowat_vm.remove_fd(target_ident);
         if self.has_in_flight_oneshots() {
             self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _)| {
                 !(ident == target_ident
                     && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
             });
         }
+    }
+
+    pub fn notify_vm_pressure(&self, vm_fflags: u32) -> bool {
+        self.lowat_vm.notify_vm_pressure(vm_fflags)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_qos_with_lowat_and_vm(
+        &self, ipc: &IpcSpace, fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+        changes: &[KeventQosWire], max_events: usize, error_events_only: bool,
+        in_flight_owner_tid: Option<u64>,
+    ) -> Vec<KeventQosWire> {
+        let mut ready = Vec::new();
+        let fwd = if changes.is_empty() { None } else {
+            Some(self.lowat_vm.apply_changes(changes, fd_vnode_path, max_events, error_events_only, &mut ready))
+        };
+        let eff_ch: &[KeventQosWire] = fwd.as_deref().unwrap_or(changes);
+        if ready.len() < max_events || max_events == 0 {
+            let rem = max_events.saturating_sub(ready.len());
+            ready.extend(self.process_qos_with_vnode_for_tid(
+                ipc, fd_poll, fd_sock_poll, fd_vnode_path, vm_read_u64, eff_ch, rem, error_events_only, in_flight_owner_tid,
+            ));
+        }
+        if !error_events_only && ready.len() < max_events {
+            self.lowat_vm.poll_ready(fd_poll, fd_sock_poll, max_events, &mut ready);
+        }
+        ready
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_kevent_with_lowat_and_vm(
+        &self, ipc: &IpcSpace, fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        changes: &[KeventWire], max_events: usize,
+    ) -> Vec<KeventWire> {
+        let qch: Vec<KeventQosWire> = changes.iter().map(|c| KeventQosWire {
+            ident: c.ident, filter: c.filter, flags: c.flags, qos: 0,
+            udata: c.udata, fflags: c.fflags, xflags: 0, data: c.data, ext: [0; 4],
+        }).collect();
+        self.process_qos_with_lowat_and_vm(ipc, fd_poll, fd_sock_poll, fd_vnode_path, None, &qch, max_events, false, None)
+            .into_iter().map(|q| KeventWire {
+                ident: q.ident, filter: q.filter, flags: q.flags, fflags: q.fflags, data: q.data, udata: q.udata,
+            }).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_kevent64_with_lowat_and_vm(
+        &self, ipc: &IpcSpace, fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        changes: &[Kevent64Wire], max_events: usize,
+    ) -> Vec<Kevent64Wire> {
+        let qch: Vec<KeventQosWire> = changes.iter().map(|c| KeventQosWire {
+            ident: c.ident, filter: c.filter, flags: c.flags, qos: 0,
+            udata: c.udata, fflags: c.fflags, xflags: 0, data: c.data, ext: [c.ext[0], c.ext[1], 0, 0],
+        }).collect();
+        self.process_qos_with_lowat_and_vm(ipc, fd_poll, fd_sock_poll, fd_vnode_path, None, &qch, max_events, false, None)
+            .into_iter().map(|q| Kevent64Wire {
+                ident: q.ident, filter: q.filter, flags: q.flags, fflags: q.fflags, data: q.data, udata: q.udata, ext: [q.ext[0], q.ext[1]],
+            }).collect()
     }
 }

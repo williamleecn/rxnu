@@ -367,6 +367,17 @@ pub(crate) fn handle_sys_setsockopt(
         return Ok(0);
     }
     let sid = proc.fds.lock().get_socket_id(fd)?;
+    if level == rxnu_net::SOL_SOCKET_DARWIN
+        && matches!(
+            optname,
+            crate::syscall::sockopt_pipe_p73::SO_LABEL_DARWIN
+                | crate::syscall::sockopt_pipe_p73::SO_PEERLABEL_DARWIN
+        )
+    {
+        return crate::syscall::sockopt_pipe_p73::handle_so_label_setsockopt(
+            proc, sid, optname, optval_va, optlen,
+        );
+    }
     if level == crate::kctl_utun::SYSPROTO_CONTROL_DARWIN
         && proc
             .vfs

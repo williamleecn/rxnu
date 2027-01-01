@@ -37,6 +37,10 @@ pub const ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000;
 pub const ATTR_CMN_FLAGS: u32 = 0x0004_0000;
 pub const ATTR_CMN_GEN_COUNT: u32 = 0x0008_0000;
 pub const ATTR_CMN_DOCUMENT_ID: u32 = 0x0010_0000;
+/// Obsolete bit alias for `ATTR_CMN_GEN_COUNT` when `FSOPT_ATTR_CMN_EXTENDED` is unset.
+pub const ATTR_CMN_NAMEDATTRCOUNT: u32 = 0x0008_0000;
+/// Obsolete bit alias for `ATTR_CMN_DOCUMENT_ID` when `FSOPT_ATTR_CMN_EXTENDED` is unset.
+pub const ATTR_CMN_NAMEDATTRLIST: u32 = 0x0010_0000;
 pub const ATTR_CMN_USERACCESS: u32 = 0x0020_0000;
 pub const ATTR_CMN_EXTENDED_SECURITY: u32 = 0x0040_0000;
 pub const ATTR_CMN_UUID: u32 = 0x0080_0000;
@@ -94,10 +98,18 @@ pub const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
 pub const ATTR_FILE_IOBLOCKSIZE: u32 = 0x0000_0008;
 pub const ATTR_FILE_CLUMPSIZE: u32 = 0x0000_0010;
 pub const ATTR_FILE_DEVTYPE: u32 = 0x0000_0020;
+pub const ATTR_FILE_FORKCOUNT: u32 = 0x0000_0080;
 pub const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
 pub const ATTR_FILE_DATAALLOCSIZE: u32 = 0x0000_0400;
+pub const ATTR_FILE_DATAEXTENTS: u32 = 0x0000_0800;
 pub const ATTR_FILE_RSRCLENGTH: u32 = 0x0000_1000;
 pub const ATTR_FILE_RSRCALLOCSIZE: u32 = 0x0000_2000;
+pub const ATTR_FILE_RSRCEXTENTS: u32 = 0x0000_4000;
+
+/// Size in bytes of `struct diskextent { u_int32_t startblock; u_int32_t blockcount; }`.
+pub const DISKEXTENT_SIZE: usize = 8;
+/// Size in bytes of `typedef struct diskextent extentrecord[8]`.
+pub const EXTENTRECORD_SIZE: usize = 8 * DISKEXTENT_SIZE;
 
 // Fork attributes (`ATTR_FORK_*`)
 pub const ATTR_FORK_TOTALSIZE: u32 = 0x0000_0002;

@@ -8,7 +8,7 @@ use crate::vfs::consts::{O_CREAT, O_NOFOLLOW, O_SYMLINK, RENAME_NOFOLLOW_ANY_DAR
 #[path = "fs_stat_attr.rs"]
 mod fs_stat_attr;
 #[path = "fs_stat_attr_fcntl.rs"]
-mod fs_stat_attr_fcntl;
+pub(crate) mod fs_stat_attr_fcntl;
 #[path = "fs_ops_p62.rs"]
 mod fs_ops_p62;
 

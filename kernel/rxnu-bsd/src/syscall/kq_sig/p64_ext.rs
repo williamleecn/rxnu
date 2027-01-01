@@ -120,7 +120,7 @@ impl XnuSyscallRouter {
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
             let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            kq.process_qos_with_vnode_for_tid(
+            kq.process_qos_with_lowat_and_vm(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
                 Some(&sock_cb),
@@ -149,7 +149,7 @@ impl XnuSyscallRouter {
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
             let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            ready.extend(kq.process_qos_with_vnode_for_tid(
+            ready.extend(kq.process_qos_with_lowat_and_vm(
                 &proc.task.ipc.lock(),
                 Some(&poll_cb),
                 Some(&sock_cb),

@@ -142,6 +142,16 @@ macro_rules! new_meta_shards {
 static FD_OWNER_PGID_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static FD_OWNER_PGID_MAP: [FdMetaShard; FD_META_SHARDS] = new_meta_shards!();
 
+#[inline]
+pub(crate) fn get_fd_owner_pgid(pid: u32, fd: i32) -> i32 {
+    fd_meta_get(&FD_OWNER_PGID_MAP, &FD_OWNER_PGID_ACTIVE, pid, fd)
+}
+
+#[inline]
+pub(crate) fn set_fd_owner_pgid(pid: u32, fd: i32, owner: i32) {
+    fd_meta_set(&FD_OWNER_PGID_MAP, &FD_OWNER_PGID_ACTIVE, pid, fd, owner);
+}
+
 static FD_LEASE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static FD_LEASE_MAP: [FdMetaShard; FD_META_SHARDS] = new_meta_shards!();
 

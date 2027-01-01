@@ -7,10 +7,12 @@
 //! All handlers preserve full compatibility with `crate::rlimit_ledger` (`M55`),
 //! `crate::sched::ulock_turnstile` (`M63`), and `PROC_INFO_CALL_PIDRUSAGE (9)`.
 
-use core::sync::atomic::Ordering;
+use alloc::collections::BTreeMap;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::mm::PAGE_SIZE;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 
 use crate::errno::{BsdResult, Errno};
@@ -27,6 +29,99 @@ use crate::sched::ulock_consts::{
 use crate::sched::ulock_turnstile::{
     handle_sys_getpriority as ulock_getpriority, handle_sys_setpriority as ulock_setpriority,
 };
+
+/// Darwin `PRIO_DARWIN_NONUI` selector (`xnu-12377.121.6/bsd/sys/resource.h`).
+pub const PRIO_DARWIN_NONUI: i32 = 0x1001;
+
+/// Number of cache-line-aligned shards for `PRIO_DARWIN_NONUI` state.
+const NONUI_SHARDS: usize = 16;
+
+#[inline]
+const fn nonui_shard_index(pid: u32) -> usize {
+    ((pid as usize).wrapping_mul(0x9E37_79B1)) & (NONUI_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct NonUiShard {
+    map: IrqRwLock<BTreeMap<u32, i32>>,
+}
+
+impl NonUiShard {
+    const fn new() -> Self {
+        Self {
+            map: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+static NONUI_SHARDED_STATE: [NonUiShard; NONUI_SHARDS] = [
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+    NonUiShard::new(),
+];
+
+static NONUI_ACTIVE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the number of processes with `PRIO_DARWIN_NONUI` currently enabled.
+#[inline]
+pub fn darwin_nonui_active_count() -> usize {
+    NONUI_ACTIVE_ENTRIES.load(Ordering::Acquire)
+}
+
+/// Returns `PRIO_DARWIN_NONUI` state (`0` or `1`) for `pid` using a 0-lock default fast-path.
+#[inline]
+pub fn get_darwin_nonui(pid: u32) -> i32 {
+    if NONUI_ACTIVE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    NONUI_SHARDED_STATE[nonui_shard_index(pid)]
+        .map
+        .read()
+        .get(&pid)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Updates `PRIO_DARWIN_NONUI` state (`0` clears, `1` sets; other values return `EINVAL`).
+pub fn set_darwin_nonui(pid: u32, val: i32) -> BsdResult<()> {
+    if val != 0 && val != 1 {
+        return Err(Errno::Einval);
+    }
+    let mut map = NONUI_SHARDED_STATE[nonui_shard_index(pid)].map.write();
+    if val == 0 {
+        if map.remove(&pid).is_some() {
+            NONUI_ACTIVE_ENTRIES.fetch_sub(1, Ordering::Release);
+        }
+    } else if map.insert(pid, 1).is_none() {
+        NONUI_ACTIVE_ENTRIES.fetch_add(1, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Removes any `PRIO_DARWIN_NONUI` entry for exiting process `pid`.
+#[inline]
+pub fn cleanup_darwin_nonui(pid: u32) {
+    if NONUI_ACTIVE_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut map = NONUI_SHARDED_STATE[nonui_shard_index(pid)].map.write();
+    if map.remove(&pid).is_some() {
+        NONUI_ACTIVE_ENTRIES.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Darwin `getrusage(2)` `who` selectors (`xnu/bsd/sys/resource.h`).
 pub const RUSAGE_SELF: i32 = 0;
@@ -203,13 +298,13 @@ pub fn handle_sys_getrusage_p66(proc: &BsdProcess, who: i32, ru_va: u64) -> BsdR
 fn validate_priority_target(proc: &BsdProcess, which: i32, who: i32) -> BsdResult<()> {
     match which {
         PRIO_PROCESS | PRIO_PGRP | PRIO_USER | PRIO_DARWIN_THREAD | PRIO_DARWIN_PROCESS
-        | PRIO_DARWIN_BG => {}
+        | PRIO_DARWIN_BG | PRIO_DARWIN_NONUI => {}
         _ => return Err(Errno::Einval),
     }
     if who < 0 {
         return Err(Errno::Einval);
     }
-    if which == PRIO_PROCESS && who != 0 && (who as u32) != proc.pid {
+    if matches!(which, PRIO_PROCESS | PRIO_DARWIN_NONUI) && who != 0 && (who as u32) != proc.pid {
         let target_pid = who as u32;
         let exists = proc
             .vfs
@@ -226,7 +321,7 @@ fn validate_priority_target(proc: &BsdProcess, which: i32, who: i32) -> BsdResul
 }
 
 /// Handles Darwin `#96 SYS_SETPRIORITY(which, who, prio)` with `EACCES` check on
-/// unprivileged nice-value lowering and full `PRIO_DARWIN_BG` support.
+/// unprivileged nice-value lowering and full `PRIO_DARWIN_BG` / `PRIO_DARWIN_NONUI` support.
 pub fn handle_sys_setpriority_p66(
     proc: &BsdProcess,
     tid: u64,
@@ -237,6 +332,11 @@ pub fn handle_sys_setpriority_p66(
     let prio = frame.arg2_rdx as i32;
     validate_priority_target(proc, which, who)?;
 
+    if which == PRIO_DARWIN_NONUI {
+        let target_pid = if who == 0 { proc.pid } else { who as u32 };
+        set_darwin_nonui(target_pid, prio)?;
+        return Ok(0);
+    }
     if matches!(which, PRIO_PROCESS | PRIO_PGRP | PRIO_USER) {
         let clamped = prio.clamp(DARWIN_PRIO_MIN, DARWIN_PRIO_MAX);
         let current = ulock_getpriority(proc, tid, frame)? as i32;
@@ -248,7 +348,8 @@ pub fn handle_sys_setpriority_p66(
     ulock_setpriority(proc, tid, frame)
 }
 
-/// Handles Darwin `#100 SYS_GETPRIORITY(which, who)` with strict target validation.
+/// Handles Darwin `#100 SYS_GETPRIORITY(which, who)` with strict target validation
+/// and `PRIO_DARWIN_NONUI` support.
 pub fn handle_sys_getpriority_p66(
     proc: &BsdProcess,
     tid: u64,
@@ -257,6 +358,10 @@ pub fn handle_sys_getpriority_p66(
     let which = frame.arg0_rdi as i32;
     let who = frame.arg1_rsi as i32;
     validate_priority_target(proc, which, who)?;
+    if which == PRIO_DARWIN_NONUI {
+        let target_pid = if who == 0 { proc.pid } else { who as u32 };
+        return Ok(get_darwin_nonui(target_pid) as i64);
+    }
     ulock_getpriority(proc, tid, frame)
 }
 

@@ -11,7 +11,6 @@ pub use crate::iopolicysys_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
@@ -61,46 +60,48 @@ impl ProcTraceRing {
     }
 }
 
-/// Kernel-wide Stage M113 (`v21.3.0`) Disk/VFS I/O Tier Engine (`#322 iopolicysys`),
-/// Per-Process Lifecycle/Background Policy Controller (`#323 process_policy`),
-/// Thread CPI/Energy Self-Counters (`#186 thread_selfcounts`), Telemetry Command Sink
-/// (`#451 telemetry`), and 32-Slot Process Trace Ring (`#477 proc_trace_log`).
-struct TrackedMap<K, V> {
+/// Cache-line-aligned shard protecting a subset of per-PID policy entries.
+#[repr(align(64))]
+struct PolicyShard<K, V> {
     lock: IrqRwLock<BTreeMap<K, V>>,
-    active_entries: AtomicUsize,
 }
 
-struct TrackedMapWriteGuard<'a, K, V> {
-    guard: IrqRwWriteGuard<'a, BTreeMap<K, V>>,
-    active_entries: &'a AtomicUsize,
-}
-
-impl<K, V> Deref for TrackedMapWriteGuard<'_, K, V> {
-    type Target = BTreeMap<K, V>;
-    #[inline]
-    fn deref(&self) -> &BTreeMap<K, V> {
-        &self.guard
-    }
-}
-
-impl<K, V> DerefMut for TrackedMapWriteGuard<'_, K, V> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut BTreeMap<K, V> {
-        &mut self.guard
-    }
-}
-
-impl<K, V> Drop for TrackedMapWriteGuard<'_, K, V> {
-    fn drop(&mut self) {
-        self.active_entries
-            .store(self.guard.len(), Ordering::Release);
-    }
-}
-
-impl<K, V> TrackedMap<K, V> {
+impl<K, V> PolicyShard<K, V> {
     const fn new() -> Self {
         Self {
             lock: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+/// 16-shard 64B-aligned `IrqRwLock` map with an atomic `active_entries` counter
+/// enabling 0-lock fast-path reads and process-exit checks when empty.
+struct ShardedTrackedMap<K, V> {
+    shards: [PolicyShard<K, V>; IOPOL_SHARD_COUNT],
+    active_entries: AtomicUsize,
+}
+
+impl<K, V> ShardedTrackedMap<K, V> {
+    const fn new() -> Self {
+        Self {
+            shards: [
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+                PolicyShard::new(),
+            ],
             active_entries: AtomicUsize::new(0),
         }
     }
@@ -111,15 +112,26 @@ impl<K, V> TrackedMap<K, V> {
     }
 
     #[inline]
-    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<K, V>> {
-        self.lock.read()
+    fn read_pid(&self, pid: u32) -> IrqRwReadGuard<'_, BTreeMap<K, V>> {
+        self.shards[iopol_shard_index(pid)].lock.read()
     }
 
     #[inline]
-    fn write(&self) -> TrackedMapWriteGuard<'_, K, V> {
-        TrackedMapWriteGuard {
-            guard: self.lock.write(),
-            active_entries: &self.active_entries,
+    fn write_pid(&self, pid: u32) -> IrqRwWriteGuard<'_, BTreeMap<K, V>> {
+        self.shards[iopol_shard_index(pid)].lock.write()
+    }
+
+    #[inline]
+    fn record_insert_result(&self, prev_was_none: bool) {
+        if prev_was_none {
+            self.active_entries.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn record_removed(&self, removed: usize) {
+        if removed > 0 {
+            self.active_entries.fetch_sub(removed, Ordering::Release);
         }
     }
 }
@@ -129,11 +141,11 @@ impl<K, V> TrackedMap<K, V> {
 /// Thread CPI/Energy Self-Counters (`#186 thread_selfcounts`), Telemetry Command Sink
 /// (`#451 telemetry`), and 32-Slot Process Trace Ring (`#477 proc_trace_log`).
 pub struct IoPolicySysSubsystem {
-    /// Keyed by `(pid, scoped_tid, iop_scope, iop_iotype) -> iop_policy`,
+    /// 16-shard map keyed by `(pid, scoped_tid, iop_scope, iop_iotype) -> iop_policy`,
     /// where `scoped_tid == tid` for `IOPOL_SCOPE_THREAD` and `0` for process scopes.
-    iopol_table: TrackedMap<(u32, u64, i32, i32), i32>,
-    /// Keyed by `(eff_pid, policy) -> state_value`.
-    proc_policies: TrackedMap<(u32, i32), i32>,
+    iopol_table: ShardedTrackedMap<(u32, u64, i32, i32), i32>,
+    /// 16-shard map keyed by `(eff_pid, policy) -> state_value`.
+    proc_policies: ShardedTrackedMap<(u32, i32), i32>,
     /// 32-slot circular ring of `#477 proc_trace_log` `(pid, trace_addr)` entries.
     trace_ring: IrqRwLock<ProcTraceRing>,
     last_telemetry_arg: AtomicU64,
@@ -152,11 +164,11 @@ impl Default for IoPolicySysSubsystem {
 }
 
 impl IoPolicySysSubsystem {
-    /// Constructs a new `IoPolicySysSubsystem` with empty policy maps and trace ring.
+    /// Constructs a new `IoPolicySysSubsystem` with empty 16-shard policy maps and trace ring.
     pub const fn new() -> Self {
         Self {
-            iopol_table: TrackedMap::new(),
-            proc_policies: TrackedMap::new(),
+            iopol_table: ShardedTrackedMap::new(),
+            proc_policies: ShardedTrackedMap::new(),
             trace_ring: IrqRwLock::new(ProcTraceRing::new()),
             last_telemetry_arg: AtomicU64::new(0),
             throttled_scopes: AtomicUsize::new(0),
@@ -168,11 +180,22 @@ impl IoPolicySysSubsystem {
         }
     }
 
+    /// Returns the shard index (`0..16`) assigned to `pid`.
     #[inline]
-    fn count_throttled_entries(map: &BTreeMap<(u32, u64, i32, i32), i32>) -> usize {
-        map.values()
-            .filter(|&&pol| is_throttled_iopol_policy(pol))
-            .count()
+    pub const fn shard_for_pid(pid: u32) -> usize {
+        iopol_shard_index(pid)
+    }
+
+    /// Returns the number of active `#322 iopolicysys` entries across all 16 shards.
+    #[inline]
+    pub fn active_iopol_entries(&self) -> usize {
+        self.iopol_table.active_count()
+    }
+
+    /// Returns the number of active `#323 process_policy` entries across all 16 shards.
+    #[inline]
+    pub fn active_proc_policy_entries(&self) -> usize {
+        self.proc_policies.active_count()
     }
 
     /// Evaluates Darwin `#322 iopolicysys` (`IOPOL_CMD_GET` / `IOPOL_CMD_SET`) for `(pid, tid)`.
@@ -186,6 +209,13 @@ impl IoPolicySysSubsystem {
         if !is_valid_iopol_scope(param.iop_scope) || !is_valid_iopol_iotype(param.iop_iotype) {
             return Err(Errno::Einval);
         }
+        // `xnu-12377.121.6/bsd/kern/kern_resource.c`: entitled reserve access accepts
+        // only `IOPOL_SCOPE_PROCESS` or `IOPOL_SCOPE_THREAD`.
+        if param.iop_iotype == IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS
+            && !matches!(param.iop_scope, IOPOL_SCOPE_PROCESS | IOPOL_SCOPE_THREAD)
+        {
+            return Err(Errno::Einval);
+        }
         let scoped_tid = if param.iop_scope == IOPOL_SCOPE_THREAD {
             tid
         } else {
@@ -195,29 +225,36 @@ impl IoPolicySysSubsystem {
 
         match cmd {
             IOPOL_CMD_SET => {
-                if !is_valid_iopol_policy(param.iop_policy) {
+                if param.iop_iotype == IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS {
+                    if !is_valid_entitled_reserve_access_policy(param.iop_policy) {
+                        return Err(Errno::Einval);
+                    }
+                } else if !is_valid_iopol_policy(param.iop_policy) {
                     return Err(Errno::Einval);
                 }
                 {
-                    let mut table = self.iopol_table.write();
-                    table.insert(key, param.iop_policy);
-                    let throttled = Self::count_throttled_entries(&table);
-                    self.throttled_scopes.store(throttled, Ordering::Release);
+                    let mut table = self.iopol_table.write_pid(pid);
+                    let prev = table.insert(key, param.iop_policy);
+                    self.iopol_table.record_insert_result(prev.is_none());
+                    let prev_throttled = prev.map(is_throttled_iopol_policy).unwrap_or(false);
+                    let new_throttled = is_throttled_iopol_policy(param.iop_policy);
+                    if !prev_throttled && new_throttled {
+                        self.throttled_scopes.fetch_add(1, Ordering::Release);
+                    } else if prev_throttled && !new_throttled {
+                        self.throttled_scopes.fetch_sub(1, Ordering::Release);
+                    }
                 }
                 self.iopol_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(param.iop_policy)
             }
             IOPOL_CMD_GET => {
-                let default_pol = if param.iop_scope == IOPOL_SCOPE_DARWIN_BG {
-                    IOPOL_THROTTLE
-                } else {
-                    IOPOL_DEFAULT
-                };
+                let default_pol = default_iopol_policy(param.iop_scope, param.iop_iotype);
+                // 0-lock fast-path when no policy overrides exist in the subsystem.
                 let policy = if self.iopol_table.active_count() == 0 {
                     default_pol
                 } else {
                     self.iopol_table
-                        .read()
+                        .read_pid(pid)
                         .get(&key)
                         .copied()
                         .unwrap_or(default_pol)
@@ -258,17 +295,27 @@ impl IoPolicySysSubsystem {
 
         let val = match action {
             PROC_POLICY_ACTION_ENABLE => {
-                self.proc_policies.write().insert((eff_pid, policy), 1);
+                let prev = self
+                    .proc_policies
+                    .write_pid(eff_pid)
+                    .insert((eff_pid, policy), 1);
+                self.proc_policies.record_insert_result(prev.is_none());
                 1
             }
             PROC_POLICY_ACTION_DISABLE => {
-                self.proc_policies.write().insert((eff_pid, policy), 0);
+                let prev = self
+                    .proc_policies
+                    .write_pid(eff_pid)
+                    .insert((eff_pid, policy), 0);
+                self.proc_policies.record_insert_result(prev.is_none());
                 0
             }
             PROC_POLICY_ACTION_SET => {
-                self.proc_policies
-                    .write()
+                let prev = self
+                    .proc_policies
+                    .write_pid(eff_pid)
                     .insert((eff_pid, policy), subtype);
+                self.proc_policies.record_insert_result(prev.is_none());
                 subtype
             }
             PROC_POLICY_ACTION_GET => {
@@ -276,7 +323,7 @@ impl IoPolicySysSubsystem {
                     0
                 } else {
                     self.proc_policies
-                        .read()
+                        .read_pid(eff_pid)
                         .get(&(eff_pid, policy))
                         .copied()
                         .unwrap_or(0)
@@ -417,20 +464,47 @@ impl IoPolicySysSubsystem {
     }
 
     /// Purges all I/O tier and `process_policy` entries owned by exiting process `pid`
-    /// and recalculates `throttled_scopes`.
+    /// and updates `active_entries` and `throttled_scopes` for its shard.
     pub fn on_process_exit(&self, pid: u32) {
         if self.iopol_table.active_count() > 0
-            && self.iopol_table.read().keys().any(|&(p, _, _, _)| p == pid)
+            && self
+                .iopol_table
+                .read_pid(pid)
+                .keys()
+                .any(|&(p, _, _, _)| p == pid)
         {
-            let mut table = self.iopol_table.write();
-            table.retain(|&(p, _, _, _), _| p != pid);
-            let throttled = Self::count_throttled_entries(&table);
-            self.throttled_scopes.store(throttled, Ordering::Release);
+            let mut table = self.iopol_table.write_pid(pid);
+            let mut removed = 0usize;
+            let mut removed_throttled = 0usize;
+            table.retain(|&(p, _, _, _), &mut pol| {
+                if p == pid {
+                    removed += 1;
+                    if is_throttled_iopol_policy(pol) {
+                        removed_throttled += 1;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            self.iopol_table.record_removed(removed);
+            if removed_throttled > 0 {
+                self.throttled_scopes
+                    .fetch_sub(removed_throttled, Ordering::Release);
+            }
         }
         if self.proc_policies.active_count() > 0
-            && self.proc_policies.read().keys().any(|&(p, _)| p == pid)
+            && self
+                .proc_policies
+                .read_pid(pid)
+                .keys()
+                .any(|&(p, _)| p == pid)
         {
-            self.proc_policies.write().retain(|&(p, _), _| p != pid);
+            let mut map = self.proc_policies.write_pid(pid);
+            let before = map.len();
+            map.retain(|&(p, _), _| p != pid);
+            self.proc_policies
+                .record_removed(before.saturating_sub(map.len()));
         }
     }
 

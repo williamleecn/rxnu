@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Wave 9 Track 7: Lock-Free Empty Dynamic Mount Wrappers & 16-Shard 64B-Aligned
-//! VFS Metadata Overrides / `SCM_RIGHTS` Queues.
+//! Wave 15 Track 7: Lock-Free Empty Dynamic Mount Wrappers & 16-Shard 64B-Aligned
+//! `IrqRwLock` VFS Metadata Overrides / `SCM_RIGHTS` Queues.
 //!
 //! - `SyncedMountOption<T>` / `SyncedMountVec<T>`: `IrqRwLock`-backed mount tables
 //!   with a `Drop`-synced `AtomicBool` so empty lookup/stat/open fast-paths take **0 locks**.
 //! - `ShardedPathOverrideMap<V>`: `16` shards of `#[repr(align(64))] IrqRwLock<BTreeMap<String, V>>`
-//!   plus an `active_count: AtomicUsize` updated accurately on every mutation.
-//! - `ShardedScmRightsTable`: `16` shards of `#[repr(align(64))] IrqSpinLock<BTreeMap<u32, VecDeque<...>>>`
-//!   plus an `active_queues: AtomicUsize` so `recvmsg` skips locking when empty.
+//!   with per-shard and global `AtomicUsize` counters updated accurately on every mutation.
+//! - `ShardedScmRightsTable`: `16` shards of `#[repr(align(64))] IrqRwLock<BTreeMap<u32, VecDeque<...>>>`
+//!   with global `active_bundles` / `active_queues` and per-shard `count` atomics so `recvmsg`
+//!   skips locking in **0 lock acquisitions** globally when empty or for any empty shard.
 
 use super::OpenFile;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -18,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard, IrqSpinLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 pub const VFS_OVERRIDE_SHARDS: usize = 16;
 
@@ -48,37 +49,47 @@ pub fn vfs_scm_rights_shard_index(sid: rxnu_net::SocketId) -> usize {
 }
 
 #[repr(align(64))]
-pub(super) struct AlignedRwShard<T>(IrqRwLock<T>);
+pub(super) struct AlignedRwShard<T> {
+    lock: IrqRwLock<T>,
+    count: AtomicUsize,
+}
 
 impl<T> AlignedRwShard<T> {
     #[inline]
     const fn new(val: T) -> Self {
-        Self(IrqRwLock::new(val))
+        Self {
+            lock: IrqRwLock::new(val),
+            count: AtomicUsize::new(0),
+        }
     }
 
     #[inline]
     fn read(&self) -> IrqRwReadGuard<'_, T> {
-        self.0.read()
+        self.lock.read()
     }
 
     #[inline]
     fn write(&self) -> IrqRwWriteGuard<'_, T> {
-        self.0.write()
-    }
-}
-
-#[repr(align(64))]
-pub(super) struct AlignedSpinShard<T>(IrqSpinLock<T>);
-
-impl<T> AlignedSpinShard<T> {
-    #[inline]
-    const fn new(val: T) -> Self {
-        Self(IrqSpinLock::new(val))
+        self.lock.write()
     }
 
     #[inline]
-    fn lock(&self) -> rxnu_hal::sync::IrqSpinGuard<'_, T> {
-        self.0.lock()
+    fn count_lockfree(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn inc_count(&self, n: usize) {
+        if n != 0 {
+            self.count.fetch_add(n, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn dec_count(&self, n: usize) {
+        if n != 0 {
+            self.count.fetch_sub(n, Ordering::Release);
+        }
     }
 }
 
@@ -89,7 +100,7 @@ pub const fn vfs_override_shard_align() -> usize {
 
 /// Alignment (in bytes) of a single `ShardedScmRightsTable` shard (guaranteed `>= 64`).
 pub const fn scm_rights_shard_align() -> usize {
-    core::mem::align_of::<AlignedSpinShard<BTreeMap<u32, VecDeque<Vec<Arc<OpenFile>>>>>>()
+    core::mem::align_of::<AlignedRwShard<ScmRightsBucket>>()
 }
 
 // ---------------------------------------------------------------------------
@@ -323,11 +334,19 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
     }
 
     #[inline]
+    pub(crate) fn shard_count(&self, idx: usize) -> usize {
+        self.shards[idx & (VFS_OVERRIDE_SHARDS - 1)].count_lockfree()
+    }
+
+    #[inline]
     pub(crate) fn get(&self, key: &str) -> Option<V> {
         if self.is_empty_lockfree() {
             return None;
         }
         let idx = vfs_override_path_shard_index(key);
+        if self.shards[idx].count_lockfree() == 0 {
+            return None;
+        }
         self.shards[idx].read().get(key).copied()
     }
 
@@ -341,6 +360,7 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
         let mut g = self.shards[idx].write();
         let prev = g.insert(key, val);
         if prev.is_none() {
+            self.shards[idx].inc_count(1);
             self.active_count.fetch_add(1, Ordering::Release);
         }
         prev
@@ -351,9 +371,13 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
             return None;
         }
         let idx = vfs_override_path_shard_index(key);
+        if self.shards[idx].count_lockfree() == 0 {
+            return None;
+        }
         let mut g = self.shards[idx].write();
         let prev = g.remove(key);
         if prev.is_some() {
+            self.shards[idx].dec_count(1);
             self.active_count.fetch_sub(1, Ordering::Release);
         }
         prev
@@ -368,6 +392,7 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
         match (cur, next) {
             (None, Some(v)) => {
                 g.insert(key, v);
+                self.shards[idx].inc_count(1);
                 self.active_count.fetch_add(1, Ordering::Release);
             }
             (Some(_), Some(v)) => {
@@ -375,6 +400,7 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
             }
             (Some(_), None) => {
                 g.remove(&key);
+                self.shards[idx].dec_count(1);
                 self.active_count.fetch_sub(1, Ordering::Release);
             }
             (None, None) => {}
@@ -388,13 +414,20 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
         }
         let mut removed = 0usize;
         for shard in &self.shards {
+            if shard.count_lockfree() == 0 {
+                continue;
+            }
             let mut g = shard.write();
             if g.is_empty() {
                 continue;
             }
             let before = g.len();
             g.retain(&mut f);
-            removed += before - g.len();
+            let delta = before - g.len();
+            if delta != 0 {
+                shard.dec_count(delta);
+                removed += delta;
+            }
         }
         if removed != 0 {
             self.active_count.fetch_sub(removed, Ordering::Release);
@@ -408,9 +441,16 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
         }
         let mut removed = 0usize;
         for shard in &self.shards {
+            if shard.count_lockfree() == 0 {
+                continue;
+            }
             let mut g = shard.write();
-            removed += g.len();
+            let delta = g.len();
             g.clear();
+            if delta != 0 {
+                shard.dec_count(delta);
+                removed += delta;
+            }
         }
         if removed != 0 {
             self.active_count.fetch_sub(removed, Ordering::Release);
@@ -436,6 +476,9 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
         let mut removed = 0usize;
 
         for shard in &self.shards {
+            if shard.count_lockfree() == 0 {
+                continue;
+            }
             let mut g = shard.write();
             if g.is_empty() {
                 continue;
@@ -457,7 +500,11 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
                 }
             }
             g.retain(|k, _| k.as_str() != new_norm && !k.starts_with(&dst_prefix));
-            removed += before - g.len();
+            let delta = before - g.len();
+            if delta != 0 {
+                shard.dec_count(delta);
+                removed += delta;
+            }
         }
         if removed != 0 {
             self.active_count.fetch_sub(removed, Ordering::Release);
@@ -474,41 +521,44 @@ impl<V: Copy> ShardedPathOverrideMap<V> {
 
 type ScmRightsBucket = BTreeMap<rxnu_net::SocketId, VecDeque<Vec<Arc<OpenFile>>>>;
 
-/// 16-shard 64B-aligned `IrqSpinLock` table backing `SCM_RIGHTS` FD passing queues,
-/// with an `active_queues: AtomicUsize` empty fast-path so `recvmsg` skips locking when empty.
+/// 16-shard 64B-aligned `IrqRwLock` table backing `SCM_RIGHTS` FD passing queues,
+/// with global `active_bundles` / `active_queues` and per-shard bundle counters so
+/// `recvmsg` skips locking in **0 lock acquisitions** globally when empty or on any empty shard.
 pub(super) struct ShardedScmRightsTable {
-    shards: [AlignedSpinShard<ScmRightsBucket>; VFS_OVERRIDE_SHARDS],
+    shards: [AlignedRwShard<ScmRightsBucket>; VFS_OVERRIDE_SHARDS],
     active_queues: AtomicUsize,
+    active_bundles: AtomicUsize,
 }
 
 impl ShardedScmRightsTable {
     pub(super) const fn new() -> Self {
         Self {
             shards: [
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
-                AlignedSpinShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
+                AlignedRwShard::new(BTreeMap::new()),
             ],
             active_queues: AtomicUsize::new(0),
+            active_bundles: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     pub(super) fn has_any_lockfree(&self) -> bool {
-        self.active_queues.load(Ordering::Acquire) != 0
+        self.active_bundles.load(Ordering::Acquire) != 0
     }
 
     #[inline]
@@ -516,12 +566,37 @@ impl ShardedScmRightsTable {
         self.active_queues.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub(super) fn active_bundles(&self) -> usize {
+        self.active_bundles.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn shard_bundles(&self, idx: usize) -> usize {
+        self.shards[idx & (VFS_OVERRIDE_SHARDS - 1)].count_lockfree()
+    }
+
+    #[inline]
+    pub(super) fn peek_has_bundle(&self, sid: rxnu_net::SocketId) -> bool {
+        if !self.has_any_lockfree() {
+            return false;
+        }
+        let idx = vfs_scm_rights_shard_index(sid);
+        if self.shards[idx].count_lockfree() == 0 {
+            return false;
+        }
+        self.shards[idx]
+            .read()
+            .get(&sid)
+            .is_some_and(|q| !q.is_empty())
+    }
+
     pub(super) fn push(&self, peer_sid: rxnu_net::SocketId, files: Vec<Arc<OpenFile>>) {
         if files.is_empty() {
             return;
         }
         let idx = vfs_scm_rights_shard_index(peer_sid);
-        let mut g = self.shards[idx].lock();
+        let mut g = self.shards[idx].write();
         let inserted_new = if let Some(q) = g.get_mut(&peer_sid) {
             q.push_back(files);
             false
@@ -531,6 +606,8 @@ impl ShardedScmRightsTable {
             g.insert(peer_sid, q);
             true
         };
+        self.shards[idx].inc_count(1);
+        self.active_bundles.fetch_add(1, Ordering::Release);
         if inserted_new {
             self.active_queues.fetch_add(1, Ordering::Release);
         }
@@ -541,13 +618,20 @@ impl ShardedScmRightsTable {
             return;
         }
         let idx = vfs_scm_rights_shard_index(peer_sid);
-        let mut g = self.shards[idx].lock();
-        let emptied = if let Some(q) = g.get_mut(&peer_sid) {
-            let _ = q.pop_back();
-            q.is_empty()
+        if self.shards[idx].count_lockfree() == 0 {
+            return;
+        }
+        let mut g = self.shards[idx].write();
+        let (popped, emptied) = if let Some(q) = g.get_mut(&peer_sid) {
+            let p = q.pop_back().is_some();
+            (p, q.is_empty())
         } else {
-            false
+            return;
         };
+        if popped {
+            self.shards[idx].dec_count(1);
+            self.active_bundles.fetch_sub(1, Ordering::Release);
+        }
         if emptied {
             g.remove(&peer_sid);
             self.active_queues.fetch_sub(1, Ordering::Release);
@@ -559,18 +643,47 @@ impl ShardedScmRightsTable {
             return None;
         }
         let idx = vfs_scm_rights_shard_index(sid);
-        let mut g = self.shards[idx].lock();
+        if self.shards[idx].count_lockfree() == 0 {
+            return None;
+        }
+        let mut g = self.shards[idx].write();
         let (res, emptied) = if let Some(q) = g.get_mut(&sid) {
             let r = q.pop_front();
             (r, q.is_empty())
         } else {
             return None;
         };
+        if res.is_some() {
+            self.shards[idx].dec_count(1);
+            self.active_bundles.fetch_sub(1, Ordering::Release);
+        }
         if emptied {
             g.remove(&sid);
             self.active_queues.fetch_sub(1, Ordering::Release);
         }
         res
+    }
+
+    /// Removes and drops all pending `SCM_RIGHTS` bundles queued for `sid` (socket-close cleanup).
+    pub(super) fn remove_socket(&self, sid: rxnu_net::SocketId) -> usize {
+        if !self.has_any_lockfree() {
+            return 0;
+        }
+        let idx = vfs_scm_rights_shard_index(sid);
+        if self.shards[idx].count_lockfree() == 0 {
+            return 0;
+        }
+        let mut g = self.shards[idx].write();
+        let Some(q) = g.remove(&sid) else {
+            return 0;
+        };
+        let drained = q.len();
+        if drained != 0 {
+            self.shards[idx].dec_count(drained);
+            self.active_bundles.fetch_sub(drained, Ordering::Release);
+        }
+        self.active_queues.fetch_sub(1, Ordering::Release);
+        drained
     }
 }
 
@@ -598,5 +711,45 @@ impl super::RamFs {
     /// Lock-free count of sockets with pending `SCM_RIGHTS` FD queues.
     pub fn scm_rights_active_queues(&self) -> usize {
         self.scm_rights_queues.active_queues()
+    }
+
+    /// Lock-free count of pending `SCM_RIGHTS` FD bundles across all 16 shards.
+    pub fn scm_rights_active_bundles(&self) -> usize {
+        self.scm_rights_queues.active_bundles()
+    }
+
+    /// Lock-free count of pending `SCM_RIGHTS` FD bundles in shard `idx`.
+    pub fn scm_rights_shard_bundles(&self, idx: usize) -> usize {
+        self.scm_rights_queues.shard_bundles(idx)
+    }
+
+    /// Lock-free / shared-read check for whether `sid` has a pending `SCM_RIGHTS` bundle.
+    pub fn peek_scm_rights(&self, sid: rxnu_net::SocketId) -> bool {
+        self.scm_rights_queues.peek_has_bundle(sid)
+    }
+
+    /// Drops all pending `SCM_RIGHTS` bundles queued for `sid` (0 locks when empty/other shard).
+    pub fn clear_scm_rights_for_socket(&self, sid: rxnu_net::SocketId) -> usize {
+        self.scm_rights_queues.remove_socket(sid)
+    }
+
+    /// Lock-free per-shard count for `bsd_flags` overrides.
+    pub fn bsd_flags_shard_count(&self, idx: usize) -> usize {
+        self.bsd_flags.shard_count(idx)
+    }
+
+    /// Concurrent shared-read lookup for `bsd_flags` (0 locks when empty/other shard).
+    pub fn get_bsd_flags_override(&self, path: &str) -> Option<u32> {
+        self.bsd_flags.get(path)
+    }
+
+    /// Inserts or updates a `bsd_flags` override for `path`.
+    pub fn set_bsd_flags_override(&self, path: String, flags: u32) -> Option<u32> {
+        self.bsd_flags.insert(path, flags)
+    }
+
+    /// Removes a `bsd_flags` override for `path` (0 locks when empty/other shard).
+    pub fn remove_bsd_flags_override(&self, path: &str) -> Option<u32> {
+        self.bsd_flags.remove(path)
     }
 }

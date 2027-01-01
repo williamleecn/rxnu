@@ -221,7 +221,10 @@ impl RamFs {
                 0xFDFF_FFFFu32 & !(ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID | ATTR_CMN_GRPUUID);
             let valid_vol = 0xF0FF_FFFFu32;
             let valid_dir = 0x0000_003Fu32;
-            let valid_file = 0x0000_363Fu32;
+            let valid_file = 0x0000_363Fu32
+                | ATTR_FILE_FORKCOUNT
+                | ATTR_FILE_DATAEXTENTS
+                | ATTR_FILE_RSRCEXTENTS;
             for base in [0usize, 20usize] {
                 va[base..base + 4].copy_from_slice(&valid_cmn.to_le_bytes());
                 va[base + 4..base + 8].copy_from_slice(&valid_vol.to_le_bytes());

@@ -48,10 +48,95 @@ pub struct SmpRing3Report {
     pub tlb_shootdown_acks_delta: u64,
 }
 
+/// 64-byte cache-line-aligned per-CPU Ring 3 run-queue slot with atomic pending-count mirror.
+#[repr(align(64))]
+pub struct AlignedRing3QueueSlot {
+    queue: IrqSpinLock<VecDeque<SmpThreadLaunch>>,
+    pending_count: AtomicUsize,
+}
+
+impl AlignedRing3QueueSlot {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            queue: IrqSpinLock::new(VecDeque::new()),
+            pending_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn push_back(&self, item: SmpThreadLaunch) {
+        let mut q = self.queue.lock();
+        q.push_back(item);
+        self.pending_count.store(q.len(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn pop_front(&self) -> Option<SmpThreadLaunch> {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut q = self.queue.lock();
+        let item = q.pop_front();
+        self.pending_count.store(q.len(), Ordering::Release);
+        item
+    }
+
+    #[inline]
+    pub fn pop_back(&self) -> Option<SmpThreadLaunch> {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut q = self.queue.lock();
+        let item = q.pop_back();
+        self.pending_count.store(q.len(), Ordering::Release);
+        item
+    }
+
+    #[inline]
+    pub fn clear(&self) -> usize {
+        let mut q = self.queue.lock();
+        let dropped = q.len();
+        q.clear();
+        self.pending_count.store(0, Ordering::Release);
+        dropped
+    }
+
+    #[inline]
+    pub fn pending_count(&self) -> usize {
+        self.pending_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn pending_count_relaxed(&self) -> usize {
+        self.pending_count.load(Ordering::Relaxed)
+    }
+}
+
+/// Returns the alignment (in bytes) of a per-CPU `AlignedRing3QueueSlot`.
+#[inline]
+pub const fn smp_ring3_slot_alignment() -> usize {
+    core::mem::align_of::<AlignedRing3QueueSlot>()
+}
+
+/// Returns the stride/size (in bytes) of a per-CPU `AlignedRing3QueueSlot`.
+#[inline]
+pub const fn smp_ring3_slot_size() -> usize {
+    core::mem::size_of::<AlignedRing3QueueSlot>()
+}
+
+/// Returns the pending Ring 3 thread count on `cpu` for the active global session, or `0` if idle.
+#[inline]
+pub fn smp_ring3_pending_count(cpu: usize) -> usize {
+    let g = GLOBAL_SMP_RING3_SESSION.lock();
+    g.as_ref().map(|sess| sess.rq.pending_count(cpu)).unwrap_or(0)
+}
+
 /// Multi-Core Per-Processor RunQueue + Work-Stealing Engine for `BsdThread`s (`0..MAX_SMP_CPUS`).
 pub struct SmpRing3RunQueue {
     cpu_count: usize,
-    queues: [IrqSpinLock<VecDeque<SmpThreadLaunch>>; MAX_SMP_CPUS],
+    queues: [AlignedRing3QueueSlot; MAX_SMP_CPUS],
+    total_pending: AtomicUsize,
     work_steals: AtomicU64,
     completed_threads: AtomicUsize,
     per_cpu_threads_ran: [AtomicU64; MAX_SMP_CPUS],
@@ -65,7 +150,8 @@ impl SmpRing3RunQueue {
         let clamped = cpu_count.clamp(1, MAX_SMP_CPUS);
         Arc::new(Self {
             cpu_count: clamped,
-            queues: core::array::from_fn(|_| IrqSpinLock::new(VecDeque::new())),
+            queues: core::array::from_fn(|_| AlignedRing3QueueSlot::new()),
+            total_pending: AtomicUsize::new(0),
             work_steals: AtomicU64::new(0),
             completed_threads: AtomicUsize::new(0),
             per_cpu_threads_ran: core::array::from_fn(|_| AtomicU64::new(0)),
@@ -78,23 +164,56 @@ impl SmpRing3RunQueue {
     pub fn enqueue(&self, item: SmpThreadLaunch) {
         let slot = item.preferred_cpu % self.cpu_count;
         item.proc.register_thread(item.tid, item.ctx.user_gs_base);
-        self.queues[slot].lock().push_back(item);
+        self.queues[slot].push_back(item);
+        self.total_pending.fetch_add(1, Ordering::Release);
     }
 
     /// Pops from `cpu_slot`'s local queue front, or steals from the tail of the busiest remote core!
     pub fn pop_local_or_steal(&self, cpu_slot: usize) -> Option<(SmpThreadLaunch, bool)> {
         let local_slot = cpu_slot % self.cpu_count;
-        if let Some(t) = self.queues[local_slot].lock().pop_front() {
+        if let Some(t) = self.queues[local_slot].pop_front() {
+            self.total_pending.fetch_sub(1, Ordering::AcqRel);
             return Some((t, false));
+        }
+        if self.total_pending.load(Ordering::Acquire) == 0 {
+            return None;
         }
         for delta in 1..self.cpu_count {
             let victim = (local_slot + delta) % self.cpu_count;
-            if let Some(stolen) = self.queues[victim].lock().pop_back() {
+            if self.queues[victim].pending_count_relaxed() == 0 {
+                continue;
+            }
+            if let Some(stolen) = self.queues[victim].pop_back() {
+                self.total_pending.fetch_sub(1, Ordering::AcqRel);
                 self.work_steals.fetch_add(1, Ordering::AcqRel);
                 return Some((stolen, true));
             }
         }
         None
+    }
+
+    #[inline]
+    pub fn pending_count(&self, cpu_slot: usize) -> usize {
+        self.queues[cpu_slot % self.cpu_count].pending_count()
+    }
+
+    #[inline]
+    pub fn total_pending(&self) -> usize {
+        self.total_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn clear_cpu(&self, cpu_slot: usize) -> usize {
+        let dropped = self.queues[cpu_slot % self.cpu_count].clear();
+        if dropped > 0 {
+            self.total_pending.fetch_sub(dropped, Ordering::AcqRel);
+        }
+        dropped
+    }
+
+    #[inline]
+    pub fn queue_slot_addr(&self, cpu_slot: usize) -> usize {
+        &self.queues[cpu_slot % self.cpu_count] as *const AlignedRing3QueueSlot as usize
     }
 
     #[inline]

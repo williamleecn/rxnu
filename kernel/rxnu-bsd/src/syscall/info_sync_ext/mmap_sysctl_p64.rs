@@ -4,6 +4,41 @@
 
 use super::*;
 
+// Darwin 25 `bsd/sys/mman.h` extended `mmap(2)` flags (`xnu-12377.121.6`).
+#[allow(dead_code)]
+pub const MAP_RENAME: i32 = 0x0020;
+#[allow(dead_code)]
+pub const MAP_NORESERVE: i32 = 0x0040;
+#[allow(dead_code)]
+pub const MAP_NOEXTEND: i32 = 0x0100;
+#[allow(dead_code)]
+pub const MAP_HASSEMAPHORE: i32 = 0x0200;
+#[allow(dead_code)]
+pub const MAP_NOCACHE: i32 = 0x0400;
+pub const MAP_JIT: i32 = 0x0800;
+pub const MAP_RESILIENT_CODESIGN: i32 = 0x2000;
+pub const MAP_RESILIENT_MEDIA: i32 = 0x4000;
+pub const MAP_32BIT: i32 = 0x8000;
+pub const MAP_TRANSLATED_ALLOW_EXECUTE: i32 = 0x2_0000;
+pub const MAP_UNIX03: i32 = 0x4_0000;
+pub const MAP_TPRO: i32 = 0x8_0000;
+
+// Darwin 25 `bsd/sys/mman.h` `posix_madvise(2)` / `madvise(2)` advice values (`xnu-12377.121.6`).
+#[allow(dead_code)]
+pub const POSIX_MADV_NORMAL: i32 = 0;
+#[allow(dead_code)]
+pub const POSIX_MADV_RANDOM: i32 = 1;
+#[allow(dead_code)]
+pub const POSIX_MADV_SEQUENTIAL: i32 = 2;
+#[allow(dead_code)]
+pub const POSIX_MADV_WILLNEED: i32 = 3;
+#[allow(dead_code)]
+pub const POSIX_MADV_DONTNEED: i32 = 4;
+#[allow(dead_code)]
+pub const MADV_PAGEOUT: i32 = 10;
+#[allow(dead_code)]
+pub const MADV_ZERO: i32 = 11;
+
 impl XnuSyscallRouter {
     pub(in crate::syscall) fn handle_mmap_or_sysctl_p64(
         &self,
@@ -24,21 +59,22 @@ impl XnuSyscallRouter {
                 if len == 0 {
                     return Err(Errno::Einval);
                 }
-                const DARWIN_MAP_RESILIENT_CODESIGN: i32 = 0x2000;
-                const DARWIN_MAP_RESILIENT_MEDIA: i32 = 0x4000;
-                const DARWIN_MAP_32BIT: i32 = 0x8000;
-                const DARWIN_MAP_UNIX03: i32 = 0x4_0000;
-                const DARWIN_MAP_TPRO: i32 = 0x8_0000;
                 const VM_FLAGS_MMAP_ANON_ALLOWED: u32 = 0xFF07_0006;
 
                 let is_anon = (flags & MAP_ANON) != 0;
                 let is_fixed = (flags & MAP_FIXED) != 0;
-                let is_jit = (flags & crate::macos_cli_clang_git_consts::DARWIN_MAP_JIT) != 0;
-                let is_resilient = (flags & (DARWIN_MAP_RESILIENT_CODESIGN | DARWIN_MAP_RESILIENT_MEDIA)) != 0;
+                let is_jit = (flags & MAP_JIT) != 0;
+                let is_resilient = (flags & (MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA)) != 0;
+
+                // Per `xnu-12377.121.6/bsd/kern/kern_mman.c`: `MAP_TRANSLATED_ALLOW_EXECUTE`
+                // is only permitted for translated (`P_TRANSLATED`) processes; reject native callers.
+                if (flags & MAP_TRANSLATED_ALLOW_EXECUTE) != 0 {
+                    return Err(Errno::Einval);
+                }
 
                 let share_bits = flags & (MAP_PRIVATE | MAP_SHARED);
                 if share_bits == (MAP_PRIVATE | MAP_SHARED)
-                    || ((flags & DARWIN_MAP_UNIX03) != 0 && share_bits == 0)
+                    || ((flags & MAP_UNIX03) != 0 && share_bits == 0)
                     || (is_fixed && (addr & 0xFFF) != 0)
                 {
                     return Err(Errno::Einval);
@@ -46,19 +82,19 @@ impl XnuSyscallRouter {
                 if (file_off as i64) < 0 || (!is_anon && (file_off & 0xFFF) != 0) {
                     return Err(Errno::Einval);
                 }
-                if is_jit && (!is_anon || is_fixed || (flags & MAP_SHARED) != 0 || is_resilient || (flags & DARWIN_MAP_TPRO) != 0) {
+                if is_jit && (!is_anon || is_fixed || (flags & MAP_SHARED) != 0 || is_resilient || (flags & MAP_TPRO) != 0) {
                     return Err(Errno::Einval);
                 }
-                if is_resilient && (is_anon || is_jit || (flags & DARWIN_MAP_TPRO) != 0) {
+                if is_resilient && (is_anon || is_jit || (flags & MAP_TPRO) != 0) {
                     return Err(Errno::Einval);
                 }
-                if (flags & DARWIN_MAP_RESILIENT_CODESIGN) != 0 {
+                if (flags & MAP_RESILIENT_CODESIGN) != 0 {
                     let bad_prot = if (flags & MAP_PRIVATE) != 0 { 0x04 } else { 0x06 };
                     if (frame.arg2_rdx as i32 & bad_prot) != 0 {
                         return Err(Errno::Eperm);
                     }
                 }
-                if (flags & DARWIN_MAP_TPRO) != 0 && ((prot_raw & 0x04) != 0 || (prot_raw & 0x02) == 0) {
+                if (flags & MAP_TPRO) != 0 && ((prot_raw & 0x04) != 0 || (prot_raw & 0x02) == 0) {
                     return Err(Errno::Eperm);
                 }
                 if is_anon && fd != -1 && ((fd as u32) & !VM_FLAGS_MMAP_ANON_ALLOWED) != 0 {
@@ -71,7 +107,7 @@ impl XnuSyscallRouter {
                     is_jit || (proc.task.is_single_user_null_bootstrap() && is_anon);
                 let prot = VmProt::from_mach_prot_for_jit(prot_raw & 0x07, allow_rwx)
                     .map_err(Errno::from_kern_return)?;
-                let is_32bit = (flags & DARWIN_MAP_32BIT) != 0;
+                let is_32bit = (flags & MAP_32BIT) != 0;
                 if is_fixed && addr != 0 {
                     let end = addr.saturating_add((len.saturating_add(0xFFF) & !0xFFF) as u64);
                     for s in crate::vm_map_seal_v38::GLOBAL_VM_MAP_SEAL_V38.snapshot_sealed_regions() {

@@ -119,11 +119,28 @@ impl RamFs {
         if (cmn & ATTR_CMN_FLAGS) != 0 {
             b.push_u32(0, ATTR_CMN_FLAGS, self.get_path_bsd_flags(full_path, false));
         }
+        let use_ext = (options & FSOPT_ATTR_CMN_EXTENDED) != 0;
+        let named_xattr_blob = if !use_ext
+            && (cmn & (ATTR_CMN_NAMEDATTRCOUNT | ATTR_CMN_NAMEDATTRLIST)) != 0
+        {
+            self.list_xattrs_nul_blob(full_path, 0).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if (cmn & ATTR_CMN_GEN_COUNT) != 0 {
-            b.push_u32(0, ATTR_CMN_GEN_COUNT, 1);
+            if use_ext {
+                b.push_u32(0, ATTR_CMN_GEN_COUNT, 1);
+            } else {
+                let count = named_xattr_blob.iter().filter(|&&byte| byte == 0).count() as u32;
+                b.push_u32(0, ATTR_CMN_NAMEDATTRCOUNT, count);
+            }
         }
         if (cmn & ATTR_CMN_DOCUMENT_ID) != 0 {
-            b.push_u32(0, ATTR_CMN_DOCUMENT_ID, 0);
+            if use_ext {
+                b.push_u32(0, ATTR_CMN_DOCUMENT_ID, 0);
+            } else {
+                b.push_var_bytes(0, ATTR_CMN_NAMEDATTRLIST, &named_xattr_blob);
+            }
         }
         if (cmn & ATTR_CMN_USERACCESS) != 0 {
             let ua = compute_vnode_useraccess(
@@ -206,6 +223,20 @@ impl RamFs {
             let fa = alp.fileattr;
             let sz = st.size as i64;
             let alloc_sz = ((st.size + 4095) & !4095) as i64;
+            let need_rsrc = (fa
+                & (ATTR_FILE_FORKCOUNT
+                    | ATTR_FILE_RSRCLENGTH
+                    | ATTR_FILE_RSRCALLOCSIZE
+                    | ATTR_FILE_RSRCEXTENTS))
+                != 0;
+            let rsrc_len = if need_rsrc {
+                self.get_xattr(full_path, "com.apple.ResourceFork", 0)
+                    .map(|v| v.len() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let rsrc_alloc_sz = ((rsrc_len + 4095) & !4095) as i64;
             if (fa & ATTR_FILE_LINKCOUNT) != 0 {
                 let nlink = self.effective_nlink_for_path(full_path, eff_mode) as u32;
                 b.push_u32(3, ATTR_FILE_LINKCOUNT, nlink);
@@ -227,17 +258,41 @@ impl RamFs {
                     crate::macos_cli_top_ps::darwin_rdev_for_dev_path(full_path, st.ino, eff_mode);
                 b.push_u32(3, ATTR_FILE_DEVTYPE, rdev);
             }
+            if (fa & ATTR_FILE_FORKCOUNT) != 0 {
+                let fork_count = if rsrc_len > 0 { 2u32 } else { 1u32 };
+                b.push_u32(3, ATTR_FILE_FORKCOUNT, fork_count);
+            }
             if (fa & ATTR_FILE_DATALENGTH) != 0 {
                 b.push_i64(3, ATTR_FILE_DATALENGTH, sz);
             }
             if (fa & ATTR_FILE_DATAALLOCSIZE) != 0 {
                 b.push_i64(3, ATTR_FILE_DATAALLOCSIZE, alloc_sz);
             }
+            if (fa & ATTR_FILE_DATAEXTENTS) != 0 {
+                let mut ext = [0u8; EXTENTRECORD_SIZE];
+                if st.size > 0 {
+                    let start_blk = (st.ino as u32) | 1;
+                    let blk_cnt = ((st.size + 4095) / 4096) as u32;
+                    ext[0..4].copy_from_slice(&start_blk.to_le_bytes());
+                    ext[4..8].copy_from_slice(&blk_cnt.to_le_bytes());
+                }
+                b.push_fixed_bytes(3, ATTR_FILE_DATAEXTENTS, &ext);
+            }
             if (fa & ATTR_FILE_RSRCLENGTH) != 0 {
-                b.push_i64(3, ATTR_FILE_RSRCLENGTH, 0);
+                b.push_i64(3, ATTR_FILE_RSRCLENGTH, rsrc_len as i64);
             }
             if (fa & ATTR_FILE_RSRCALLOCSIZE) != 0 {
-                b.push_i64(3, ATTR_FILE_RSRCALLOCSIZE, 0);
+                b.push_i64(3, ATTR_FILE_RSRCALLOCSIZE, rsrc_alloc_sz);
+            }
+            if (fa & ATTR_FILE_RSRCEXTENTS) != 0 {
+                let mut ext = [0u8; EXTENTRECORD_SIZE];
+                if rsrc_len > 0 {
+                    let start_blk = ((st.ino as u32).wrapping_add(1024)) | 1;
+                    let blk_cnt = ((rsrc_len + 4095) / 4096) as u32;
+                    ext[0..4].copy_from_slice(&start_blk.to_le_bytes());
+                    ext[4..8].copy_from_slice(&blk_cnt.to_le_bytes());
+                }
+                b.push_fixed_bytes(3, ATTR_FILE_RSRCEXTENTS, &ext);
             }
         }
 

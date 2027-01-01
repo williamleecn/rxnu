@@ -2,7 +2,6 @@
 //! `/dev/oslog` Firehose `LOGBUFFERMAP` / `LOGFLUSHED` / `LOGREGISTER`, `/dev/oslog_stream`, `kern.msgbuf`).
 
 use super::oslog_consts::*;
-use super::types::RamFsPageSource;
 use super::*;
 use crate::proc::BsdProcess;
 use alloc::collections::VecDeque;
@@ -112,9 +111,46 @@ impl SyncedOsLogState {
     }
 }
 
+/// `IrqRwLock`-backed `FilePageSource` for `/dev/oslog` firehose buffers so
+/// `file_len()` executes in **0 lock acquisitions** and concurrent readers share `.read()`.
+struct OsLogFirehosePageSource {
+    cache_id: Arc<AtomicU64>,
+    buf: Arc<rxnu_hal::sync::IrqRwLock<Vec<u8>>>,
+    len: Arc<AtomicUsize>,
+}
+
+impl FilePageSource for OsLogFirehosePageSource {
+    #[inline]
+    fn cache_id(&self) -> u64 {
+        self.cache_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn file_len(&self) -> u64 {
+        self.len.load(Ordering::Acquire) as u64
+    }
+
+    fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
+        let total = self.len.load(Ordering::Acquire);
+        let off = file_offset as usize;
+        if off >= total || dst.is_empty() {
+            return Ok(0);
+        }
+        let g = self.buf.read();
+        if off >= g.len() {
+            return Ok(0);
+        }
+        let take = (g.len() - off).min(dst.len());
+        dst[..take].copy_from_slice(&g[off..off + take]);
+        Ok(take)
+    }
+}
+
 pub struct OsLogSubsystem {
     firehose_cache_id: Arc<AtomicU64>,
-    firehose_buf: Arc<IrqSpinLock<Vec<u8>>>,
+    firehose_buf: Arc<rxnu_hal::sync::IrqRwLock<Vec<u8>>>,
+    firehose_len: Arc<AtomicUsize>,
+    firehose_events: AtomicUsize,
     state: SyncedOsLogState,
 }
 
@@ -138,6 +174,88 @@ impl OsLogSubsystem {
     #[inline]
     pub fn ring_len_bytes(&self) -> usize {
         self.state.ring_len_bytes.load(Ordering::Acquire)
+    }
+
+    /// Lock-free atomic length (in bytes) of the firehose kernel buffer.
+    #[inline]
+    pub fn firehose_len(&self) -> usize {
+        self.firehose_len.load(Ordering::Acquire)
+    }
+
+    /// Lock-free atomic count of events written to the firehose/oslog subsystem.
+    #[inline]
+    pub fn firehose_events(&self) -> usize {
+        self.firehose_events.load(Ordering::Acquire)
+    }
+
+    /// Lock-free empty check for the firehose kernel buffer.
+    #[inline]
+    pub fn firehose_is_empty(&self) -> bool {
+        self.firehose_len.load(Ordering::Acquire) == 0
+    }
+
+    /// Snapshots the firehose buffer under a shared `.read()` lock (0 locks when empty).
+    pub fn snapshot_firehose_bytes(&self) -> Vec<u8> {
+        if self.firehose_len.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.firehose_buf.read().clone()
+    }
+
+    /// Reads a slice from the firehose buffer under a shared `.read()` lock (0 locks when empty/OOB).
+    pub fn read_firehose_slice(&self, offset: usize, dst: &mut [u8]) -> usize {
+        if dst.is_empty() || offset >= self.firehose_len.load(Ordering::Acquire) {
+            return 0;
+        }
+        let g = self.firehose_buf.read();
+        if offset >= g.len() {
+            return 0;
+        }
+        let take = (g.len() - offset).min(dst.len());
+        dst[..take].copy_from_slice(&g[offset..offset + take]);
+        take
+    }
+
+    /// Writes bytes into the firehose buffer under `.write()`, syncing atomic mirrors.
+    pub fn write_firehose_bytes(&self, offset: usize, data: &[u8]) -> BsdResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut g = self.firehose_buf.write();
+        let end = offset.checked_add(data.len()).ok_or(Errno::Einval)?;
+        if end > g.len() {
+            g.resize(end, 0);
+        }
+        g[offset..end].copy_from_slice(data);
+        self.firehose_len.store(g.len(), Ordering::Release);
+        self.firehose_events.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Truncates the firehose buffer to 0 bytes and resets `firehose_events` to 0.
+    pub fn truncate_firehose(&self) {
+        if self.firehose_len.load(Ordering::Acquire) == 0
+            && self.firehose_events.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let mut g = self.firehose_buf.write();
+        g.clear();
+        self.firehose_len.store(0, Ordering::Release);
+        self.firehose_events.store(0, Ordering::Release);
+    }
+
+    /// Lock-free empty-drain check: returns `None` in 0 locks when no events or buffer bytes exist;
+    /// otherwise snapshots the firehose buffer under shared `.read()` and clears `firehose_events`.
+    pub fn drain_firehose_events_if_any(&self) -> Option<Vec<u8>> {
+        if self.firehose_events.load(Ordering::Acquire) == 0
+            || self.firehose_len.load(Ordering::Acquire) == 0
+        {
+            return None;
+        }
+        let snap = self.firehose_buf.read().clone();
+        self.firehose_events.store(0, Ordering::Release);
+        Some(snap)
     }
 
     pub fn snapshot_ring_text(&self) -> Vec<u8> {
@@ -166,18 +284,22 @@ impl OsLogSubsystem {
         let bitmap: u64 = (1u64 << FIREHOSE_KERNEL_CHUNK_COUNT) - 1;
         fh[512..520].copy_from_slice(&bitmap.to_le_bytes()); // fbb_bitmap
         fh[520..528].copy_from_slice(&bank_state.to_le_bytes()); // fbb_limits
+        let initial_len = fh.len();
 
         Self {
             firehose_cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
-            firehose_buf: Arc::new(IrqSpinLock::new(fh)),
+            firehose_buf: Arc::new(rxnu_hal::sync::IrqRwLock::new(fh)),
+            firehose_len: Arc::new(AtomicUsize::new(initial_len)),
+            firehose_events: AtomicUsize::new(0),
             state: SyncedOsLogState::new(DEFAULT_KERN_MSGBUF_BYTES as usize),
         }
     }
 
     pub fn firehose_page_source(&self) -> Arc<dyn FilePageSource> {
-        Arc::new(RamFsPageSource {
+        Arc::new(OsLogFirehosePageSource {
             cache_id: Arc::clone(&self.firehose_cache_id),
             buf: Arc::clone(&self.firehose_buf),
+            len: Arc::clone(&self.firehose_len),
         })
     }
 
@@ -262,6 +384,7 @@ impl OsLogSubsystem {
             let drop_n = g.msgbuf_text.len() - g.msgbuf_limit;
             g.msgbuf_text.drain(..drop_n);
         }
+        self.firehose_events.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

@@ -195,9 +195,82 @@ impl SyncedProcKqueues {
     }
 }
 
+/// `IrqRwLock<Vec<u8>>` with a `Drop`-synced `AtomicUsize` length mirror so
+/// empty checks and length polling take **0 lock acquisitions**, and concurrent
+/// readers share `.read()`. Legacy `.lock()` delegates to `.write()`.
+pub(crate) struct SyncedByteBuf {
+    inner: IrqRwLock<Vec<u8>>,
+    len: AtomicUsize,
+}
+
+pub(crate) struct SyncedByteBufWriteGuard<'a> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, Vec<u8>>,
+    len: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for SyncedByteBufWriteGuard<'_> {
+    type Target = Vec<u8>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for SyncedByteBufWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedByteBufWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.len.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl SyncedByteBuf {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(Vec::new()),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len_lockfree(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty_lockfree(&self) -> bool {
+        self.len_lockfree() == 0
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Vec<u8>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> SyncedByteBufWriteGuard<'_> {
+        SyncedByteBufWriteGuard {
+            guard: self.inner.write(),
+            len: &self.len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> SyncedByteBufWriteGuard<'_> {
+        self.write()
+    }
+}
+
 pub struct RamFs {
     files: IrqRwLock<BTreeMap<String, VfsEntry>>,
-    console_capture: IrqSpinLock<Vec<u8>>,
+    console_capture: SyncedByteBuf,
     pub(super) console_rx_fifo: IrqSpinLock<alloc::collections::VecDeque<u8>>,
     pub(super) echo_to_serial: bool,
     interactive_serial_in: AtomicBool,
@@ -369,7 +442,7 @@ impl RamFs {
         init.insert(String::from("/dev/hid0"), VfsEntry::HidDevice(Arc::clone(&hid)));
         let vfs = Arc::new(Self {
             files: IrqRwLock::new(init),
-            console_capture: IrqSpinLock::new(Vec::new()),
+            console_capture: SyncedByteBuf::new(),
             console_rx_fifo: IrqSpinLock::new(alloc::collections::VecDeque::with_capacity(256)),
             echo_to_serial,
             interactive_serial_in: AtomicBool::new(false),
@@ -545,5 +618,41 @@ impl RamFs {
 
     pub fn alloc_child_pid(&self) -> u32 {
         self.next_spawn_pid.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Lock-free length (in bytes) of captured console output.
+    #[inline]
+    pub fn console_capture_len(&self) -> usize {
+        self.console_capture.len_lockfree()
+    }
+
+    /// Lock-free empty check for captured console output.
+    #[inline]
+    pub fn console_capture_is_empty(&self) -> bool {
+        self.console_capture.is_empty_lockfree()
+    }
+
+    /// Snapshots captured console output under a shared `.read()` lock (0 locks when empty).
+    pub fn console_capture_snapshot(&self) -> Vec<u8> {
+        if self.console_capture.is_empty_lockfree() {
+            return Vec::new();
+        }
+        self.console_capture.read().clone()
+    }
+
+    /// Appends bytes to `console_capture`, syncing the atomic length mirror on drop.
+    pub fn append_console_capture(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.console_capture.write().extend_from_slice(data);
+    }
+
+    /// Clears captured console output (0 locks when already empty).
+    pub fn clear_console_capture(&self) {
+        if self.console_capture.is_empty_lockfree() {
+            return;
+        }
+        self.console_capture.write().clear();
     }
 }

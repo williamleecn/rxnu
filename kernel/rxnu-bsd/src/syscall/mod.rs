@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::arch::{
     current_syscall_user_gs_base, decode_xnu_syscall, run_forked_ring3_context,
     run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, set_active_syscall_user_gs_base,
@@ -64,7 +64,7 @@ pub mod net_tcp_conn_info;
 pub mod proc_info_consts;
 mod dispatch_router;
 pub mod fs_link_flock_pipe_p69;
-mod fs_ops;
+pub(crate) mod fs_ops;
 mod fs_pathconf_p65;
 mod fs_rw_vm;
 mod fsctl;
@@ -105,10 +105,105 @@ pub struct SyscallStats {
     pub spawned_children: u64,
 }
 
+/// 64-byte cache-line-aligned per-CPU active process/thread stack slot.
+///
+/// Isolates each CPU's lock and metadata onto its own L1D cache line to eliminate
+/// MESI invalidation ping-pong across cores on syscall entry/exit and nested process switches,
+/// while maintaining lock-synchronized atomic mirrors for zero-lock fast reads.
+#[repr(align(64))]
+pub struct AlignedProcStackSlot {
+    stack: IrqSpinLock<Vec<(Arc<BsdProcess>, u64)>>,
+    top_pid: AtomicU32,
+    top_tid: AtomicU64,
+    depth: AtomicUsize,
+}
+
+impl AlignedProcStackSlot {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            stack: IrqSpinLock::new(Vec::new()),
+            top_pid: AtomicU32::new(0),
+            top_tid: AtomicU64::new(0),
+            depth: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn push(&self, proc: Arc<BsdProcess>, tid: u64) {
+        let pid = proc.pid;
+        let mut stack = self.stack.lock();
+        stack.push((proc, tid));
+        self.top_pid.store(pid, Ordering::Release);
+        self.top_tid.store(tid, Ordering::Release);
+        self.depth.store(stack.len(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn pop(&self) -> Option<(Arc<BsdProcess>, u64)> {
+        let mut stack = self.stack.lock();
+        let popped = stack.pop();
+        if let Some((ref top_proc, top_tid)) = stack.last() {
+            self.top_pid.store(top_proc.pid, Ordering::Release);
+            self.top_tid.store(*top_tid, Ordering::Release);
+        } else {
+            self.top_pid.store(0, Ordering::Release);
+            self.top_tid.store(0, Ordering::Release);
+        }
+        self.depth.store(stack.len(), Ordering::Release);
+        popped
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        let mut stack = self.stack.lock();
+        stack.clear();
+        self.top_pid.store(0, Ordering::Release);
+        self.top_tid.store(0, Ordering::Release);
+        self.depth.store(0, Ordering::Release);
+    }
+
+    /// Zero-lock peek of the active PID on this CPU slot (`0` when empty).
+    #[inline]
+    pub fn peek_top_pid(&self) -> u32 {
+        if self.depth.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.top_pid.load(Ordering::Acquire)
+    }
+
+    /// Zero-lock peek of the active TID on this CPU slot (`None` when empty).
+    #[inline]
+    pub fn peek_top_tid(&self) -> Option<u64> {
+        if self.depth.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        Some(self.top_tid.load(Ordering::Acquire))
+    }
+
+    /// Zero-lock snapshot of this CPU slot's nesting depth.
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.depth.load(Ordering::Acquire)
+    }
+}
+
+/// Returns the alignment (in bytes) of a per-CPU `AlignedProcStackSlot`.
+#[inline]
+pub const fn proc_stack_slot_alignment() -> usize {
+    core::mem::align_of::<AlignedProcStackSlot>()
+}
+
+/// Returns the stride/size (in bytes) of a per-CPU `AlignedProcStackSlot`.
+#[inline]
+pub const fn proc_stack_slot_size() -> usize {
+    core::mem::size_of::<AlignedProcStackSlot>()
+}
+
 pub struct XnuSyscallRouter {
     mig_server: Arc<IokitMigServer>,
     next_activity_id: AtomicU64,
-    per_cpu_proc_stacks: [IrqSpinLock<Vec<(Arc<BsdProcess>, u64)>>; MAX_SMP_CPUS],
+    per_cpu_proc_stacks: [AlignedProcStackSlot; MAX_SMP_CPUS],
     last_spawned_child: IrqSpinLock<Option<Arc<BsdProcess>>>,
 }
 
@@ -123,19 +218,24 @@ impl XnuSyscallRouter {
         Arc::new(Self {
             mig_server,
             next_activity_id: AtomicU64::new(0x0001_0000),
-            per_cpu_proc_stacks: core::array::from_fn(|_| IrqSpinLock::new(Vec::new())),
+            per_cpu_proc_stacks: core::array::from_fn(|_| AlignedProcStackSlot::new()),
             last_spawned_child: IrqSpinLock::new(None),
         })
     }
 
     pub fn push_active_thread_on_cpu(&self, cpu_slot: usize, proc: Arc<BsdProcess>, tid: u64) {
         let slot = cpu_slot.min(MAX_SMP_CPUS - 1);
-        self.per_cpu_proc_stacks[slot].lock().push((proc, tid));
+        self.per_cpu_proc_stacks[slot].push(proc, tid);
     }
 
     pub fn pop_active_thread_on_cpu(&self, cpu_slot: usize) -> Option<(Arc<BsdProcess>, u64)> {
         let slot = cpu_slot.min(MAX_SMP_CPUS - 1);
-        self.per_cpu_proc_stacks[slot].lock().pop()
+        self.per_cpu_proc_stacks[slot].pop()
+    }
+
+    pub fn clear_active_threads_on_cpu(&self, cpu_slot: usize) {
+        let slot = cpu_slot.min(MAX_SMP_CPUS - 1);
+        self.per_cpu_proc_stacks[slot].clear();
     }
 
     pub fn push_active_process(&self, proc: Arc<BsdProcess>) {
@@ -148,43 +248,81 @@ impl XnuSyscallRouter {
             .map(|(p, _)| p)
     }
 
+    /// Zero-lock active PID lookup on the current CPU (`0` when empty).
+    #[inline]
+    pub fn current_active_pid(&self) -> u32 {
+        let slot = current_cpu_slot().min(MAX_SMP_CPUS - 1);
+        self.per_cpu_proc_stacks[slot].peek_top_pid()
+    }
+
+    /// Zero-lock active PID lookup on `cpu_slot` (`0` when empty).
+    #[inline]
+    pub fn active_pid_on_cpu(&self, cpu_slot: usize) -> u32 {
+        let slot = cpu_slot.min(MAX_SMP_CPUS - 1);
+        self.per_cpu_proc_stacks[slot].peek_top_pid()
+    }
+
+    /// Zero-lock active TID lookup on `cpu_slot` (`None` when empty).
+    #[inline]
+    pub fn active_tid_on_cpu(&self, cpu_slot: usize) -> Option<u64> {
+        let slot = cpu_slot.min(MAX_SMP_CPUS - 1);
+        self.per_cpu_proc_stacks[slot].peek_top_tid()
+    }
+
+    /// Zero-lock nesting depth lookup on `cpu_slot`.
+    #[inline]
+    pub fn active_depth_on_cpu(&self, cpu_slot: usize) -> usize {
+        let slot = cpu_slot.min(MAX_SMP_CPUS - 1);
+        self.per_cpu_proc_stacks[slot].depth()
+    }
+
+    #[inline]
+    pub fn proc_stack_slot_addr(&self, cpu_slot: usize) -> usize {
+        let slot = cpu_slot.min(MAX_SMP_CPUS - 1);
+        &self.per_cpu_proc_stacks[slot] as *const AlignedProcStackSlot as usize
+    }
+
     pub fn current_active_process(&self) -> Option<Arc<BsdProcess>> {
         let slot = current_cpu_slot().min(MAX_SMP_CPUS - 1);
+        if self.per_cpu_proc_stacks[slot].depth() == 0 {
+            return None;
+        }
         self.per_cpu_proc_stacks[slot]
+            .stack
             .lock()
             .last()
             .map(|(p, _)| Arc::clone(p))
     }
 
+    #[inline]
     pub fn current_active_tid(&self) -> Option<u64> {
         let slot = current_cpu_slot().min(MAX_SMP_CPUS - 1);
-        self.per_cpu_proc_stacks[slot]
-            .lock()
-            .last()
-            .map(|(_, tid)| *tid)
+        self.per_cpu_proc_stacks[slot].peek_top_tid()
     }
 
     pub fn resolve_page_fault(&self, cr2: u64, err_code: u64, cr3_phys: u64) -> bool {
         let cur_slot = current_cpu_slot().min(MAX_SMP_CPUS - 1);
-        let local_match = {
-            let stack = self.per_cpu_proc_stacks[cur_slot].lock();
-            stack
-                .iter()
-                .rev()
-                .find(|(p, _)| cr3_phys == 0 || p.cr3_phys() == cr3_phys)
-                .map(|(p, _)| Arc::clone(p))
-        };
-        if let Some(p) = local_match {
-            return rxnu_mach::vm::TaskVmSpace::handle_page_fault_unlocked(
-                &p.task.vm, cr2, err_code,
-            );
+        if self.per_cpu_proc_stacks[cur_slot].depth() != 0 {
+            let local_match = {
+                let stack = self.per_cpu_proc_stacks[cur_slot].stack.lock();
+                stack
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| cr3_phys == 0 || p.cr3_phys() == cr3_phys)
+                    .map(|(p, _)| Arc::clone(p))
+            };
+            if let Some(p) = local_match {
+                return rxnu_mach::vm::TaskVmSpace::handle_page_fault_unlocked(
+                    &p.task.vm, cr2, err_code,
+                );
+            }
         }
         for slot in 0..MAX_SMP_CPUS {
-            if slot == cur_slot {
+            if slot == cur_slot || self.per_cpu_proc_stacks[slot].depth() == 0 {
                 continue;
             }
             let found = {
-                let stack = self.per_cpu_proc_stacks[slot].lock();
+                let stack = self.per_cpu_proc_stacks[slot].stack.lock();
                 stack
                     .iter()
                     .rev()

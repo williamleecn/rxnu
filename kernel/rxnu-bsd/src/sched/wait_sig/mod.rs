@@ -22,13 +22,16 @@ use rxnu_hal::arch::UserExceptionAction;
 const SIGSUSPEND_MASK_SHARDS: usize = 16;
 
 #[repr(align(64))]
-struct SigSuspendMaskShard(IrqSpinLock<BTreeMap<(u32, u64), u32>>);
+struct SigSuspendMaskShard(rxnu_hal::sync::IrqRwLock<BTreeMap<(u32, u64), u32>>);
 
 impl SigSuspendMaskShard {
     const fn new() -> Self {
-        Self(IrqSpinLock::new(BTreeMap::new()))
+        Self(rxnu_hal::sync::IrqRwLock::new(BTreeMap::new()))
     }
 }
+
+static ACTIVE_SIGSUSPEND_MASKS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 const fn sigsuspend_splitmix64(mut x: u64) -> u64 {
@@ -66,22 +69,34 @@ static SIGSUSPEND_TEMP_MASKS: [SigSuspendMaskShard; SIGSUSPEND_MASK_SHARDS] = [
 #[inline]
 pub(crate) fn set_sigsuspend_temp_mask(pid: u32, tid: u64, eff_temp: u32) {
     let idx = sigsuspend_shard_idx(pid, tid);
-    SIGSUSPEND_TEMP_MASKS[idx]
+    if SIGSUSPEND_TEMP_MASKS[idx]
         .0
-        .lock()
-        .insert((pid, tid), eff_temp & !UNBLOCKABLE_SIG_MASK);
+        .write()
+        .insert((pid, tid), eff_temp & !UNBLOCKABLE_SIG_MASK)
+        .is_none()
+    {
+        ACTIVE_SIGSUSPEND_MASKS.fetch_add(1, Ordering::Release);
+    }
 }
 
 #[inline]
 pub(crate) fn clear_sigsuspend_temp_mask(pid: u32, tid: u64) {
+    if ACTIVE_SIGSUSPEND_MASKS.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let idx = sigsuspend_shard_idx(pid, tid);
-    SIGSUSPEND_TEMP_MASKS[idx].0.lock().remove(&(pid, tid));
+    if SIGSUSPEND_TEMP_MASKS[idx].0.write().remove(&(pid, tid)).is_some() {
+        ACTIVE_SIGSUSPEND_MASKS.fetch_sub(1, Ordering::Release);
+    }
 }
 
 #[inline]
 pub fn sigsuspend_temp_mask_for_thread(pid: u32, tid: u64) -> Option<u32> {
+    if ACTIVE_SIGSUSPEND_MASKS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let idx = sigsuspend_shard_idx(pid, tid);
-    SIGSUSPEND_TEMP_MASKS[idx].0.lock().get(&(pid, tid)).copied()
+    SIGSUSPEND_TEMP_MASKS[idx].0.read().get(&(pid, tid)).copied()
 }
 
 #[inline]
