@@ -16,9 +16,9 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -50,8 +50,68 @@ impl MachReplySyncState {
 /// Kernel-wide Stage M156 (`v30.1.0`) Darwin Mach Strict Reply-Port Defense
 /// (`IKOT_SPECIAL_REPLY`, `MPG_FLAGS_STRICT_REPLY`) & XPC `MACH_SEND_SYNC_OVERRIDE`
 /// Turnstile QoS Priority Inheritance subsystem (`/dev/machreply`).
+struct MachReplyTrackedRwLock {
+    inner: IrqRwLock<MachReplySyncState>,
+    active_items: AtomicUsize,
+}
+
+struct MachReplyTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, MachReplySyncState>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for MachReplyTrackedRwLockWriteGuard<'_> {
+    type Target = MachReplySyncState;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for MachReplyTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for MachReplyTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.slots.len(), Ordering::Release);
+    }
+}
+
+impl MachReplyTrackedRwLock {
+    const fn new(inner: MachReplySyncState) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, MachReplySyncState> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> MachReplyTrackedRwLockWriteGuard<'_> {
+        MachReplyTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct MachReplySyncSubsystem {
-    state: IrqRwLock<MachReplySyncState>,
+    state: MachReplyTrackedRwLock,
     special_ports_allocated: AtomicU64,
     strict_replies_redeemed: AtomicU64,
     sync_qos_overrides: AtomicU64,
@@ -70,7 +130,7 @@ impl MachReplySyncSubsystem {
     /// `IKOT_SPECIAL_REPLY` port table and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachReplySyncState::new()),
+            state: MachReplyTrackedRwLock::new(MachReplySyncState::new()),
             special_ports_allocated: AtomicU64::new(0),
             strict_replies_redeemed: AtomicU64::new(0),
             sync_qos_overrides: AtomicU64::new(0),
@@ -240,7 +300,16 @@ impl MachReplySyncSubsystem {
 
     /// Reaps all active `IKOT_SPECIAL_REPLY` ports owned by `pid` when process `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_count() == 0 {
+            return;
+        }
+        let has_pid = self
+            .state
+            .read()
+            .slots
+            .values()
+            .any(|slot| slot.owner_pid == pid);
+        if !has_pid {
             return;
         }
         let mut st = self.state.write();

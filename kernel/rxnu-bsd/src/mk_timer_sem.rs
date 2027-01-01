@@ -11,7 +11,7 @@ mod mk_timer_sem_ext;
 pub use crate::mk_timer_sem_consts::*;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -71,8 +71,72 @@ impl MkTimerSemInner {
 /// Kernel-wide Stage M136 (`v26.1.0`) Darwin Mach `mk_timer` (`IKOT_TIMER`), Stateful
 /// `semaphore`, `lock_set` Ownership Handoff, and `thread_switch` Subsystem
 /// (`sysctl [1, 217]` `kern.mk_timer_sem_summary`).
+struct MkTimerSemLock {
+    lock: IrqRwLock<MkTimerSemInner>,
+    active_pid_items: AtomicUsize,
+}
+
+impl MkTimerSemLock {
+    const fn new(inner: MkTimerSemInner) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, MkTimerSemInner> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> MkTimerSemWriteGuard<'_> {
+        MkTimerSemWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct MkTimerSemWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, MkTimerSemInner>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for MkTimerSemWriteGuard<'_> {
+    type Target = MkTimerSemInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for MkTimerSemWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for MkTimerSemWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &MkTimerSemInner = &guard;
+            self.active_pid_items
+                .store(inner.timers.len() + inner.semaphores.len() + inner.lock_sets.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct MkTimerSemSubsystem {
-    inner: IrqRwLock<MkTimerSemInner>,
+    inner: MkTimerSemLock,
     timers_created: AtomicU64,
     timers_armed: AtomicU64,
     critical_arms: AtomicU64,
@@ -95,7 +159,7 @@ impl MkTimerSemSubsystem {
     /// Creates an empty, const-initialized `MkTimerSemSubsystem`.
     pub const fn new() -> Self {
         Self {
-            inner: IrqRwLock::new(MkTimerSemInner::new()),
+            inner: MkTimerSemLock::new(MkTimerSemInner::new()),
             timers_created: AtomicU64::new(0),
             timers_armed: AtomicU64::new(0),
             critical_arms: AtomicU64::new(0),

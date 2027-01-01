@@ -127,6 +127,74 @@ impl<T> RwLockCompat<T> {
     }
 }
 
+/// `IrqRwLock`-backed `proc_kqueues` list with a `Drop`-synced `AtomicBool` presence flag
+/// so `broadcast_proc_kevent` skips locking when no kqueue watchers are registered.
+pub(crate) struct SyncedProcKqueues {
+    inner: IrqRwLock<Vec<(u32, Weak<KqueueInstance>)>>,
+    has_watchers: AtomicBool,
+}
+
+pub(crate) struct SyncedProcKqueuesWriteGuard<'a> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, Vec<(u32, Weak<KqueueInstance>)>>,
+    has_watchers: &'a AtomicBool,
+}
+
+impl core::ops::Deref for SyncedProcKqueuesWriteGuard<'_> {
+    type Target = Vec<(u32, Weak<KqueueInstance>)>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for SyncedProcKqueuesWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedProcKqueuesWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.has_watchers.store(!self.guard.is_empty(), Ordering::Release);
+    }
+}
+
+impl SyncedProcKqueues {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(Vec::new()),
+            has_watchers: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_watchers(&self) -> bool {
+        self.has_watchers.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Vec<(u32, Weak<KqueueInstance>)>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> SyncedProcKqueuesWriteGuard<'_> {
+        SyncedProcKqueuesWriteGuard {
+            guard: self.inner.write(),
+            has_watchers: &self.has_watchers,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> SyncedProcKqueuesWriteGuard<'_> {
+        self.write()
+    }
+}
+
 pub struct RamFs {
     files: IrqRwLock<BTreeMap<String, VfsEntry>>,
     console_capture: IrqSpinLock<Vec<u8>>,
@@ -214,7 +282,7 @@ pub struct RamFs {
     #[allow(clippy::type_complexity)]
     pub(crate) exited_dirty: RwLockCompat<BTreeMap<u32, (u32, u32, String)>>,
     pub(crate) proc_signals: RwLockCompat<BTreeMap<u32, RegisteredProcMeta>>,
-    proc_kqueues: RwLockCompat<Vec<(u32, Weak<KqueueInstance>)>>,
+    proc_kqueues: SyncedProcKqueues,
     fat32_mounts: sharded_overrides::SyncedMountVec<(String, Arc<Fat32Volume>)>,
     apfs_data_rw: sharded_overrides::SyncedMountOption<Arc<MountedRwApfsDataVolume>>,
     apfs_data_lazy: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
@@ -386,7 +454,7 @@ impl RamFs {
             #[allow(clippy::type_complexity)]
             exited_dirty: RwLockCompat::new(BTreeMap::new()),
             proc_signals: RwLockCompat::new(BTreeMap::new()),
-            proc_kqueues: RwLockCompat::new(Vec::new()),
+            proc_kqueues: SyncedProcKqueues::new(),
             fat32_mounts: sharded_overrides::SyncedMountVec::new(),
             apfs_data_rw: sharded_overrides::SyncedMountOption::new_none(),
             apfs_data_lazy: IrqRwLock::new(None),

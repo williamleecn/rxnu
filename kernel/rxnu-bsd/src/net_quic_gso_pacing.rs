@@ -106,7 +106,7 @@ impl EdtFlowTable {
 /// Kernel-wide Stage M177 (`v34.2.0`, Phase XXXVI) Darwin 24.2 `Network.framework` QUIC / UDP
 /// `UDP_GSO` / `UDP_GRO` 64-Segment Batching & `EDT` Earliest-Departure-Time Pacing Subsystem.
 pub struct NetQuicGsoPacingSubsystem {
-    state: IrqRwLock<EdtFlowTable>,
+    state: ActivePidRwLock<EdtFlowTable>,
     gso_batches: AtomicU64,
     gro_batches: AtomicU64,
     edt_scheduled_pkts: AtomicU64,
@@ -124,7 +124,7 @@ impl NetQuicGsoPacingSubsystem {
     /// Const-constructible Darwin 24.2 QUIC `UDP_GSO` / `UDP_GRO` & `EDT` pacing subsystem.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(EdtFlowTable::new()),
+            state: ActivePidRwLock::new(EdtFlowTable::new()),
             gso_batches: AtomicU64::new(0),
             gro_batches: AtomicU64::new(0),
             edt_scheduled_pkts: AtomicU64::new(0),
@@ -291,5 +291,78 @@ impl NetQuicGsoPacingSubsystem {
             }
             _ => Err(Errno::Einval),
         }
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for EdtFlowTable {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.active && s.owner_pid != 0).count()
     }
 }

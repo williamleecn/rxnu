@@ -10,7 +10,7 @@ pub use crate::mach_clock_rpc_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -49,8 +49,72 @@ impl MachClockRpcInner {
 /// Kernel-wide Stage M141 (`v27.1.0`) Darwin Mach `clock` Service (`MIG 203`,
 /// `MIG 1000..1003`, `MIG 1200`, `MIG 3125107`) Subsystem
 /// (`sysctl [1, 222]` `kern.mach_clock_rpc_summary`).
+struct MachClockRpcLock {
+    lock: IrqRwLock<MachClockRpcInner>,
+    active_pid_items: AtomicUsize,
+}
+
+impl MachClockRpcLock {
+    const fn new(inner: MachClockRpcInner) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, MachClockRpcInner> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> MachClockRpcWriteGuard<'_> {
+        MachClockRpcWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct MachClockRpcWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, MachClockRpcInner>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for MachClockRpcWriteGuard<'_> {
+    type Target = MachClockRpcInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for MachClockRpcWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for MachClockRpcWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &MachClockRpcInner = &guard;
+            self.active_pid_items
+                .store(inner.alarms.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct MachClockRpcSubsystem {
-    inner: IrqRwLock<MachClockRpcInner>,
+    inner: MachClockRpcLock,
     calendar_offset_sec: AtomicU32,
     clock_service_lookups: AtomicU64,
     time_queries: AtomicU64,
@@ -69,7 +133,7 @@ impl MachClockRpcSubsystem {
     /// Creates an empty, const-initialized `MachClockRpcSubsystem`.
     pub const fn new() -> Self {
         Self {
-            inner: IrqRwLock::new(MachClockRpcInner::new()),
+            inner: MachClockRpcLock::new(MachClockRpcInner::new()),
             calendar_offset_sec: AtomicU32::new(0),
             clock_service_lookups: AtomicU64::new(0),
             time_queries: AtomicU64::new(0),
@@ -271,6 +335,18 @@ impl MachClockRpcSubsystem {
 
     /// Reclaims all pending Mach `clock_alarm` entries owned by `pid` on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.inner.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .inner
+            .read()
+            .alarms
+            .values()
+            .any(|rec| rec.owner_pid == pid)
+        {
+            return;
+        }
         let mut guard = self.inner.write();
         guard.alarms.retain(|_, rec| rec.owner_pid != pid);
     }

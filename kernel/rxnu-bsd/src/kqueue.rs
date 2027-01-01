@@ -166,9 +166,84 @@ impl SyncedInFlightOneshots {
     }
 }
 
+struct SyncedKnoteTable {
+    inner: IrqSpinLock<KnoteTable>,
+    active_fd_knotes: AtomicUsize,
+    active_proc_knotes: AtomicUsize,
+}
+
+struct SyncedKnoteGuard<'a> {
+    guard: IrqSpinGuard<'a, KnoteTable>,
+    active_fd_knotes: &'a AtomicUsize,
+    active_proc_knotes: &'a AtomicUsize,
+}
+
+impl Deref for SyncedKnoteGuard<'_> {
+    type Target = KnoteTable;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedKnoteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedKnoteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let mut fd_cnt = 0usize;
+        let mut proc_cnt = 0usize;
+        for &(filter, _, _) in self.guard.keys() {
+            match filter {
+                EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK => fd_cnt += 1,
+                EVFILT_PROC => proc_cnt += 1,
+                _ => {}
+            }
+        }
+        self.active_fd_knotes.store(fd_cnt, Ordering::Release);
+        self.active_proc_knotes.store(proc_cnt, Ordering::Release);
+    }
+}
+
+impl SyncedKnoteTable {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inner: IrqSpinLock::new(KnoteTable::new()),
+            active_fd_knotes: AtomicUsize::new(0),
+            active_proc_knotes: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> SyncedKnoteGuard<'_> {
+        SyncedKnoteGuard {
+            guard: self.inner.lock(),
+            active_fd_knotes: &self.active_fd_knotes,
+            active_proc_knotes: &self.active_proc_knotes,
+        }
+    }
+
+    #[inline]
+    fn active_fd_knotes(&self) -> usize {
+        self.active_fd_knotes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn active_proc_knotes(&self) -> usize {
+        self.active_proc_knotes.load(Ordering::Acquire)
+    }
+}
+
 /// Kernel `kqueue` instance supporting `kevent` (`#363`), `kevent64` (`#369`) & `kevent_qos` (`#374`).
 pub struct KqueueInstance {
-    notes: IrqSpinLock<KnoteTable>,
+    notes: SyncedKnoteTable,
     in_flight_oneshots: SyncedInFlightOneshots,
     wl_state_va: AtomicU64,
     owner_pid: AtomicU32,
@@ -185,7 +260,7 @@ pub struct KqueueInstance {
 impl KqueueInstance {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            notes: IrqSpinLock::new(KnoteTable::new()),
+            notes: SyncedKnoteTable::new(),
             in_flight_oneshots: SyncedInFlightOneshots::new(),
             wl_state_va: AtomicU64::new(0),
             owner_pid: AtomicU32::new(0),
@@ -198,6 +273,16 @@ impl KqueueInstance {
             earliest_mgr_timer_ns: AtomicU64::new(u64::MAX),
             earliest_non_mgr_timer_ns: AtomicU64::new(u64::MAX),
         })
+    }
+
+    #[inline]
+    pub fn active_fd_knote_count(&self) -> usize {
+        self.notes.active_fd_knotes()
+    }
+
+    #[inline]
+    pub fn active_proc_knote_count(&self) -> usize {
+        self.notes.active_proc_knotes()
     }
 
     #[inline]
@@ -467,16 +552,17 @@ impl KqueueInstance {
             return;
         }
         let target_ident = fd as u64;
-        let mut g = self.notes.lock();
-        let before = g.len();
-        g.retain(|&(filter, ident, _), _| {
-            !(ident == target_ident
-                && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
-        });
-        if g.len() != before {
-            self.refresh_summary(&mut g);
+        if self.notes.active_fd_knotes() != 0 {
+            let mut g = self.notes.lock();
+            let before = g.len();
+            g.retain(|&(filter, ident, _), _| {
+                !(ident == target_ident
+                    && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
+            });
+            if g.len() != before {
+                self.refresh_summary(&mut g);
+            }
         }
-        drop(g);
         if self.has_in_flight_oneshots() {
             self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _)| {
                 !(ident == target_ident

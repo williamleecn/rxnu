@@ -221,17 +221,23 @@ impl OsReasonSubsystem {
 
     /// Returns chronologically ordered (`oldest..=newest`) recorded `OsReasonRecord` events.
     pub fn recent_records(&self) -> Vec<OsReasonRecord> {
-        self.ring.lock().iter().cloned().collect()
+        if self.ring_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.ring.read().iter().cloned().collect()
     }
 
     /// Returns the most recently recorded `OsReasonRecord`, if any.
     pub fn last_record(&self) -> Option<OsReasonRecord> {
-        self.ring.lock().back().cloned()
+        if self.ring_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.ring.read().back().cloned()
     }
 
     /// Formats `sysctl kern.os_reason_summary` (`[1, 161]`).
     pub fn telemetry_summary(&self) -> String {
-        let ring_len = self.ring.lock().len();
+        let ring_len = self.ring_count.load(Ordering::Acquire);
         format!(
             "kas_queries={} kas_denials={} slide=0x{:x} faults={} aborts={} terminates={} truncated={} ring_len={} last_exc=0x{:x}",
             self.kas_info_queries.load(Ordering::Acquire),

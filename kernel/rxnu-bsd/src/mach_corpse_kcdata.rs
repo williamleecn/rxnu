@@ -13,7 +13,7 @@ pub use crate::mach_corpse_kcdata_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
@@ -125,8 +125,72 @@ fn build_corpse_kcdata_blob(
 /// Kernel-wide Darwin Mach 64-bit Exception State Delivery (`MIG 3413..3435`, `mach_exc 2405..2409`,
 /// `x86_THREAD_STATE64` `168B`) & `EXC_CORPSE_NOTIFY` KCData (`0x59A2_5803`) Forensic Snapshot
 /// Engine backed by an `IrqRwLock` registry and atomic `sysctl [1, 212]` telemetry counters.
+struct CorpseRegistryLock {
+    lock: IrqRwLock<CorpseRegistry>,
+    active_pid_items: AtomicUsize,
+}
+
+impl CorpseRegistryLock {
+    const fn new(inner: CorpseRegistry) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, CorpseRegistry> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CorpseRegistryWriteGuard<'_> {
+        CorpseRegistryWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct CorpseRegistryWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, CorpseRegistry>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for CorpseRegistryWriteGuard<'_> {
+    type Target = CorpseRegistry;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for CorpseRegistryWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for CorpseRegistryWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &CorpseRegistry = &guard;
+            self.active_pid_items
+                .store(inner.exc_ports_by_pid.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct MachCorpseKcdataSubsystem {
-    registry: IrqRwLock<CorpseRegistry>,
+    registry: CorpseRegistryLock,
     exc_port_sets: AtomicU64,
     exc_deliveries: AtomicU64,
     corpses_generated: AtomicU64,
@@ -144,7 +208,7 @@ impl MachCorpseKcdataSubsystem {
     /// Const-constructible `MachCorpseKcdataSubsystem` with zero boot-time heap allocation.
     pub const fn new() -> Self {
         Self {
-            registry: IrqRwLock::new(CorpseRegistry::new()),
+            registry: CorpseRegistryLock::new(CorpseRegistry::new()),
             exc_port_sets: AtomicU64::new(0),
             exc_deliveries: AtomicU64::new(0),
             corpses_generated: AtomicU64::new(0),

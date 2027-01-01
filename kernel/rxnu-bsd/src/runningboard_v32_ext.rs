@@ -122,8 +122,19 @@ impl RunningBoardV32Subsystem {
     /// Reaps all active `RBSAssertion`s originated by or targeting `pid`, as well as `pid`'s
     /// dynamic entitlement domain record, upon process termination.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
             return;
+        }
+        {
+            let tbl = self.table.read();
+            let has_match = tbl
+                .assertions
+                .iter()
+                .any(|a| a.originator_pid == pid || a.target_pid == pid)
+                || tbl.entitlements.iter().any(|e| e.pid == pid);
+            if !has_match {
+                return;
+            }
         }
         let mut tbl = self.table.write();
         tbl.assertions

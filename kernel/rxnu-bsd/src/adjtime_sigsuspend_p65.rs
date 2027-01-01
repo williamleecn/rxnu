@@ -131,9 +131,15 @@ impl AdjtimeSigsuspendSubsystem {
     /// Formats `sysctl kern.adjtime_sigsuspend_summary` (`[1, 192]`) telemetry summary string.
     pub fn format_summary(&self) -> String {
         let (pending_slew, wall_offset) = {
-            let mut state = self.clock.lock();
-            state.advance_slew(Self::current_mono_us());
-            (state.pending_slew_us, state.wall_offset_us)
+            let r = self.clock.read();
+            if r.pending_slew_us == 0 {
+                (0, r.wall_offset_us)
+            } else {
+                drop(r);
+                let mut state = self.clock.write();
+                state.advance_slew(Self::current_mono_us());
+                (state.pending_slew_us, state.wall_offset_us)
+            }
         };
         format!(
             "settime_calls={} adjtime_calls={} pending_slew_us={} wall_offset_us={} sigsuspend_calls={} sigsuspend_wakeups={}",

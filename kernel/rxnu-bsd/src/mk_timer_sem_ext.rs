@@ -95,6 +95,18 @@ impl MkTimerSemSubsystem {
 
     /// Reclaims all `mk_timer`, `semaphore`, and `lock_set` objects owned by `pid` on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.inner.active_pid_items() == 0 {
+            return;
+        }
+        {
+            let guard = self.inner.read();
+            let has_owned = guard.timers.values().any(|rec| rec.owner_pid == pid)
+                || guard.semaphores.values().any(|rec| rec.owner_pid == pid)
+                || guard.lock_sets.values().any(|rec| rec.owner_pid == pid);
+            if !has_owned {
+                return;
+            }
+        }
         let mut guard = self.inner.write();
         guard.timers.retain(|_, rec| rec.owner_pid != pid);
         guard.semaphores.retain(|_, rec| rec.owner_pid != pid);

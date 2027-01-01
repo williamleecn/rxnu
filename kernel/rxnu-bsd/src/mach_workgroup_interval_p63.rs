@@ -100,8 +100,18 @@ impl MachWorkgroupIntervalSubsystem {
     /// Scrubs all `(pid, tid)` thread memberships owned by `pid` across every `os_workgroup` and
     /// reaps groups whose creator process has exited once they have zero surviving members.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
             return;
+        }
+        {
+            let st = self.state.read();
+            let has_match = st.groups.values().any(|g| {
+                g.members.iter().any(|&(mpid, _)| mpid == pid)
+                    || (g.creator_pid == pid && (!g.creator_exited || g.members.is_empty()))
+            });
+            if !has_match {
+                return;
+            }
         }
         let mut st = self.state.write();
         for group in st.groups.values_mut() {

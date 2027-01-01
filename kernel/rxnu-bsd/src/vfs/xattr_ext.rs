@@ -262,6 +262,9 @@ impl RamFs {
     }
 
     pub fn broadcast_proc_kevent(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
+        if !self.proc_kqueues.has_watchers() {
+            return;
+        }
         let (watchers, need_prune): (Vec<Arc<KqueueInstance>>, bool) = {
             let g = self.proc_kqueues.read();
             let dead = g.iter().any(|(_, w)| w.strong_count() == 0);
@@ -272,7 +275,9 @@ impl RamFs {
             self.proc_kqueues.write().retain(|(_, w)| w.strong_count() > 0);
         }
         for kq in watchers {
-            kq.notify_proc_event(pid, event_fflag, status_or_child_data);
+            if kq.active_proc_knote_count() != 0 {
+                kq.notify_proc_event(pid, event_fflag, status_or_child_data);
+            }
         }
     }
 

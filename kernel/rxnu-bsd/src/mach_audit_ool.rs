@@ -16,9 +16,9 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -47,8 +47,68 @@ impl MachAuditOolState {
 /// Kernel-wide Stage M151 (`v29.1.0`) Darwin Mach `MACH_RCV_TRAILER_AUDIT`,
 /// `OOL_PORTS` / `GUARDED_PORT` Transactional Transfer & `Bootstrap` Domain Service
 /// Namespace Bus (`/dev/machboot`).
+struct MachAuditTrackedRwLock {
+    inner: IrqRwLock<MachAuditOolState>,
+    active_items: AtomicUsize,
+}
+
+struct MachAuditTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, MachAuditOolState>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for MachAuditTrackedRwLockWriteGuard<'_> {
+    type Target = MachAuditOolState;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for MachAuditTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for MachAuditTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.services.len(), Ordering::Release);
+    }
+}
+
+impl MachAuditTrackedRwLock {
+    const fn new(inner: MachAuditOolState) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, MachAuditOolState> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> MachAuditTrackedRwLockWriteGuard<'_> {
+        MachAuditTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct MachAuditOolSubsystem {
-    state: IrqRwLock<MachAuditOolState>,
+    state: MachAuditTrackedRwLock,
     audit_trailers_stamped: AtomicU64,
     services_registered: AtomicU64,
     service_lookups: AtomicU64,
@@ -68,7 +128,7 @@ impl MachAuditOolSubsystem {
     /// `Bootstrap` namespace table and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachAuditOolState::new()),
+            state: MachAuditTrackedRwLock::new(MachAuditOolState::new()),
             audit_trailers_stamped: AtomicU64::new(0),
             services_registered: AtomicU64::new(0),
             service_lookups: AtomicU64::new(0),
@@ -279,7 +339,16 @@ impl MachAuditOolSubsystem {
 
     /// Reaps all Mach `Bootstrap` namespace services owned by `pid` when process `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_count() == 0 {
+            return;
+        }
+        let has_pid = self
+            .state
+            .read()
+            .services
+            .values()
+            .any(|entry| entry.owner_pid == pid);
+        if !has_pid {
             return;
         }
         let mut st = self.state.write();

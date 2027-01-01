@@ -123,7 +123,10 @@ impl IoKitDarkWakeSubsystem {
     /// Crash-safe process exit teardown: removes all registered sleep-ack barrier drivers owned
     /// by `pid` so crashed listeners never wedge `PM_PHASE_SYSTEM_SLEEP`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().drivers.iter().any(|d| d.owner_pid == pid) {
             return;
         }
         self.state

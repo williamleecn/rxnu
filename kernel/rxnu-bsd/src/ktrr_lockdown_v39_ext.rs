@@ -110,7 +110,15 @@ impl KtrrLockdownV39Subsystem {
 
     /// Reaps all locked `RoZone` anchors and clears per-PID `KTRR` lockdown freeze state owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        let has_pid = {
+            let tbl = self.table.read();
+            tbl.anchors.iter().any(|rec| rec.owner_pid == pid)
+                || tbl.lockdown_frozen_pids.contains(&pid)
+        };
+        if !has_pid {
             return;
         }
         let mut tbl = self.table.write();

@@ -15,7 +15,7 @@ pub use crate::hypervisor_hv_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -100,8 +100,72 @@ impl HvVmTable {
 
 /// Kernel-wide Stage M135 (`v26.0.0` GA) Apple `Hypervisor.framework` `/dev/hv` Paravirtualization
 /// Security Sandbox managing per-PID isolated guest EPT mappings and whitelisted vCPU contexts.
+struct HvVmTableLock {
+    lock: IrqRwLock<HvVmTable>,
+    active_pid_items: AtomicUsize,
+}
+
+impl HvVmTableLock {
+    const fn new(inner: HvVmTable) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, HvVmTable> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> HvVmTableWriteGuard<'_> {
+        HvVmTableWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct HvVmTableWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, HvVmTable>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for HvVmTableWriteGuard<'_> {
+    type Target = HvVmTable;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for HvVmTableWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for HvVmTableWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &HvVmTable = &guard;
+            self.active_pid_items
+                .store(inner.vms.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct HypervisorHvSubsystem {
-    table: IrqRwLock<HvVmTable>,
+    table: HvVmTableLock,
     vm_creates: AtomicU64,
     vm_destroys: AtomicU64,
     ept_map_ops: AtomicU64,
@@ -121,7 +185,7 @@ impl HypervisorHvSubsystem {
     /// Const-constructible `HypervisorHvSubsystem` with empty VM table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(HvVmTable::new()),
+            table: HvVmTableLock::new(HvVmTable::new()),
             vm_creates: AtomicU64::new(0),
             vm_destroys: AtomicU64::new(0),
             ept_map_ops: AtomicU64::new(0),
@@ -197,10 +261,11 @@ impl HypervisorHvSubsystem {
         let is_wx = (flags & wx_mask) == wx_mask;
 
         {
-            let mut tbl = self.table.write();
+            let mut tbl_guard = self.table.write();
+            let tbl = &mut *tbl_guard;
             let vm = tbl.vms.get_mut(&pid).ok_or(Errno::Einval)?;
             if is_wx {
-                drop(tbl);
+                drop(tbl_guard);
                 self.wx_rejections.fetch_add(1, Ordering::Relaxed);
                 return Err(Errno::Eacces);
             }
@@ -237,7 +302,8 @@ impl HypervisorHvSubsystem {
         }
         let unmap_end = gpa.saturating_add(size);
 
-        let mut tbl = self.table.write();
+        let mut tbl_guard = self.table.write();
+        let tbl = &mut *tbl_guard;
         let vm = tbl.vms.get_mut(&pid).ok_or(Errno::Einval)?;
         let Some(idx) = vm.ept_regions.iter().position(|r| {
             let r_end = r.gpa.saturating_add(r.size);

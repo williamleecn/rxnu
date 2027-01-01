@@ -112,7 +112,16 @@ impl IoKitConnectMemMapSubsystem {
     /// Crash-safe process exit teardown: releases any cross-task retainers mapped into `pid` on
     /// surviving backings and removes all shared backings owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .state
+            .read()
+            .backings
+            .iter()
+            .any(|b| b.owner_pid == pid || b.retainer_pids.contains(&pid))
+        {
             return;
         }
         let mut st = self.state.write();

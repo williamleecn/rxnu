@@ -132,7 +132,16 @@ impl NetClat46Nat64Subsystem {
 
     /// Reaps any transient per-interface `CLAT46` / `NAT64` bindings owned by `pid` upon exit.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .state
+            .read()
+            .slots
+            .iter()
+            .any(|slot| slot.active && slot.owner_pid == pid)
+        {
             return;
         }
         let mut tbl = self.state.write();

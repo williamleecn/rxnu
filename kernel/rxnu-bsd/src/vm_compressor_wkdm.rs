@@ -17,9 +17,9 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -53,8 +53,68 @@ impl CSegPool {
 
 /// Kernel-wide Stage M158 (`v30.3.0`) pure-RAM Mach `VM Compressor` (`WKdm` 16-word dictionary
 /// 4 KiB lossless codec, `O(1)` zero-page short-circuit, and `/dev/vmcomp` `c_seg` pool).
+struct VmCompTrackedRwLock {
+    inner: IrqRwLock<CSegPool>,
+    active_items: AtomicUsize,
+}
+
+struct VmCompTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, CSegPool>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for VmCompTrackedRwLockWriteGuard<'_> {
+    type Target = CSegPool;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for VmCompTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for VmCompTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.slots.len(), Ordering::Release);
+    }
+}
+
+impl VmCompTrackedRwLock {
+    const fn new(inner: CSegPool) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, CSegPool> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> VmCompTrackedRwLockWriteGuard<'_> {
+        VmCompTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct VmCompressorWkdmSubsystem {
-    pool: IrqRwLock<CSegPool>,
+    pool: VmCompTrackedRwLock,
     pages_compressed: AtomicU64,
     pages_decompressed: AtomicU64,
     zero_pages_shortcircuited: AtomicU64,
@@ -71,7 +131,7 @@ impl VmCompressorWkdmSubsystem {
     /// Const-constructible `VmCompressorWkdmSubsystem` with empty `c_seg` RAM pool and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            pool: IrqRwLock::new(CSegPool::new()),
+            pool: VmCompTrackedRwLock::new(CSegPool::new()),
             pages_compressed: AtomicU64::new(0),
             pages_decompressed: AtomicU64::new(0),
             zero_pages_shortcircuited: AtomicU64::new(0),
@@ -269,7 +329,16 @@ impl VmCompressorWkdmSubsystem {
 
     /// Crash-safe process exit cleanup: reaps all `c_seg` slots owned by `pid` and updates `compressed_pool_bytes`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.pool.active_count() == 0 {
+            return;
+        }
+        let has_pid = self
+            .pool
+            .read()
+            .slots
+            .values()
+            .any(|entry| entry.owner_pid == pid);
+        if !has_pid {
             return;
         }
         let mut pool = self.pool.write();

@@ -19,7 +19,7 @@ pub use crate::iopm_smc_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -89,8 +89,72 @@ impl IopmSmcState {
 
 /// Kernel-wide Stage M143 (`v27.3.0`) Darwin IOKit `IOPMrootDomain` Power Assertion Manager,
 /// 4-Tier Thermal Pressure Engine, and `AppleSMC` (`/dev/smc0`) FourCC Sensor & Fan Control Bus.
+struct IopmSmcLock {
+    lock: IrqRwLock<IopmSmcState>,
+    active_pid_items: AtomicUsize,
+}
+
+impl IopmSmcLock {
+    const fn new(inner: IopmSmcState) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, IopmSmcState> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> IopmSmcWriteGuard<'_> {
+        IopmSmcWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct IopmSmcWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, IopmSmcState>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for IopmSmcWriteGuard<'_> {
+    type Target = IopmSmcState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for IopmSmcWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for IopmSmcWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &IopmSmcState = &guard;
+            self.active_pid_items
+                .store(inner.assertions.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct IopmSmcSubsystem {
-    state: IrqRwLock<IopmSmcState>,
+    state: IopmSmcLock,
     smc_reads: AtomicU64,
     smc_writes: AtomicU64,
     assertions_created: AtomicU64,
@@ -110,7 +174,7 @@ impl IopmSmcSubsystem {
     /// `TC0P = 42.5C` (`0x2A80`), `F0Ac = 2150 RPM`, `BATP = 1`, and zero active assertions.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(IopmSmcState::new()),
+            state: IopmSmcLock::new(IopmSmcState::new()),
             smc_reads: AtomicU64::new(0),
             smc_writes: AtomicU64::new(0),
             assertions_created: AtomicU64::new(0),

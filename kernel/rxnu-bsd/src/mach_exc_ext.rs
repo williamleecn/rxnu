@@ -45,7 +45,7 @@ impl MachExceptionPtraceSubsystem {
             PT_DENY_ATTACH => {
                 self.deny_attach_calls.fetch_add(1, Ordering::Relaxed);
                 let already_traced = {
-                    let mut g = self.records.lock();
+                    let mut g = self.records.write();
                     let rec = g.entry(caller.pid).or_default();
                     if (rec.p_flags & P_TRACED) != 0 {
                         true
@@ -64,7 +64,7 @@ impl MachExceptionPtraceSubsystem {
                 if caller.pid <= 1 {
                     return Err(Errno::Eperm);
                 }
-                let mut g = self.records.lock();
+                let mut g = self.records.write();
                 let rec = g.entry(caller.pid).or_default();
                 if (rec.p_flags & (P_TRACED | P_LNOATTACH)) != 0 {
                     return Err(Errno::Ebusy);
@@ -75,7 +75,7 @@ impl MachExceptionPtraceSubsystem {
             }
 
             PT_SIGEXC => {
-                let mut g = self.records.lock();
+                let mut g = self.records.write();
                 g.entry(caller.pid).or_default().p_flags |= P_SIGEXC;
                 Ok(0)
             }
@@ -102,7 +102,7 @@ impl MachExceptionPtraceSubsystem {
                 }
 
                 {
-                    let mut g = self.records.lock();
+                    let mut g = self.records.write();
                     let rec = g.entry(target_pid).or_default();
                     if (rec.p_flags & (P_LNOATTACH | P_TRACED)) != 0 {
                         self.attach_blocked.fetch_add(1, Ordering::Relaxed);
@@ -156,7 +156,7 @@ impl MachExceptionPtraceSubsystem {
                 }
                 let (target_task, _) = Self::resolve_live_target(vfs, target_pid)?;
                 {
-                    let mut g = self.records.lock();
+                    let mut g = self.records.write();
                     let rec = g.get_mut(&target_pid).ok_or(Errno::Eperm)?;
                     if rec.tracer_pid != Some(caller.pid) || (rec.p_flags & P_TRACED) == 0 {
                         return Err(Errno::Eperm);
@@ -192,7 +192,7 @@ impl MachExceptionPtraceSubsystem {
                 }
                 let (target_task, _) = Self::resolve_live_target(vfs, target_pid)?;
                 {
-                    let mut g = self.records.lock();
+                    let mut g = self.records.write();
                     let rec = g.get_mut(&target_pid).ok_or(Errno::Eperm)?;
                     if rec.tracer_pid != Some(caller.pid) || (rec.p_flags & P_TRACED) == 0 {
                         return Err(Errno::Eperm);
@@ -218,7 +218,7 @@ impl MachExceptionPtraceSubsystem {
                 let target_pid = pid_raw as u32;
                 let (target_task, _) = Self::resolve_live_target(vfs, target_pid)?;
                 {
-                    let mut g = self.records.lock();
+                    let mut g = self.records.write();
                     let rec = g.get_mut(&target_pid).ok_or(Errno::Eperm)?;
                     if rec.tracer_pid != Some(caller.pid) || (rec.p_flags & P_TRACED) == 0 {
                         return Err(Errno::Eperm);
@@ -240,7 +240,7 @@ impl MachExceptionPtraceSubsystem {
                 let target_pid = pid_raw as u32;
                 let (target_task, _) = Self::resolve_live_target(vfs, target_pid)?;
                 {
-                    let g = self.records.lock();
+                    let g = self.records.read();
                     let rec = g.get(&target_pid).ok_or(Errno::Eperm)?;
                     if rec.tracer_pid != Some(caller.pid) || (rec.p_flags & P_TRACED) == 0 {
                         return Err(Errno::Eperm);
@@ -266,7 +266,7 @@ impl MachExceptionPtraceSubsystem {
                 let target_pid = pid_raw as u32;
                 let (target_task, _) = Self::resolve_live_target(vfs, target_pid)?;
                 {
-                    let g = self.records.lock();
+                    let g = self.records.read();
                     let rec = g.get(&target_pid).ok_or(Errno::Eperm)?;
                     if rec.tracer_pid != Some(caller.pid) || (rec.p_flags & P_TRACED) == 0 {
                         return Err(Errno::Eperm);

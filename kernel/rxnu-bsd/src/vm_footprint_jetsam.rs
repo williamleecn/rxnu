@@ -22,9 +22,9 @@ pub use crate::vm_footprint_jetsam_consts::*;
 mod vm_footprint_jetsam_p62;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -115,8 +115,77 @@ impl VmFootprintJetsamTable {
 
 /// Kernel-wide Stage M173 (`v33.3.0`) Darwin Mach `TASK_VM_INFO_REV5` `phys_footprint`
 /// Physical Memory Ledger & `Jetsam` `kern_memorystatus` Watermark Freeze-to-Compressor Arbiter.
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct VmFootprintJetsamSubsystem {
-    table: IrqRwLock<VmFootprintJetsamTable>,
+    table: ActiveTrackedRwLock<VmFootprintJetsamTable>,
     ledger_updates: AtomicU64,
     volatile_purged_bytes: AtomicU64,
     frozen_to_comp: AtomicU64,
@@ -134,7 +203,7 @@ impl VmFootprintJetsamSubsystem {
     /// Const-constructible `VmFootprintJetsamSubsystem` with empty process ledger table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(VmFootprintJetsamTable::new()),
+            table: ActiveTrackedRwLock::new(VmFootprintJetsamTable::new(), |tbl| tbl.procs_by_pid.len()),
             ledger_updates: AtomicU64::new(0),
             volatile_purged_bytes: AtomicU64::new(0),
             frozen_to_comp: AtomicU64::new(0),

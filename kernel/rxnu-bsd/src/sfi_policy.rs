@@ -8,7 +8,7 @@
 mod sfi_policy_ext;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
@@ -20,6 +20,28 @@ use crate::sched::ulock_consts::{
     THREAD_QOS_USER_INTERACTIVE, THREAD_QOS_UTILITY,
 };
 use crate::sfi_policy_consts::*;
+
+const SFI_PID_SHARDS: usize = 16;
+
+#[inline]
+const fn sfi_pid_shard(pid: u32) -> usize {
+    (pid as usize) & (SFI_PID_SHARDS - 1)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SfiPidEntry {
+    flag: Option<u32>,
+    policy: Option<TaskPolicyEntry>,
+}
+
+#[repr(align(64))]
+struct SfiPidShard(IrqRwLock<BTreeMap<u32, SfiPidEntry>>);
+
+impl SfiPidShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
 
 /// Per-PID Mach `task_policy` state (`TASK_CATEGORY_POLICY`, `TASK_SUPPRESSION_POLICY`,
 /// `TASK_BASE_QOS_POLICY`, `TASK_OVERRIDE_QOS_POLICY`) governing QoS ceilings and SFI classes.
@@ -61,8 +83,6 @@ impl Default for TaskPolicyEntry {
 struct SfiState {
     window_usec: u64,
     class_offtime_usec: [u64; MAX_SFI_CLASS_ID],
-    pid_flags: BTreeMap<u32, u32>,
-    pid_task_policy: BTreeMap<u32, TaskPolicyEntry>,
 }
 
 impl SfiState {
@@ -70,8 +90,6 @@ impl SfiState {
         Self {
             window_usec: 0,
             class_offtime_usec: [0; MAX_SFI_CLASS_ID],
-            pid_flags: BTreeMap::new(),
-            pid_task_policy: BTreeMap::new(),
         }
     }
 }
@@ -145,9 +163,16 @@ fn compute_sfi_class(pid: u32, pid_flag: u32, ent: &TaskPolicyEntry) -> u32 {
 }
 
 /// Kernel-wide Darwin Selective Forced Idle (`#456 sfi_ctl`, `#457 sfi_pidctl`) & Mach
-/// `task_policy` Per-PID QoS Ceiling Engine protected by `IrqRwLock`.
+/// `task_policy` Per-PID QoS Ceiling Engine protected by `IrqRwLock` + 16-shard 64B-aligned
+/// per-PID `IrqRwLock` tables and zero-lock atomic fast-paths.
 pub struct SfiPolicySubsystem {
     state: IrqRwLock<SfiState>,
+    pid_shards: [SfiPidShard; SFI_PID_SHARDS],
+    window_usec_atomic: AtomicU64,
+    active_class_offtimes: AtomicUsize,
+    active_pid_flags: AtomicUsize,
+    active_task_policies: AtomicUsize,
+    managed_pids_atomic: AtomicUsize,
     window_updates: AtomicU64,
     class_updates: AtomicU64,
     pid_flag_updates: AtomicU64,
@@ -165,6 +190,12 @@ impl SfiPolicySubsystem {
     pub const fn new() -> Self {
         Self {
             state: IrqRwLock::new(SfiState::new()),
+            pid_shards: [const { SfiPidShard::new() }; SFI_PID_SHARDS],
+            window_usec_atomic: AtomicU64::new(0),
+            active_class_offtimes: AtomicUsize::new(0),
+            active_pid_flags: AtomicUsize::new(0),
+            active_task_policies: AtomicUsize::new(0),
+            managed_pids_atomic: AtomicUsize::new(0),
             window_updates: AtomicU64::new(0),
             class_updates: AtomicU64::new(0),
             pid_flag_updates: AtomicU64::new(0),
@@ -206,6 +237,7 @@ impl SfiPolicySubsystem {
                         }
                     }
                     st.window_usec = eff_window;
+                    self.window_usec_atomic.store(eff_window, Ordering::Release);
                 }
                 self.window_updates.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
@@ -214,7 +246,7 @@ impl SfiPolicySubsystem {
                 if out_time_va == 0 {
                     return Err(Errno::Einval);
                 }
-                let win = self.state.read().window_usec;
+                let win = self.window_usec_atomic.load(Ordering::Acquire);
                 proc.task
                     .vm
                     .lock()
@@ -240,7 +272,13 @@ impl SfiPolicySubsystem {
                     if st.window_usec > 0 && eff_time > st.window_usec {
                         return Err(Errno::Einval);
                     }
+                    let prev = st.class_offtime_usec[class_idx];
                     st.class_offtime_usec[class_idx] = eff_time;
+                    if prev == 0 && eff_time > 0 {
+                        self.active_class_offtimes.fetch_add(1, Ordering::Release);
+                    } else if prev > 0 && eff_time == 0 {
+                        self.active_class_offtimes.fetch_sub(1, Ordering::Release);
+                    }
                 }
                 self.class_updates.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
@@ -250,7 +288,11 @@ impl SfiPolicySubsystem {
                 if sfi_class < 1 || class_idx >= MAX_SFI_CLASS_ID || out_time_va == 0 {
                     return Err(Errno::Einval);
                 }
-                let off = self.state.read().class_offtime_usec[class_idx];
+                let off = if self.active_class_offtimes.load(Ordering::Acquire) == 0 {
+                    0
+                } else {
+                    self.state.read().class_offtime_usec[class_idx]
+                };
                 proc.task
                     .vm
                     .lock()
@@ -282,7 +324,20 @@ impl SfiPolicySubsystem {
                 if sfi_flags != SFI_PROCESS_SET_MANAGED && sfi_flags != SFI_PROCESS_SET_UNMANAGED {
                     return Err(Errno::Einval);
                 }
-                self.state.write().pid_flags.insert(target_pid, sfi_flags);
+                let mut shard = self.pid_shards[sfi_pid_shard(target_pid)].0.write();
+                let entry = shard.entry(target_pid).or_default();
+                let prev = entry.flag.replace(sfi_flags);
+                if prev.is_none() {
+                    self.active_pid_flags.fetch_add(1, Ordering::Release);
+                }
+                let was_managed = prev == Some(SFI_PROCESS_SET_MANAGED);
+                let is_managed = sfi_flags == SFI_PROCESS_SET_MANAGED;
+                if !was_managed && is_managed {
+                    self.managed_pids_atomic.fetch_add(1, Ordering::Release);
+                } else if was_managed && !is_managed {
+                    self.managed_pids_atomic.fetch_sub(1, Ordering::Release);
+                }
+                drop(shard);
                 self.pid_flag_updates.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
             }
@@ -290,13 +345,16 @@ impl SfiPolicySubsystem {
                 if out_sfi_flags_va == 0 {
                     return Err(Errno::Einval);
                 }
-                let flags = self
-                    .state
-                    .read()
-                    .pid_flags
-                    .get(&target_pid)
-                    .copied()
-                    .unwrap_or(SFI_PROCESS_SET_UNMANAGED);
+                let flags = if self.active_pid_flags.load(Ordering::Acquire) == 0 {
+                    SFI_PROCESS_SET_UNMANAGED
+                } else {
+                    self.pid_shards[sfi_pid_shard(target_pid)]
+                        .0
+                        .read()
+                        .get(&target_pid)
+                        .and_then(|e| e.flag)
+                        .unwrap_or(SFI_PROCESS_SET_UNMANAGED)
+                };
                 proc.task
                     .vm
                     .lock()
@@ -315,8 +373,9 @@ impl SfiPolicySubsystem {
         if pid == 0 || words.is_empty() {
             return false;
         }
-        let mut st = self.state.write();
-        let mut entry = st.pid_task_policy.get(&pid).copied().unwrap_or_default();
+        let mut shard = self.pid_shards[sfi_pid_shard(pid)].0.write();
+        let existing = shard.get(&pid).and_then(|e| e.policy);
+        let mut entry = existing.unwrap_or_default();
 
         match flavor {
             TASK_CATEGORY_POLICY => {
@@ -380,8 +439,11 @@ impl SfiPolicySubsystem {
             _ => return false,
         }
 
-        st.pid_task_policy.insert(pid, entry);
-        drop(st);
+        let slot = shard.entry(pid).or_default();
+        if slot.policy.replace(entry).is_none() {
+            self.active_task_policies.fetch_add(1, Ordering::Release);
+        }
+        drop(shard);
         self.task_policy_ops.fetch_add(1, Ordering::Relaxed);
         true
     }

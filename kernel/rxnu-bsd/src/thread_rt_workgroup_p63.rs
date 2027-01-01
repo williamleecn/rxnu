@@ -115,6 +115,24 @@ impl ThreadRtWorkgroupSubsystem {
     /// Reclaims all thread policies, Band `97` EDF registrations, and owned/joined `os_workgroup`
     /// memberships belonging to `pid` on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.inner.active() == 0 {
+            return;
+        }
+        let has_any = {
+            let guard = self.inner.read();
+            guard
+                .threads
+                .range((pid, 0)..=(pid, u64::MAX))
+                .next()
+                .is_some()
+                || guard.workgroups.values().any(|wg| {
+                    wg.owner_pid == pid
+                        || wg.members.range((pid, 0)..=(pid, u64::MAX)).next().is_some()
+                })
+        };
+        if !has_any {
+            return;
+        }
         let mut guard = self.inner.write();
         guard.threads.retain(|&(t_pid, _), _| t_pid != pid);
         guard.workgroups.retain(|_, wg| {
@@ -135,6 +153,9 @@ impl ThreadRtWorkgroupSubsystem {
     /// Returns the number of threads currently promoted to Band `97` EDF realtime mode.
     #[inline]
     pub fn rt_threads_count(&self) -> usize {
+        if self.inner.active() == 0 {
+            return 0;
+        }
         self.inner
             .read()
             .threads
@@ -146,12 +167,18 @@ impl ThreadRtWorkgroupSubsystem {
     /// Returns the number of currently active `os_workgroup` / `thread_group` instances.
     #[inline]
     pub fn active_workgroups_count(&self) -> usize {
+        if self.inner.active() == 0 {
+            return 0;
+        }
         self.inner.read().workgroups.len()
     }
 
     /// Returns the periodic frame interval (ns) configured for `wg_id`, if active.
     #[inline]
     pub fn workgroup_interval_ns(&self, wg_id: u32) -> Option<u64> {
+        if self.inner.active() == 0 {
+            return None;
+        }
         self.inner
             .read()
             .workgroups

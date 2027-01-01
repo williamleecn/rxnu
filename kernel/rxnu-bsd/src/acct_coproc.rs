@@ -10,9 +10,10 @@ mod acct_coproc_p64;
 pub use crate::acct_coproc_consts::*;
 
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::{alloc_file_page_cache_id, invalidate_global_page_cache_file};
 
@@ -41,9 +42,128 @@ impl CoprocFirehoseState {
 
 /// Kernel-wide Stage M106 (`v20.1.0`) subsystem managing BSD `#51 acct` process exit accounting
 /// and Darwin `#67 oslog_coproc_reg` / `#68 oslog_coproc` co-processor unified firehose logging.
+struct TrackedAcctPath {
+    lock: IrqRwLock<Option<String>>,
+    enabled: AtomicBool,
+}
+
+struct TrackedAcctPathWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, Option<String>>,
+    enabled: &'a AtomicBool,
+}
+
+impl Deref for TrackedAcctPathWriteGuard<'_> {
+    type Target = Option<String>;
+    #[inline]
+    fn deref(&self) -> &Option<String> {
+        &self.guard
+    }
+}
+
+impl DerefMut for TrackedAcctPathWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Option<String> {
+        &mut self.guard
+    }
+}
+
+impl Drop for TrackedAcctPathWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.enabled.store(self.guard.is_some(), Ordering::Release);
+    }
+}
+
+impl TrackedAcctPath {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(None),
+            enabled: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, Option<String>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedAcctPathWriteGuard<'_> {
+        TrackedAcctPathWriteGuard {
+            guard: self.lock.write(),
+            enabled: &self.enabled,
+        }
+    }
+}
+
+struct TrackedCoprocState {
+    lock: IrqRwLock<CoprocFirehoseState>,
+    active_regs: AtomicUsize,
+}
+
+struct TrackedCoprocWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, CoprocFirehoseState>,
+    active_regs: &'a AtomicUsize,
+}
+
+impl Deref for TrackedCoprocWriteGuard<'_> {
+    type Target = CoprocFirehoseState;
+    #[inline]
+    fn deref(&self) -> &CoprocFirehoseState {
+        &self.guard
+    }
+}
+
+impl DerefMut for TrackedCoprocWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut CoprocFirehoseState {
+        &mut self.guard
+    }
+}
+
+impl Drop for TrackedCoprocWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.active_regs
+            .store(self.guard.reg_count, Ordering::Release);
+    }
+}
+
+impl TrackedCoprocState {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(CoprocFirehoseState::new()),
+            active_regs: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_regs(&self) -> usize {
+        self.active_regs.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, CoprocFirehoseState> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedCoprocWriteGuard<'_> {
+        TrackedCoprocWriteGuard {
+            guard: self.lock.write(),
+            active_regs: &self.active_regs,
+        }
+    }
+}
+
+/// Kernel-wide Stage M106 (`v20.1.0`) subsystem managing BSD `#51 acct` process exit accounting
+/// and Darwin `#67 oslog_coproc_reg` / `#68 oslog_coproc` co-processor unified firehose logging.
 pub struct AcctCoprocSubsystem {
-    acct_path: IrqRwLock<Option<String>>,
-    coproc: IrqRwLock<CoprocFirehoseState>,
+    acct_path: TrackedAcctPath,
+    coproc: TrackedCoprocState,
     acct_records: AtomicU64,
     acct_bytes: AtomicU64,
     coproc_logs: AtomicU64,
@@ -60,8 +180,8 @@ impl AcctCoprocSubsystem {
     /// Creates an empty `AcctCoprocSubsystem` with accounting disabled and an empty co-processor ring.
     pub const fn new() -> Self {
         Self {
-            acct_path: IrqRwLock::new(None),
-            coproc: IrqRwLock::new(CoprocFirehoseState::new()),
+            acct_path: TrackedAcctPath::new(),
+            coproc: TrackedCoprocState::new(),
             acct_records: AtomicU64::new(0),
             acct_bytes: AtomicU64::new(0),
             coproc_logs: AtomicU64::new(0),
@@ -109,6 +229,9 @@ impl AcctCoprocSubsystem {
         extra_flags: u8,
         exit_stat: u8,
     ) -> Option<(String, [u8; ACCT_RECORD_WIRE_LEN])> {
+        if !self.acct_path.is_enabled() {
+            return None;
+        }
         let target_path = self.acct_path.read().clone()?;
 
         let mut ac_comm = [0u8; ACCT_COMM_LEN];
@@ -179,6 +302,9 @@ impl AcctCoprocSubsystem {
     /// Appends a 64-byte `AcctRecordWire` directly onto the active `RamFs` regular accounting file
     /// when a process terminates while `#51 acct` is enabled.
     pub fn on_process_exit(&self, vfs: &RamFs, pid: u32, uid: u32, exit_wstatus: i32) {
+        if !self.acct_path.is_enabled() {
+            return;
+        }
         let gid = if uid == SUPERUSER_EUID { 0 } else { 20 };
         let btime_sec = (monotonic_ns() / 1_000_000_000) as u32;
         let extra_flags = if (exit_wstatus & 0x7F) != 0 {
@@ -305,12 +431,15 @@ impl AcctCoprocSubsystem {
     /// Returns `true` when BSD `#51 acct` process exit accounting is currently active.
     #[inline]
     pub fn is_acct_active(&self) -> bool {
-        self.acct_path.read().is_some()
+        self.acct_path.is_enabled()
     }
 
     /// Returns the normalized `RamFs` target path currently receiving BSD `#51 acct` records, if enabled.
     #[inline]
     pub fn active_acct_path(&self) -> Option<String> {
+        if !self.acct_path.is_enabled() {
+            return None;
+        }
         self.acct_path.read().clone()
     }
 
@@ -329,7 +458,7 @@ impl AcctCoprocSubsystem {
     /// Returns the number of registered co-processor firmware UUID handles (`0..=16`).
     #[inline]
     pub fn coproc_regs_count(&self) -> usize {
-        self.coproc.read().reg_count
+        self.coproc.active_regs()
     }
 
     /// Returns total co-processor firehose log entries emitted via `#68 oslog_coproc`.

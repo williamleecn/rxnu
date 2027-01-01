@@ -11,11 +11,11 @@ mod darwin24_parity_ext;
 pub use crate::darwin24_parity_consts::*;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::boot_proto::COMM_PAGE64_BASE_ADDR;
 use rxnu_hal::mm::KERNEL_PMAP;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{KernReturn, MACH_PORT_DEAD, MACH_PORT_NULL};
 
 use crate::commpage::COMM_PAGE_CONT_TIMEBASE_OFFSET;
@@ -65,10 +65,76 @@ impl ExcGuardRing {
 /// Kernel-wide Stage M125 (`v24.0.0` GA) Darwin 24.2 parity subsystem managing strict Mach Port
 /// Guards (`MPG_STRICT` / `MPG_IMMOVABLE_RECEIVE`), the 32-slot `EXC_GUARD` forensic ring,
 /// 4-tier `TASK_PORT_FLAVOR_*` capability checks, and `Commpage v14` continuous time calibration.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn guarded_ports_len(m: &BTreeMap<(u32, u32), MachPortGuardEntry>) -> usize { m.len() }
+fn guarded_port_kuids_len(m: &BTreeMap<(u32, u32), u64>) -> usize { m.len() }
+
 pub struct Darwin24ParitySubsystem {
-    guarded_ports: IrqRwLock<BTreeMap<(u32, u32), MachPortGuardEntry>>,
-    guarded_port_kuids: IrqRwLock<BTreeMap<(u32, u32), u64>>,
-    exc_ring: IrqSpinLock<ExcGuardRing>,
+    guarded_ports: CountedRwLock<BTreeMap<(u32, u32), MachPortGuardEntry>>,
+    guarded_port_kuids: CountedRwLock<BTreeMap<(u32, u32), u64>>,
+    exc_ring: IrqRwLock<ExcGuardRing>,
     total_sleep_delta_ns: AtomicU64,
     guard_ops: AtomicU64,
     unguard_ops: AtomicU64,
@@ -88,9 +154,9 @@ impl Darwin24ParitySubsystem {
     /// Constructs a new `Darwin24ParitySubsystem` with empty guard state and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            guarded_ports: IrqRwLock::new(BTreeMap::new()),
-            guarded_port_kuids: IrqRwLock::new(BTreeMap::new()),
-            exc_ring: IrqSpinLock::new(ExcGuardRing::new()),
+            guarded_ports: CountedRwLock::new(BTreeMap::new(), guarded_ports_len),
+            guarded_port_kuids: CountedRwLock::new(BTreeMap::new(), guarded_port_kuids_len),
+            exc_ring: IrqRwLock::new(ExcGuardRing::new()),
             total_sleep_delta_ns: AtomicU64::new(0),
             guard_ops: AtomicU64::new(0),
             unguard_ops: AtomicU64::new(0),
@@ -103,7 +169,7 @@ impl Darwin24ParitySubsystem {
 
     #[inline]
     fn record_guard_violation(&self, rec: MachPortGuardExcRecord) {
-        self.exc_ring.lock().push(rec);
+        self.exc_ring.write().push(rec);
         self.guard_violations.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -177,14 +243,25 @@ impl Darwin24ParitySubsystem {
     /// Removes any guard entry tracked for `(pid, port_name)` (used when a port is destroyed
     /// or its name slot is freshly allocated for a new `IpcPort`).
     pub fn clear_port_guard_raw(&self, pid: u32, port_name: u32) {
-        self.guarded_ports.write().remove(&(pid, port_name));
-        self.guarded_port_kuids.write().remove(&(pid, port_name));
+        if self.guarded_ports.active() > 0
+            && self.guarded_ports.read().contains_key(&(pid, port_name))
+        {
+            self.guarded_ports.write().remove(&(pid, port_name));
+        }
+        if self.guarded_port_kuids.active() > 0
+            && self.guarded_port_kuids.read().contains_key(&(pid, port_name))
+        {
+            self.guarded_port_kuids.write().remove(&(pid, port_name));
+        }
     }
 
     /// Purges a stale `(pid, port_name)` guard entry if the currently installed port object has
     /// a different `kuid` (e.g. the previous port was destroyed via MIG or `MOVE_RECEIVE` and its
     /// generational slot wrapped around and was recycled).
     fn purge_stale_guard_for_kuid(&self, pid: u32, port_name: u32, live_kuid: u64) {
+        if self.guarded_port_kuids.active() == 0 {
+            return;
+        }
         let prev_kuid = self.guarded_port_kuids.read().get(&(pid, port_name)).copied();
         if matches!(prev_kuid, Some(old) if old != live_kuid) {
             self.clear_port_guard_raw(pid, port_name);
@@ -201,6 +278,9 @@ impl Darwin24ParitySubsystem {
     ) -> Result<(), KernReturn> {
         if let Some(kuid) = live_kuid {
             self.purge_stale_guard_for_kuid(pid, port_name, kuid);
+        }
+        if self.guarded_ports.active() == 0 {
+            return Ok(());
         }
         let mut map = self.guarded_ports.write();
         let Some(&entry) = map.get(&(pid, port_name)) else {
@@ -247,6 +327,9 @@ impl Darwin24ParitySubsystem {
         port_name: u32,
         is_move_receive: bool,
     ) -> Result<(), KernReturn> {
+        if self.guarded_ports.active() == 0 {
+            return Ok(());
+        }
         let maybe_entry = self.guarded_ports.read().get(&(pid, port_name)).copied();
         let Some(entry) = maybe_entry else {
             return Ok(());
@@ -322,12 +405,15 @@ impl Darwin24ParitySubsystem {
     /// Queries the active `MachPortGuardEntry` for `(pid, port_name)`, if currently guarded.
     #[inline]
     pub fn guard_entry_for_port(&self, pid: u32, port_name: u32) -> Option<MachPortGuardEntry> {
+        if self.guarded_ports.active() == 0 {
+            return None;
+        }
         self.guarded_ports.read().get(&(pid, port_name)).copied()
     }
 
     /// Returns the most recent `MachPortGuardExcRecord` recorded for `pid` in the 32-slot ring.
     #[inline]
     pub fn latest_guard_exception(&self, pid: u32) -> Option<MachPortGuardExcRecord> {
-        self.exc_ring.lock().latest_for_pid(pid)
+        self.exc_ring.read().latest_for_pid(pid)
     }
 }

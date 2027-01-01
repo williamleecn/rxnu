@@ -21,15 +21,80 @@ use crate::errno::{BsdResult, Errno};
 /// (`UT_SETUID` `#285 settid`, `#286 gettid`, `#311 settid_with_pid`), Per-Thread
 /// Supplementary & Workgroup 128-bit GUID Vector Store (`#287..#290`), and Per-Process
 /// `P_SUGID` Credential Taint State Machine (`#327 issetugid`).
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn overrides_len(m: &BTreeMap<(u32, u64), ThreadIdentityOverride>) -> usize { m.len() }
+fn guid_groups_len(m: &BTreeMap<(u32, u64, bool), Vec<u8>>) -> usize { m.len() }
+fn tainted_pids_len(s: &BTreeSet<u32>) -> usize { s.len() }
+
 pub struct ThreadCredUgidSubsystem {
     /// Active per-`(pid, tid)` Kauth thread identity overrides (`UT_SETUID`).
-    overrides: IrqRwLock<BTreeMap<(u32, u64), ThreadIdentityOverride>>,
+    overrides: CountedRwLock<BTreeMap<(u32, u64), ThreadIdentityOverride>>,
     /// Per-`(pid, tid, is_workgroup)` 16-byte-aligned GUID vectors (`false` = sgroups, `true` = wgroups).
-    guid_groups: IrqRwLock<BTreeMap<(u32, u64, bool), Vec<u8>>>,
+    guid_groups: CountedRwLock<BTreeMap<(u32, u64, bool), Vec<u8>>>,
     /// Set of PIDs carrying the `P_SUGID` credential taint bit (`#327 issetugid == 1`).
-    tainted_pids: IrqRwLock<BTreeSet<u32>>,
-    active_overrides: AtomicUsize,
-    tainted_count: AtomicUsize,
+    tainted_pids: CountedRwLock<BTreeSet<u32>>,
     settid_calls: AtomicU64,
     gettid_calls: AtomicU64,
     group_ops: AtomicU64,
@@ -46,11 +111,9 @@ impl ThreadCredUgidSubsystem {
     /// Constructs an empty `ThreadCredUgidSubsystem` with zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            overrides: IrqRwLock::new(BTreeMap::new()),
-            guid_groups: IrqRwLock::new(BTreeMap::new()),
-            tainted_pids: IrqRwLock::new(BTreeSet::new()),
-            active_overrides: AtomicUsize::new(0),
-            tainted_count: AtomicUsize::new(0),
+            overrides: CountedRwLock::new(BTreeMap::new(), overrides_len),
+            guid_groups: CountedRwLock::new(BTreeMap::new(), guid_groups_len),
+            tainted_pids: CountedRwLock::new(BTreeSet::new(), tainted_pids_len),
             settid_calls: AtomicU64::new(0),
             gettid_calls: AtomicU64::new(0),
             group_ops: AtomicU64::new(0),
@@ -74,7 +137,6 @@ impl ThreadCredUgidSubsystem {
                 if map.remove(&(pid, tid)).is_none() {
                     return Err(Errno::Eperm);
                 }
-                self.active_overrides.store(map.len(), Ordering::Release);
             }
             self.settid_calls.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -100,7 +162,6 @@ impl ThreadCredUgidSubsystem {
                     assumed_pid: None,
                 },
             );
-            self.active_overrides.store(map.len(), Ordering::Release);
         }
 
         self.settid_calls.fetch_add(1, Ordering::Relaxed);
@@ -111,6 +172,9 @@ impl ThreadCredUgidSubsystem {
     /// `Ok((uid, gid))` when an override is active or `Err(Errno::Esrch)` when none is installed.
     pub fn gettid_raw(&self, pid: u32, tid: u64) -> BsdResult<(u32, u32)> {
         self.gettid_calls.fetch_add(1, Ordering::Relaxed);
+        if self.overrides.active() == 0 {
+            return Err(Errno::Esrch);
+        }
         let map = self.overrides.read();
         let ov = map.get(&(pid, tid)).ok_or(Errno::Esrch)?;
         Ok((ov.uid, ov.gid))
@@ -120,6 +184,9 @@ impl ThreadCredUgidSubsystem {
     /// mutating syscall telemetry counters.
     #[inline]
     pub fn get_override(&self, pid: u32, tid: u64) -> Option<ThreadIdentityOverride> {
+        if self.overrides.active() == 0 {
+            return None;
+        }
         self.overrides.read().get(&(pid, tid)).copied()
     }
 
@@ -143,7 +210,6 @@ impl ThreadCredUgidSubsystem {
                 if map.remove(&(pid, tid)).is_none() {
                     return Err(Errno::Eperm);
                 }
-                self.active_overrides.store(map.len(), Ordering::Release);
             }
             self.settid_calls.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -167,7 +233,6 @@ impl ThreadCredUgidSubsystem {
                     assumed_pid: Some(target_pid),
                 },
             );
-            self.active_overrides.store(map.len(), Ordering::Release);
         }
 
         self.settid_calls.fetch_add(1, Ordering::Relaxed);
@@ -206,6 +271,9 @@ impl ThreadCredUgidSubsystem {
     /// or `#290 getwgroups` (`is_workgroup = true`), incrementing `group_ops`.
     pub fn get_guid_groups_raw(&self, pid: u32, tid: u64, is_workgroup: bool) -> Vec<u8> {
         self.group_ops.fetch_add(1, Ordering::Relaxed);
+        if self.guid_groups.active() == 0 {
+            return Vec::new();
+        }
         self.guid_groups
             .read()
             .get(&(pid, tid, is_workgroup))
@@ -217,18 +285,24 @@ impl ThreadCredUgidSubsystem {
     pub fn mark_issetugid_tainted(&self, pid: u32) {
         let mut set = self.tainted_pids.write();
         set.insert(pid);
-        self.tainted_count.store(set.len(), Ordering::Release);
     }
 
     /// Clears `pid`'s `P_SUGID` taint across a non-setugid `execve` boundary.
     pub fn clear_issetugid_on_exec(&self, pid: u32) {
-        let mut set = self.tainted_pids.write();
-        set.remove(&pid);
-        self.tainted_count.store(set.len(), Ordering::Release);
+        if self.tainted_pids.active() == 0 {
+            return;
+        }
+        if !self.tainted_pids.read().contains(&pid) {
+            return;
+        }
+        self.tainted_pids.write().remove(&pid);
     }
 
     /// Propagates `P_SUGID` taint from `parent_pid` to `child_pid` across `fork`.
     pub fn inherit_issetugid_on_fork(&self, parent_pid: u32, child_pid: u32) {
+        if self.tainted_pids.active() == 0 {
+            return;
+        }
         if self.tainted_pids.read().contains(&parent_pid) {
             self.mark_issetugid_tainted(child_pid);
         }
@@ -237,6 +311,9 @@ impl ThreadCredUgidSubsystem {
     /// Non-counting check whether `pid` currently carries `P_SUGID` taint.
     #[inline]
     pub fn is_pid_tainted(&self, pid: u32) -> bool {
+        if self.tainted_pids.active() == 0 {
+            return false;
+        }
         self.tainted_pids.read().contains(&pid)
     }
 
@@ -244,6 +321,9 @@ impl ThreadCredUgidSubsystem {
     /// and returning `1` if tainted or `0` otherwise.
     pub fn issetugid_raw(&self, pid: u32) -> i32 {
         self.issetugid_calls.fetch_add(1, Ordering::Relaxed);
+        if self.tainted_pids.active() == 0 {
+            return 0;
+        }
         if self.tainted_pids.read().contains(&pid) {
             1
         } else {
@@ -253,47 +333,60 @@ impl ThreadCredUgidSubsystem {
 
     /// Reclaims per-thread identity override and GUID groups when `(pid, tid)` terminates.
     pub fn on_thread_exit(&self, pid: u32, tid: u64) {
-        {
-            let mut map = self.overrides.write();
-            if map.remove(&(pid, tid)).is_some() {
-                self.active_overrides.store(map.len(), Ordering::Release);
-            }
+        if self.overrides.active() > 0 && self.overrides.read().contains_key(&(pid, tid)) {
+            self.overrides.write().remove(&(pid, tid));
         }
-        {
-            let mut groups = self.guid_groups.write();
-            groups.remove(&(pid, tid, false));
-            groups.remove(&(pid, tid, true));
+        if self.guid_groups.active() > 0 {
+            let has_any = {
+                let g = self.guid_groups.read();
+                g.contains_key(&(pid, tid, false)) || g.contains_key(&(pid, tid, true))
+            };
+            if has_any {
+                let mut groups = self.guid_groups.write();
+                groups.remove(&(pid, tid, false));
+                groups.remove(&(pid, tid, true));
+            }
         }
     }
 
     /// Reclaims all per-thread identity overrides, GUID group vectors, and `P_SUGID` taint state
     /// owned by `pid` upon process exit.
     pub fn on_process_exit(&self, pid: u32) {
-        {
-            let mut map = self.overrides.write();
-            map.retain(|&(p, _), _| p != pid);
-            self.active_overrides.store(map.len(), Ordering::Release);
-        }
-        {
-            let mut groups = self.guid_groups.write();
-            groups.retain(|&(p, _, _), _| p != pid);
-        }
-        {
-            let mut set = self.tainted_pids.write();
-            if set.remove(&pid) {
-                self.tainted_count.store(set.len(), Ordering::Release);
+        if self.overrides.active() > 0 {
+            let has_any = self
+                .overrides
+                .read()
+                .range((pid, 0)..=(pid, u64::MAX))
+                .next()
+                .is_some();
+            if has_any {
+                self.overrides.write().retain(|&(p, _), _| p != pid);
             }
+        }
+        if self.guid_groups.active() > 0 {
+            let has_any = self
+                .guid_groups
+                .read()
+                .range((pid, 0, false)..=(pid, u64::MAX, true))
+                .next()
+                .is_some();
+            if has_any {
+                self.guid_groups.write().retain(|&(p, _, _), _| p != pid);
+            }
+        }
+        if self.tainted_pids.active() > 0 && self.tainted_pids.read().contains(&pid) {
+            self.tainted_pids.write().remove(&pid);
         }
     }
 
     #[inline]
     pub fn active_overrides_count(&self) -> usize {
-        self.active_overrides.load(Ordering::Acquire)
+        self.overrides.active()
     }
 
     #[inline]
     pub fn tainted_pids_count(&self) -> usize {
-        self.tainted_count.load(Ordering::Acquire)
+        self.tainted_pids.active()
     }
 
     #[inline]

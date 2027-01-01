@@ -19,9 +19,9 @@ mod addrperm_cfi_v34_p64;
 pub use crate::addrperm_cfi_v34_consts::*;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -69,8 +69,77 @@ impl AddrpermCfiTable {
 
 /// Kernel-wide Stage M175 (`v34.0.0` Major GA) Darwin 24.2 `vm_kernel_addrperm_ext`
 /// SipHash-2-4 Kernel Pointer Anti-Leak Obfuscation & CFI Return-Frame Guard (`/dev/krngguard`).
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct AddrpermCfiV34Subsystem {
-    table: IrqRwLock<AddrpermCfiTable>,
+    table: ActiveTrackedRwLock<AddrpermCfiTable>,
     addrperm_ops: AtomicU64,
     cfi_signs: AtomicU64,
     cfi_auths: AtomicU64,
@@ -89,7 +158,7 @@ impl AddrpermCfiV34Subsystem {
     /// empty CFI active frame table, and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(AddrpermCfiTable::new()),
+            table: ActiveTrackedRwLock::new(AddrpermCfiTable::new(), |tbl| tbl.frames.len()),
             addrperm_ops: AtomicU64::new(0),
             cfi_signs: AtomicU64::new(0),
             cfi_auths: AtomicU64::new(0),

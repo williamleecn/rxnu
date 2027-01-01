@@ -10,9 +10,9 @@ mod net_tcp_bbr_v3_p63;
 
 pub use crate::net_tcp_bbr_v3_consts::*;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -123,8 +123,80 @@ impl TcpBbrFlowTable {
 /// Kernel-wide Stage M192 (`v37.2.0`, Phase XXXIX) Darwin 24.2 / IETF TCP `BBRv3`
 /// `Startup / Drain / ProbeBW / ProbeRTT` State Machine, `BtlBw` Windowed Max-Filter &
 /// `ECN/L4S` Headroom Pacing Engine.
+
+struct ActiveTrackedLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active_pid_items
+            .store((self.count_fn)(&self.guard), Ordering::Release);
+    }
+}
+
+impl<T> ActiveTrackedLock<T> {
+    #[inline]
+    const fn new(inner: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: self.inner.write(),
+            active_pid_items: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
+#[inline]
+fn count_active_pid_items(tbl: &TcpBbrFlowTable) -> usize {
+    tbl.active_flows_count()
+}
+
 pub struct NetTcpBbrV3Subsystem {
-    state: IrqRwLock<TcpBbrFlowTable>,
+    state: ActiveTrackedLock<TcpBbrFlowTable>,
     global_max_rate_bps: AtomicU64,
     rate_samples: AtomicU64,
     probe_bw_transitions: AtomicU64,
@@ -143,7 +215,7 @@ impl NetTcpBbrV3Subsystem {
     /// Const-constructible Darwin 24.2 / IETF TCP `BBRv3` congestion control & pacing subsystem.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(TcpBbrFlowTable::new()),
+            state: ActiveTrackedLock::new(TcpBbrFlowTable::new(), count_active_pid_items),
             global_max_rate_bps: AtomicU64::new(BBR_DEFAULT_GLOBAL_MAX_RATE_BPS),
             rate_samples: AtomicU64::new(0),
             probe_bw_transitions: AtomicU64::new(0),

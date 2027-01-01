@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use super::{compute_qos_ceiling, compute_sfi_class, SfiPolicySubsystem};
+use super::{compute_qos_ceiling, compute_sfi_class, sfi_pid_shard, SfiPolicySubsystem, TaskPolicyEntry};
 use crate::sched::ulock_consts::THREAD_QOS_UNSPECIFIED;
 use crate::sfi_policy_consts::{
     MAX_SFI_CLASS_ID, SFI_CLASS_APP_NAP, SFI_CLASS_DARWIN_BG, SFI_CLASS_OPTED_OUT,
@@ -26,13 +26,16 @@ impl SfiPolicySubsystem {
         if pid == 0 {
             return Vec::new();
         }
-        let (entry, pid_flag) = {
-            let st = self.state.read();
-            let ent = st.pid_task_policy.get(&pid).copied().unwrap_or_default();
-            let flg = st
-                .pid_flags
-                .get(&pid)
-                .copied()
+        let (entry, pid_flag) = if self.active_task_policies.load(Ordering::Acquire) == 0
+            && self.active_pid_flags.load(Ordering::Acquire) == 0
+        {
+            (TaskPolicyEntry::new(), SFI_PROCESS_SET_UNMANAGED)
+        } else {
+            let shard = self.pid_shards[sfi_pid_shard(pid)].0.read();
+            let slot = shard.get(&pid);
+            let ent = slot.and_then(|e| e.policy).unwrap_or_default();
+            let flg = slot
+                .and_then(|e| e.flag)
                 .unwrap_or(SFI_PROCESS_SET_UNMANAGED);
             (ent, flg)
         };
@@ -80,6 +83,11 @@ impl SfiPolicySubsystem {
         {
             return SFI_FULL_DUTY_PERMILLE;
         }
+        if self.window_usec_atomic.load(Ordering::Acquire) == 0
+            || self.active_class_offtimes.load(Ordering::Acquire) == 0
+        {
+            return SFI_FULL_DUTY_PERMILLE;
+        }
         let (window, offtime) = {
             let st = self.state.read();
             (st.window_usec, st.class_offtime_usec[idx])
@@ -93,15 +101,33 @@ impl SfiPolicySubsystem {
 
     /// Returns the effective Mach `task_policy` QoS ceiling (`1..=6`) for `pid`.
     pub fn effective_qos_ceiling(&self, pid: u32) -> u8 {
-        let st = self.state.read();
-        let entry = st.pid_task_policy.get(&pid).copied().unwrap_or_default();
+        if self.active_task_policies.load(Ordering::Acquire) == 0 {
+            return compute_qos_ceiling(&TaskPolicyEntry::new());
+        }
+        let entry = self.pid_shards[sfi_pid_shard(pid)]
+            .0
+            .read()
+            .get(&pid)
+            .and_then(|e| e.policy)
+            .unwrap_or_default();
         compute_qos_ceiling(&entry)
     }
 
     /// Clamps a thread's requested `THREAD_QOS_*` tier against `pid`'s Mach `task_policy` ceiling.
     pub fn clamp_thread_qos(&self, pid: u32, requested_qos: u8) -> u8 {
-        let st = self.state.read();
-        let entry = st.pid_task_policy.get(&pid).copied().unwrap_or_default();
+        if self.active_task_policies.load(Ordering::Acquire) == 0 {
+            return if requested_qos == THREAD_QOS_UNSPECIFIED {
+                THREAD_QOS_UNSPECIFIED
+            } else {
+                requested_qos.min(compute_qos_ceiling(&TaskPolicyEntry::new()))
+            };
+        }
+        let entry = self.pid_shards[sfi_pid_shard(pid)]
+            .0
+            .read()
+            .get(&pid)
+            .and_then(|e| e.policy)
+            .unwrap_or_default();
         let ceiling = compute_qos_ceiling(&entry);
         if requested_qos == THREAD_QOS_UNSPECIFIED {
             if entry.base_qos != THREAD_QOS_UNSPECIFIED {
@@ -116,12 +142,16 @@ impl SfiPolicySubsystem {
 
     /// Classifies `pid` into its effective Darwin `sfi_class_id_t` (`xnu/osfmk/kern/sfi.c`).
     pub fn classify_pid_sfi_class(&self, pid: u32) -> u32 {
-        let st = self.state.read();
-        let entry = st.pid_task_policy.get(&pid).copied().unwrap_or_default();
-        let flag = st
-            .pid_flags
-            .get(&pid)
-            .copied()
+        if self.active_task_policies.load(Ordering::Acquire) == 0
+            && self.active_pid_flags.load(Ordering::Acquire) == 0
+        {
+            return compute_sfi_class(pid, SFI_PROCESS_SET_UNMANAGED, &TaskPolicyEntry::new());
+        }
+        let shard = self.pid_shards[sfi_pid_shard(pid)].0.read();
+        let slot = shard.get(&pid);
+        let entry = slot.and_then(|e| e.policy).unwrap_or_default();
+        let flag = slot
+            .and_then(|e| e.flag)
             .unwrap_or(SFI_PROCESS_SET_UNMANAGED);
         compute_sfi_class(pid, flag, &entry)
     }
@@ -137,31 +167,77 @@ impl SfiPolicySubsystem {
         if parent_pid == 0 || child_pid == 0 {
             return;
         }
-        let mut st = self.state.write();
-        if let Some(&flags) = st.pid_flags.get(&parent_pid) {
-            st.pid_flags.insert(child_pid, flags);
+        if self.active_pid_flags.load(Ordering::Acquire) == 0
+            && self.active_task_policies.load(Ordering::Acquire) == 0
+        {
+            return;
         }
-        if let Some(&pol) = st.pid_task_policy.get(&parent_pid) {
-            st.pid_task_policy.insert(child_pid, pol);
+        let copied = self.pid_shards[sfi_pid_shard(parent_pid)]
+            .0
+            .read()
+            .get(&parent_pid)
+            .copied();
+        let Some(parent_entry) = copied else {
+            return;
+        };
+        if parent_entry.flag.is_none() && parent_entry.policy.is_none() {
+            return;
+        }
+        let mut child_shard = self.pid_shards[sfi_pid_shard(child_pid)].0.write();
+        let child_slot = child_shard.entry(child_pid).or_default();
+        if let Some(flags) = parent_entry.flag {
+            let prev = child_slot.flag.replace(flags);
+            if prev.is_none() {
+                self.active_pid_flags.fetch_add(1, Ordering::Release);
+            }
+            let was_managed = prev == Some(SFI_PROCESS_SET_MANAGED);
+            let is_managed = flags == SFI_PROCESS_SET_MANAGED;
+            if !was_managed && is_managed {
+                self.managed_pids_atomic.fetch_add(1, Ordering::Release);
+            } else if was_managed && !is_managed {
+                self.managed_pids_atomic.fetch_sub(1, Ordering::Release);
+            }
+        }
+        if let Some(pol) = parent_entry.policy {
+            if child_slot.policy.replace(pol).is_none() {
+                self.active_task_policies.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
     /// Removes per-PID SFI managed flags and Mach `task_policy` state on process exit.
     pub fn remove_pid(&self, pid: u32) {
-        let mut st = self.state.write();
-        st.pid_flags.remove(&pid);
-        st.pid_task_policy.remove(&pid);
+        if self.active_pid_flags.load(Ordering::Acquire) == 0
+            && self.active_task_policies.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        if let Some(removed) = self.pid_shards[sfi_pid_shard(pid)].0.write().remove(&pid) {
+            if let Some(flag) = removed.flag {
+                self.active_pid_flags.fetch_sub(1, Ordering::Release);
+                if flag == SFI_PROCESS_SET_MANAGED {
+                    self.managed_pids_atomic.fetch_sub(1, Ordering::Release);
+                }
+            }
+            if removed.policy.is_some() {
+                self.active_task_policies.fetch_sub(1, Ordering::Release);
+            }
+        }
     }
 
     /// Returns the currently configured system-wide SFI window in microseconds (`0` if disabled).
+    #[inline]
     pub fn window_usec(&self) -> u64 {
-        self.state.read().window_usec
+        self.window_usec_atomic.load(Ordering::Acquire)
     }
 
     /// Returns the currently configured off-time in microseconds for `sfi_class`.
     pub fn class_offtime_usec(&self, sfi_class: u32) -> u64 {
         let idx = sfi_class as usize;
-        if sfi_class < 1 || idx >= MAX_SFI_CLASS_ID {
+        if sfi_class < 1
+            || idx >= MAX_SFI_CLASS_ID
+            || self.active_class_offtimes.load(Ordering::Acquire) == 0
+        {
             0
         } else {
             self.state.read().class_offtime_usec[idx]
@@ -170,20 +246,17 @@ impl SfiPolicySubsystem {
 
     /// Formats `sysctl kern.sfi_policy_summary` (`[1, 158]`).
     pub fn telemetry_summary(&self) -> String {
-        let (win, bg_off, nap_off, managed_pids) = {
+        let win = self.window_usec_atomic.load(Ordering::Acquire);
+        let (bg_off, nap_off) = if self.active_class_offtimes.load(Ordering::Acquire) == 0 {
+            (0, 0)
+        } else {
             let st = self.state.read();
-            let managed = st
-                .pid_flags
-                .values()
-                .filter(|&&f| f == SFI_PROCESS_SET_MANAGED)
-                .count();
             (
-                st.window_usec,
                 st.class_offtime_usec[SFI_CLASS_DARWIN_BG as usize],
                 st.class_offtime_usec[SFI_CLASS_APP_NAP as usize],
-                managed,
             )
         };
+        let managed_pids = self.managed_pids_atomic.load(Ordering::Acquire);
         format!(
             "window_us={} bg_off_us={} nap_off_us={} managed_pids={} win_ops={} class_ops={} pid_ops={} task_pol_ops={} duty_evals={}",
             win,

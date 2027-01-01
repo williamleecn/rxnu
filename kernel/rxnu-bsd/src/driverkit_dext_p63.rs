@@ -96,6 +96,18 @@ impl DriverKitDextSubsystem {
     /// Crash-safe `DriverKit` process exit recovery: tears down every active `IOUserServer`
     /// owned by `pid`, reclaiming all pinned VT-d DMA pages and flushing IOTLB contexts.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .table
+            .read()
+            .servers
+            .values()
+            .any(|srv| srv.owner_pid == pid)
+        {
+            return;
+        }
         let reaped = {
             let mut tbl = self.table.write();
             let owned_ids: Vec<u32> = tbl

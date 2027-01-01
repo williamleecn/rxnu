@@ -12,7 +12,8 @@ pub use crate::mach_kmsg_sig_guard_consts::*;
 
 use alloc::collections::BTreeMap;
 
-use rxnu_hal::sync::IrqRwLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -116,8 +117,80 @@ impl MachKmsgSigGuardState {
 /// Kernel-wide Stage M196 (`v38.1.0`) Darwin 24.2 Mach `ipc_kmsg_ikm_signature`
 /// `SipHash-2-4` In-Queue Header/Port/OOL Descriptor Tamper Guard &
 /// `MACH_MSG_PRIORITY_RELPRI` Deadline QoS Arbiter (`/dev/machkmsgsig`).
+
+struct ActiveTrackedLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active_pid_items
+            .store((self.count_fn)(&self.guard), Ordering::Release);
+    }
+}
+
+impl<T> ActiveTrackedLock<T> {
+    #[inline]
+    const fn new(inner: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: self.inner.write(),
+            active_pid_items: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
+#[inline]
+fn count_active_pid_items(st: &MachKmsgSigGuardState) -> usize {
+    st.queued.len()
+}
+
 pub struct MachKmsgSigGuardSubsystem {
-    state: IrqRwLock<MachKmsgSigGuardState>,
+    state: ActiveTrackedLock<MachKmsgSigGuardState>,
 }
 
 impl Default for MachKmsgSigGuardSubsystem {
@@ -132,7 +205,7 @@ impl MachKmsgSigGuardSubsystem {
     /// `SipHash-2-4` keys, an empty `ipc_kmsg` queue, and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachKmsgSigGuardState::new()),
+            state: ActiveTrackedLock::new(MachKmsgSigGuardState::new(), count_active_pid_items),
         }
     }
 

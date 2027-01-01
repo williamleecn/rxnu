@@ -133,11 +133,12 @@ impl EndpointSecSubsystem {
         };
 
         {
-            let mut ring = self.system_events.lock();
+            let mut ring = self.system_events.write();
             if ring.len() >= SYSTEM_EVENT_RING_CAP {
                 let _ = ring.pop_front();
             }
             ring.push_back(rec);
+            self.system_event_count.store(ring.len(), Ordering::Release);
         }
         self.sys_events_recorded.fetch_add(1, Ordering::Relaxed);
         Ok(0)

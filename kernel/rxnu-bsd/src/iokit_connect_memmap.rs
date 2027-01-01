@@ -18,7 +18,8 @@ mod iokit_connect_memmap_p65;
 
 pub use crate::iokit_connect_memmap_consts::*;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqRwLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use crate::errno::{BsdResult, Errno};
 
 #[path = "iokit_connect_memmap_ext.rs"]
@@ -168,8 +169,80 @@ impl IoKitConnectMemMapState {
 /// Kernel-wide Stage M198 (`v38.3.0`) Darwin 24.2 IOKit `IOMemoryMap` / `IOConnectMapMemory64`
 /// (`MIG 2872`) Cross-Task Shared Mapping Table, `EBUSY` Active-Retainer Teardown Interlock &
 /// `kIOMapReadOnly` W^X Auditor (`/dev/iomemmap`).
+
+struct ActiveTrackedLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active_pid_items
+            .store((self.count_fn)(&self.guard), Ordering::Release);
+    }
+}
+
+impl<T> ActiveTrackedLock<T> {
+    #[inline]
+    const fn new(inner: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: self.inner.write(),
+            active_pid_items: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
+#[inline]
+fn count_active_pid_items(st: &IoKitConnectMemMapState) -> usize {
+    st.backings.len()
+}
+
 pub struct IoKitConnectMemMapSubsystem {
-    state: IrqRwLock<IoKitConnectMemMapState>,
+    state: ActiveTrackedLock<IoKitConnectMemMapState>,
 }
 
 impl Default for IoKitConnectMemMapSubsystem {
@@ -183,7 +256,7 @@ impl IoKitConnectMemMapSubsystem {
     /// Const-constructible `IoKitConnectMemMapSubsystem` with an empty 32-backing mapping table.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(IoKitConnectMemMapState::new()),
+            state: ActiveTrackedLock::new(IoKitConnectMemMapState::new(), count_active_pid_items),
         }
     }
 

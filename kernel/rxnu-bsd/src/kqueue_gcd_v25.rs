@@ -14,7 +14,7 @@ pub use crate::kqueue_gcd_v25_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -46,8 +46,73 @@ struct WorkloopKqueueState {
 /// Kernel-wide Stage M130 (`v25.0.0` GA) Darwin `kqueue` Grand Central Dispatch (`GCD`)
 /// workloop subsystem managing per-`(pid, kq_id)` `#375 kevent_id` workloop kqueues across
 /// `EVFILT_MACHPORT (-8)`, `EVFILT_USER (-10)`, and `EVFILT_SOCK (-13)`.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn workloops_len(m: &BTreeMap<(u32, u64), WorkloopKqueueState>) -> usize { m.len() }
+
 pub struct KqueueGcdV25Subsystem {
-    workloops: IrqRwLock<BTreeMap<(u32, u64), WorkloopKqueueState>>,
+    workloops: CountedRwLock<BTreeMap<(u32, u64), WorkloopKqueueState>>,
     kevent_id_calls: AtomicU64,
     user_triggers: AtomicU64,
     machport_wakeups: AtomicU64,
@@ -65,7 +130,7 @@ impl KqueueGcdV25Subsystem {
     /// Constructs a new `KqueueGcdV25Subsystem` with an empty workloop table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            workloops: IrqRwLock::new(BTreeMap::new()),
+            workloops: CountedRwLock::new(BTreeMap::new(), workloops_len),
             kevent_id_calls: AtomicU64::new(0),
             user_triggers: AtomicU64::new(0),
             machport_wakeups: AtomicU64::new(0),
@@ -296,6 +361,9 @@ impl KqueueGcdV25Subsystem {
         if kq_id == 0 || port_or_pset == 0 {
             return Err(Errno::Einval);
         }
+        if self.workloops.active() == 0 {
+            return Ok(false);
+        }
         let mut map = self.workloops.write();
         let Some(wl) = map.get_mut(&(pid, kq_id)) else {
             return Ok(false);
@@ -325,6 +393,9 @@ impl KqueueGcdV25Subsystem {
     ) -> BsdResult<bool> {
         if kq_id == 0 || note_mask == 0 {
             return Err(Errno::Einval);
+        }
+        if self.workloops.active() == 0 {
+            return Ok(false);
         }
         let mut map = self.workloops.write();
         let Some(wl) = map.get_mut(&(pid, kq_id)) else {

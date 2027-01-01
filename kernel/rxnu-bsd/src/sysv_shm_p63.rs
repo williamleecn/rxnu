@@ -11,8 +11,11 @@ impl SysvShmSubsystem {
     /// BSD `#264 shmdt(const void *shmaddr) -> int`.
     pub fn shmdt(&self, proc: &BsdProcess, shmaddr: u64) -> BsdResult<()> {
         self.shmdt_ops.fetch_add(1, Ordering::Relaxed);
+        if self.inner.active_attachments.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Einval);
+        }
         let removed_att = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             let list = g.proc_attaches.get_mut(&proc.pid).ok_or(Errno::Einval)?;
             let pos = list
                 .iter()
@@ -31,7 +34,7 @@ impl SysvShmSubsystem {
             .lock()
             .unmap_range(removed_att.base_va, removed_att.mapped_len);
 
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let mut reclaim_id = None;
         if let Some(seg) = g.segments.get_mut(&removed_att.shmid) {
             seg.ds.shm_nattch = seg.ds.shm_nattch.saturating_sub(1);
@@ -65,8 +68,11 @@ impl SysvShmSubsystem {
                 if buf_uptr == 0 {
                     return Err(Errno::Efault);
                 }
+                if self.inner.active_segments.load(Ordering::Acquire) == 0 {
+                    return Err(Errno::Einval);
+                }
                 let wire = {
-                    let g = self.inner.lock();
+                    let g = self.inner.read();
                     let seg = g.segments.get(&shmid).ok_or(Errno::Einval)?;
                     Self::check_ipc_perm(&seg.ds, euid, egid, false)?;
                     let mut out = seg.ds;
@@ -91,7 +97,7 @@ impl SysvShmSubsystem {
                     .read_user_bytes(buf_uptr, DARWIN_SHMID_DS_SIZE)
                     .map_err(Errno::from_kern_return)?;
                 let upd = DarwinShmidDs::decode(&raw)?;
-                let mut g = self.inner.lock();
+                let mut g = self.inner.write();
                 let seg = g.segments.get_mut(&shmid).ok_or(Errno::Einval)?;
                 if euid != 0 && euid != seg.ds.cuid && euid != seg.ds.uid {
                     return Err(Errno::Eperm);
@@ -103,7 +109,7 @@ impl SysvShmSubsystem {
                 Ok(())
             }
             IPC_RMID => {
-                let mut g = self.inner.lock();
+                let mut g = self.inner.write();
                 let (key_to_drop, reclaim_now) = {
                     let seg = g.segments.get_mut(&shmid).ok_or(Errno::Einval)?;
                     if euid != 0 && euid != seg.ds.cuid && euid != seg.ds.uid {
@@ -129,7 +135,20 @@ impl SysvShmSubsystem {
 
     /// Inherits active SysV SHM mappings across `fork()` (`#2`) by incrementing `shm_nattch`.
     pub fn inherit_on_fork(&self, parent_pid: u32, child_pid: u32) {
-        let mut g = self.inner.lock();
+        if self.inner.active_attachments.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let has_parent_attaches = self
+            .inner
+            .read()
+            .proc_attaches
+            .get(&parent_pid)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if !has_parent_attaches {
+            return;
+        }
+        let mut g = self.inner.write();
         let Some(cloned) = g.proc_attaches.get(&parent_pid).cloned() else {
             return;
         };
@@ -146,7 +165,13 @@ impl SysvShmSubsystem {
 
     /// Detaches all SysV SHM mappings held by `pid` on `execve` (`#59`) or process exit (`#1`).
     pub fn cleanup_on_exec_or_exit(&self, pid: u32) {
-        let mut g = self.inner.lock();
+        if self.inner.active_attachments.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if !self.inner.read().proc_attaches.contains_key(&pid) {
+            return;
+        }
+        let mut g = self.inner.write();
         let Some(list) = g.proc_attaches.remove(&pid) else {
             return;
         };
@@ -169,11 +194,8 @@ impl SysvShmSubsystem {
     }
 
     pub fn format_combined_summary(&self, sr: &SharedRegionTelemetry) -> String {
-        let (active_segs, active_attaches) = {
-            let g = self.inner.lock();
-            let att_sum: usize = g.proc_attaches.values().map(|v| v.len()).sum();
-            (g.segments.len(), att_sum)
-        };
+        let active_segs = self.inner.active_segments.load(Ordering::Acquire);
+        let active_attaches = self.inner.active_attachments.load(Ordering::Acquire);
         format!(
             "sr_checks={} sr_maps={} sr_hdrs={} sr_segs={} sr_v2={} sr_v3={} sr_zf={} sr_rebased={} shm_active={} shm_attaches={} shm_created={} shm_reclaimed={} shmget={} shmat={} shmdt={} shmctl={}",
             sr.check_calls.load(Ordering::Relaxed),

@@ -187,7 +187,7 @@ impl IoKitDarkWakeState {
 /// Thermal-Budgeted Power State Machine, `SleepWakeUUID` Driver Ack Barrier & `WakeReason`
 /// Attribution Ledger (`/dev/darkwake`).
 pub struct IoKitDarkWakeSubsystem {
-    state: IrqRwLock<IoKitDarkWakeState>,
+    state: ActivePidRwLock<IoKitDarkWakeState>,
     unpriv_denials: AtomicU64,
 }
 
@@ -202,7 +202,7 @@ impl IoKitDarkWakeSubsystem {
     /// Const-constructible `IoKitDarkWakeSubsystem` starting in `PM_PHASE_FULL_WAKE` (`1`).
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(IoKitDarkWakeState::new()),
+            state: ActivePidRwLock::new(IoKitDarkWakeState::new()),
             unpriv_denials: AtomicU64::new(0),
         }
     }
@@ -329,5 +329,78 @@ impl IoKitDarkWakeSubsystem {
 
         st.populate_transition_outputs(req);
         Ok(())
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for IoKitDarkWakeState {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.drivers.iter().filter(|d| d.owner_pid != 0).count()
     }
 }

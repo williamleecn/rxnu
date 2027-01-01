@@ -77,6 +77,9 @@ impl VmMadviseMincoreSubsystem {
     /// Returns `true` when `page_va` is currently wired via `#203 mlock` in `pid`.
     #[inline]
     pub fn is_page_locked(&self, pid: u32, page_va: u64) -> bool {
+        if self.pages.active_count() == 0 {
+            return false;
+        }
         let aligned_va = page_va & !VM_ADV_PAGE_MASK;
         self.pages
             .read()
@@ -88,6 +91,9 @@ impl VmMadviseMincoreSubsystem {
     /// Returns `true` when `page_va` is currently marked reusable (`MADV_FREE` / `MADV_FREE_REUSABLE`) in `pid`.
     #[inline]
     pub fn is_page_reusable(&self, pid: u32, page_va: u64) -> bool {
+        if self.pages.active_count() == 0 {
+            return false;
+        }
         let aligned_va = page_va & !VM_ADV_PAGE_MASK;
         self.pages
             .read()
@@ -99,6 +105,9 @@ impl VmMadviseMincoreSubsystem {
     /// Returns a snapshot of the tracked `VmPageAdvState` for `(pid, page_va)`, if any.
     #[inline]
     pub fn lookup_page_state(&self, pid: u32, page_va: u64) -> Option<VmPageAdvState> {
+        if self.pages.active_count() == 0 {
+            return None;
+        }
         let aligned_va = page_va & !VM_ADV_PAGE_MASK;
         self.pages
             .read()
@@ -109,6 +118,12 @@ impl VmMadviseMincoreSubsystem {
 
     /// Releases all tracked per-page residency, `mlock`, and reusable state for exiting process `pid`.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.pages.active_count() == 0 {
+            return;
+        }
+        if !self.pages.read().contains_key(&pid) {
+            return;
+        }
         let mut table = self.pages.write();
         if let Some(pmap) = table.remove(&pid) {
             let mut locked_released = 0u64;

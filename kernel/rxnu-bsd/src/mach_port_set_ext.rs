@@ -227,8 +227,16 @@ impl MachPortSetSubsystem {
     /// Reaps all `IKOT_PORT_SET` objects and member-capable Mach receive ports owned by `pid`,
     /// scrubbing any residual cross-references across surviving port sets and ports.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
             return;
+        }
+        {
+            let st = self.state.read();
+            let has_match = st.ports.values().any(|port| port.owner_pid == pid)
+                || st.psets.values().any(|pset| pset.owner_pid == pid);
+            if !has_match {
+                return;
+            }
         }
         let mut st = self.state.write();
         st.ports.retain(|_, port| port.owner_pid != pid);

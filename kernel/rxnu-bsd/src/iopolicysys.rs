@@ -11,9 +11,10 @@ pub use crate::iopolicysys_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -64,12 +65,75 @@ impl ProcTraceRing {
 /// Per-Process Lifecycle/Background Policy Controller (`#323 process_policy`),
 /// Thread CPI/Energy Self-Counters (`#186 thread_selfcounts`), Telemetry Command Sink
 /// (`#451 telemetry`), and 32-Slot Process Trace Ring (`#477 proc_trace_log`).
+struct TrackedMap<K, V> {
+    lock: IrqRwLock<BTreeMap<K, V>>,
+    active_entries: AtomicUsize,
+}
+
+struct TrackedMapWriteGuard<'a, K, V> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<K, V>>,
+    active_entries: &'a AtomicUsize,
+}
+
+impl<K, V> Deref for TrackedMapWriteGuard<'_, K, V> {
+    type Target = BTreeMap<K, V>;
+    #[inline]
+    fn deref(&self) -> &BTreeMap<K, V> {
+        &self.guard
+    }
+}
+
+impl<K, V> DerefMut for TrackedMapWriteGuard<'_, K, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BTreeMap<K, V> {
+        &mut self.guard
+    }
+}
+
+impl<K, V> Drop for TrackedMapWriteGuard<'_, K, V> {
+    fn drop(&mut self) {
+        self.active_entries
+            .store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl<K, V> TrackedMap<K, V> {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(BTreeMap::new()),
+            active_entries: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_entries.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<K, V>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedMapWriteGuard<'_, K, V> {
+        TrackedMapWriteGuard {
+            guard: self.lock.write(),
+            active_entries: &self.active_entries,
+        }
+    }
+}
+
+/// Kernel-wide Stage M113 (`v21.3.0`) Disk/VFS I/O Tier Engine (`#322 iopolicysys`),
+/// Per-Process Lifecycle/Background Policy Controller (`#323 process_policy`),
+/// Thread CPI/Energy Self-Counters (`#186 thread_selfcounts`), Telemetry Command Sink
+/// (`#451 telemetry`), and 32-Slot Process Trace Ring (`#477 proc_trace_log`).
 pub struct IoPolicySysSubsystem {
     /// Keyed by `(pid, scoped_tid, iop_scope, iop_iotype) -> iop_policy`,
     /// where `scoped_tid == tid` for `IOPOL_SCOPE_THREAD` and `0` for process scopes.
-    iopol_table: IrqRwLock<BTreeMap<(u32, u64, i32, i32), i32>>,
+    iopol_table: TrackedMap<(u32, u64, i32, i32), i32>,
     /// Keyed by `(eff_pid, policy) -> state_value`.
-    proc_policies: IrqRwLock<BTreeMap<(u32, i32), i32>>,
+    proc_policies: TrackedMap<(u32, i32), i32>,
     /// 32-slot circular ring of `#477 proc_trace_log` `(pid, trace_addr)` entries.
     trace_ring: IrqRwLock<ProcTraceRing>,
     last_telemetry_arg: AtomicU64,
@@ -91,8 +155,8 @@ impl IoPolicySysSubsystem {
     /// Constructs a new `IoPolicySysSubsystem` with empty policy maps and trace ring.
     pub const fn new() -> Self {
         Self {
-            iopol_table: IrqRwLock::new(BTreeMap::new()),
-            proc_policies: IrqRwLock::new(BTreeMap::new()),
+            iopol_table: TrackedMap::new(),
+            proc_policies: TrackedMap::new(),
             trace_ring: IrqRwLock::new(ProcTraceRing::new()),
             last_telemetry_arg: AtomicU64::new(0),
             throttled_scopes: AtomicUsize::new(0),
@@ -149,12 +213,15 @@ impl IoPolicySysSubsystem {
                 } else {
                     IOPOL_DEFAULT
                 };
-                let policy = self
-                    .iopol_table
-                    .read()
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(default_pol);
+                let policy = if self.iopol_table.active_count() == 0 {
+                    default_pol
+                } else {
+                    self.iopol_table
+                        .read()
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(default_pol)
+                };
                 self.iopol_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(policy)
             }
@@ -204,12 +271,17 @@ impl IoPolicySysSubsystem {
                     .insert((eff_pid, policy), subtype);
                 subtype
             }
-            PROC_POLICY_ACTION_GET => self
-                .proc_policies
-                .read()
-                .get(&(eff_pid, policy))
-                .copied()
-                .unwrap_or(0),
+            PROC_POLICY_ACTION_GET => {
+                if self.proc_policies.active_count() == 0 {
+                    0
+                } else {
+                    self.proc_policies
+                        .read()
+                        .get(&(eff_pid, policy))
+                        .copied()
+                        .unwrap_or(0)
+                }
+            }
             _ => return Err(Errno::Einval),
         };
 
@@ -347,13 +419,19 @@ impl IoPolicySysSubsystem {
     /// Purges all I/O tier and `process_policy` entries owned by exiting process `pid`
     /// and recalculates `throttled_scopes`.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.iopol_table.active_count() > 0
+            && self.iopol_table.read().keys().any(|&(p, _, _, _)| p == pid)
         {
             let mut table = self.iopol_table.write();
             table.retain(|&(p, _, _, _), _| p != pid);
             let throttled = Self::count_throttled_entries(&table);
             self.throttled_scopes.store(throttled, Ordering::Release);
         }
-        self.proc_policies.write().retain(|&(p, _), _| p != pid);
+        if self.proc_policies.active_count() > 0
+            && self.proc_policies.read().keys().any(|&(p, _)| p == pid)
+        {
+            self.proc_policies.write().retain(|&(p, _), _| p != pid);
+        }
     }
 
     #[inline]

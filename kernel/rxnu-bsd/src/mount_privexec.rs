@@ -11,9 +11,10 @@ pub use crate::mount_privexec_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::vfs::normalize_vfs_path;
@@ -93,10 +94,72 @@ struct DynamicMountTable {
 /// subsystem managing the VFS dynamic mount table (`#167 mount`, `#526 fmount`, `#159 unmount`,
 /// `#164 funmount`), per-process Darwin `#152 setprivexec` & `#535 objc_bp_assist_cfg_np` state,
 /// and classic System V `#252 msgsys` / `#253 shmsys` syscall multiplexers.
+struct TrackedPidMap<V> {
+    lock: IrqRwLock<BTreeMap<u32, V>>,
+    active_pids: AtomicUsize,
+}
+
+struct TrackedPidMapWriteGuard<'a, V> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<u32, V>>,
+    active_pids: &'a AtomicUsize,
+}
+
+impl<V> Deref for TrackedPidMapWriteGuard<'_, V> {
+    type Target = BTreeMap<u32, V>;
+    #[inline]
+    fn deref(&self) -> &BTreeMap<u32, V> {
+        &self.guard
+    }
+}
+
+impl<V> DerefMut for TrackedPidMapWriteGuard<'_, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BTreeMap<u32, V> {
+        &mut self.guard
+    }
+}
+
+impl<V> Drop for TrackedPidMapWriteGuard<'_, V> {
+    fn drop(&mut self) {
+        self.active_pids.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl<V> TrackedPidMap<V> {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(BTreeMap::new()),
+            active_pids: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_pids.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<u32, V>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedPidMapWriteGuard<'_, V> {
+        TrackedPidMapWriteGuard {
+            guard: self.lock.write(),
+            active_pids: &self.active_pids,
+        }
+    }
+}
+
+/// Kernel-wide Stage M115 (`v22.0.0` GA), Phase LVII (`v56.0.0` GA) & Phase LVIII (`M287c`)
+/// subsystem managing the VFS dynamic mount table (`#167 mount`, `#526 fmount`, `#159 unmount`,
+/// `#164 funmount`), per-process Darwin `#152 setprivexec` & `#535 objc_bp_assist_cfg_np` state,
+/// and classic System V `#252 msgsys` / `#253 shmsys` syscall multiplexers.
 pub struct MountPrivexecSubsystem {
     mounts: IrqRwLock<DynamicMountTable>,
-    privexec_by_pid: IrqRwLock<BTreeMap<u32, bool>>,
-    objc_bp_by_pid: IrqRwLock<BTreeMap<u32, ObjcBpAssistCfgWire>>,
+    privexec_by_pid: TrackedPidMap<bool>,
+    objc_bp_by_pid: TrackedPidMap<ObjcBpAssistCfgWire>,
     mount_ops: AtomicU64,
     unmount_ops: AtomicU64,
     privexec_ops: AtomicU64,
@@ -118,8 +181,8 @@ impl MountPrivexecSubsystem {
                 next_fsid0: DYNAMIC_MOUNT_FSID0_BASE,
                 entries: BTreeMap::new(),
             }),
-            privexec_by_pid: IrqRwLock::new(BTreeMap::new()),
-            objc_bp_by_pid: IrqRwLock::new(BTreeMap::new()),
+            privexec_by_pid: TrackedPidMap::new(),
+            objc_bp_by_pid: TrackedPidMap::new(),
             mount_ops: AtomicU64::new(0),
             unmount_ops: AtomicU64::new(0),
             privexec_ops: AtomicU64::new(0),
@@ -250,6 +313,9 @@ impl MountPrivexecSubsystem {
     /// Queries the current Darwin `privexec` state (`0` or `1`) for `pid`.
     #[inline]
     pub fn get_privexec(&self, pid: u32) -> i32 {
+        if self.privexec_by_pid.active_count() == 0 {
+            return 0;
+        }
         if self
             .privexec_by_pid
             .read()
@@ -283,13 +349,24 @@ impl MountPrivexecSubsystem {
     /// Queries the stored `#535 objc_bp_assist_cfg_np` descriptor for `pid`, if configured.
     #[inline]
     pub fn get_objc_bp_assist_cfg(&self, pid: u32) -> Option<ObjcBpAssistCfgWire> {
+        if self.objc_bp_by_pid.active_count() == 0 {
+            return None;
+        }
         self.objc_bp_by_pid.read().get(&pid).copied()
     }
 
     /// Reclaims per-process `setprivexec` and `objc_bp_assist_cfg_np` state upon process termination.
     pub fn on_process_exit(&self, pid: u32) {
-        self.privexec_by_pid.write().remove(&pid);
-        self.objc_bp_by_pid.write().remove(&pid);
+        if self.privexec_by_pid.active_count() > 0
+            && self.privexec_by_pid.read().contains_key(&pid)
+        {
+            self.privexec_by_pid.write().remove(&pid);
+        }
+        if self.objc_bp_by_pid.active_count() > 0
+            && self.objc_bp_by_pid.read().contains_key(&pid)
+        {
+            self.objc_bp_by_pid.write().remove(&pid);
+        }
     }
 
     #[inline]

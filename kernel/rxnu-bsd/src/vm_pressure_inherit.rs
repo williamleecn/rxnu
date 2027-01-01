@@ -11,10 +11,11 @@ pub use crate::vm_pressure_inherit_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::Errno;
 use crate::proc::BsdProcess;
@@ -146,9 +147,69 @@ impl PressureRing {
 
 /// Kernel-wide Darwin `#296 vm_pressure_monitor`, `#250 minherit`, and `#324/#325 mlockall/munlockall`
 /// subsystem backed by `IrqRwLock` tables and lock-free atomic telemetry counters.
+struct TrackedPidMap<V> {
+    lock: IrqRwLock<BTreeMap<u32, V>>,
+    active_pids: AtomicUsize,
+}
+
+struct TrackedPidMapWriteGuard<'a, V> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<u32, V>>,
+    active_pids: &'a AtomicUsize,
+}
+
+impl<V> Deref for TrackedPidMapWriteGuard<'_, V> {
+    type Target = BTreeMap<u32, V>;
+    #[inline]
+    fn deref(&self) -> &BTreeMap<u32, V> {
+        &self.guard
+    }
+}
+
+impl<V> DerefMut for TrackedPidMapWriteGuard<'_, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BTreeMap<u32, V> {
+        &mut self.guard
+    }
+}
+
+impl<V> Drop for TrackedPidMapWriteGuard<'_, V> {
+    fn drop(&mut self) {
+        self.active_pids.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl<V> TrackedPidMap<V> {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(BTreeMap::new()),
+            active_pids: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_pids.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<u32, V>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedPidMapWriteGuard<'_, V> {
+        TrackedPidMapWriteGuard {
+            guard: self.lock.write(),
+            active_pids: &self.active_pids,
+        }
+    }
+}
+
+/// Kernel-wide Darwin `#296 vm_pressure_monitor`, `#250 minherit`, and `#324/#325 mlockall/munlockall`
+/// subsystem backed by `IrqRwLock` tables and lock-free atomic telemetry counters.
 pub struct VmPressureInheritSubsystem {
-    regions: IrqRwLock<BTreeMap<u32, Vec<InheritRegion>>>,
-    mlock_table: IrqRwLock<BTreeMap<u32, MlockProcEntry>>,
+    regions: TrackedPidMap<Vec<InheritRegion>>,
+    mlock_table: TrackedPidMap<MlockProcEntry>,
     pressure_ring: IrqRwLock<PressureRing>,
     pressure_level: AtomicU32,
     total_reclaimed_pages: AtomicU64,
@@ -170,8 +231,8 @@ impl VmPressureInheritSubsystem {
     /// Creates an empty `VmPressureInheritSubsystem` at `VM_PRESSURE_LEVEL_NORMAL` (`0`).
     pub const fn new() -> Self {
         Self {
-            regions: IrqRwLock::new(BTreeMap::new()),
-            mlock_table: IrqRwLock::new(BTreeMap::new()),
+            regions: TrackedPidMap::new(),
+            mlock_table: TrackedPidMap::new(),
             pressure_ring: IrqRwLock::new(PressureRing::new()),
             pressure_level: AtomicU32::new(VM_PRESSURE_LEVEL_NORMAL),
             total_reclaimed_pages: AtomicU64::new(0),
@@ -263,6 +324,9 @@ impl VmPressureInheritSubsystem {
 
     /// Queries the effective `VmInheritPolicy` governing `addr` in `pid` (defaults to `Copy`).
     pub fn query_region_policy(&self, pid: u32, addr: u64) -> VmInheritPolicy {
+        if self.regions.active_count() == 0 {
+            return VmInheritPolicy::Copy;
+        }
         let map = self.regions.read();
         let Some(list) = map.get(&pid) else {
             return VmInheritPolicy::Copy;
@@ -277,6 +341,9 @@ impl VmPressureInheritSubsystem {
 
     /// Returns a cloned snapshot of all explicit `InheritRegion`s registered for `pid`.
     pub fn regions_for_pid(&self, pid: u32) -> Vec<InheritRegion> {
+        if self.regions.active_count() == 0 {
+            return Vec::new();
+        }
         self.regions.read().get(&pid).cloned().unwrap_or_default()
     }
 

@@ -94,6 +94,18 @@ impl ContentFilterCfilSubsystem {
 
     /// Crash-safe process exit recovery: detaches every `ContentFilter` unit (`kcunit`) owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .table
+            .read()
+            .filters
+            .values()
+            .any(|flt| flt.owner_pid == pid)
+        {
+            return;
+        }
         let mut tbl = self.table.write();
         let owned_units: Vec<u32> = tbl
             .filters

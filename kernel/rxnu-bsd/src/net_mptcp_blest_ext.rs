@@ -141,7 +141,10 @@ impl NetMptcpBlestSubsystem {
 
     /// Reaps all active `MPTCP` session entries owned by `pid` upon process exit.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().slots.iter().any(|s| s.active && s.owner_pid == pid) {
             return;
         }
         let mut tbl = self.state.write();

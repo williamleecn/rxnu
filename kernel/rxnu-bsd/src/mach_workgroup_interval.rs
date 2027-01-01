@@ -90,7 +90,7 @@ impl MachWorkgroupIntervalState {
 /// Kernel-wide Stage M176 (`v34.1.0`) Darwin 24.2 Mach `os_workgroup` Cooperative Real-Time
 /// Thread Group & Parallel `work_interval` Frame Deadline Arena (`/dev/machwg`).
 pub struct MachWorkgroupIntervalSubsystem {
-    state: IrqRwLock<MachWorkgroupIntervalState>,
+    state: ActivePidRwLock<MachWorkgroupIntervalState>,
 }
 
 impl Default for MachWorkgroupIntervalSubsystem {
@@ -105,7 +105,7 @@ impl MachWorkgroupIntervalSubsystem {
     /// `os_workgroup` table (`wg_id >= 0xD101`) and zeroed frame/denial telemetry counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachWorkgroupIntervalState::new()),
+            state: ActivePidRwLock::new(MachWorkgroupIntervalState::new()),
         }
     }
 
@@ -327,5 +327,78 @@ impl MachWorkgroupIntervalSubsystem {
 
         arg_buf[..MACH_WI_FRAME_WIRE_LEN].copy_from_slice(&req.encode());
         Ok(MACH_WI_FRAME_WIRE_LEN)
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for MachWorkgroupIntervalState {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.groups.values().filter(|g| (g.creator_pid != 0 && !g.creator_exited) || g.members.iter().any(|&(mpid, _)| mpid != 0)).count()
     }
 }

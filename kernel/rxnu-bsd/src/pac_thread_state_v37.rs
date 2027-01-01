@@ -101,7 +101,7 @@ impl PacThreadStateTable {
 /// `sigreturn` `SipHash-2-4` Anti-SROP Thread-State Seal & Privileged `RFLAGS`
 /// Sanitizer (`/dev/thstatepac`).
 pub struct PacThreadStateV37Subsystem {
-    table: IrqRwLock<PacThreadStateTable>,
+    table: ActivePidRwLock<PacThreadStateTable>,
     frames_sealed: AtomicU64,
     frames_restored: AtomicU64,
     srop_guard_traps: AtomicU64,
@@ -119,7 +119,7 @@ impl PacThreadStateV37Subsystem {
     /// empty active thread-state table & consumed-sigframe tombstone ring, and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(PacThreadStateTable::new()),
+            table: ActivePidRwLock::new(PacThreadStateTable::new()),
             frames_sealed: AtomicU64::new(0),
             frames_restored: AtomicU64::new(0),
             srop_guard_traps: AtomicU64::new(0),
@@ -332,5 +332,78 @@ impl PacThreadStateV37Subsystem {
 
         self.frames_restored.fetch_add(1, Ordering::Relaxed);
         Ok(self.srop_guard_traps_count() as u32)
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for PacThreadStateTable {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.active_frames.iter().filter(|r| r.owner_pid != 0).count() + self.consumed_ring.iter().filter(|r| r.owner_pid != 0).count()
     }
 }

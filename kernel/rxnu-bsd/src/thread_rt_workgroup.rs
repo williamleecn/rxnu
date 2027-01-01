@@ -15,7 +15,7 @@ pub use crate::thread_rt_workgroup_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
@@ -74,8 +74,73 @@ impl ThreadRtWorkgroupInner {
 /// Kernel-wide Stage M128 (`v24.3.0`) Mach Thread Realtime Band `97` EDF Deadline Policy,
 /// 4-Core L2/L3 Cache Affinity Tagging, Precedence/QoS Policies, and `os_workgroup` /
 /// `thread_group` Subsystem (`sysctl [1, 209]` `kern.thread_rt_workgroup_summary`).
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn rt_inner_len(i: &ThreadRtWorkgroupInner) -> usize { i.threads.len().saturating_add(i.workgroups.len()) }
+
 pub struct ThreadRtWorkgroupSubsystem {
-    inner: IrqRwLock<ThreadRtWorkgroupInner>,
+    inner: CountedRwLock<ThreadRtWorkgroupInner>,
     policy_sets: AtomicU64,
     policy_gets: AtomicU64,
     affinity_binds: AtomicU64,
@@ -94,7 +159,7 @@ impl ThreadRtWorkgroupSubsystem {
     /// Creates an empty, const-initialized `ThreadRtWorkgroupSubsystem`.
     pub const fn new() -> Self {
         Self {
-            inner: IrqRwLock::new(ThreadRtWorkgroupInner::new()),
+            inner: CountedRwLock::new(ThreadRtWorkgroupInner::new(), rt_inner_len),
             policy_sets: AtomicU64::new(0),
             policy_gets: AtomicU64::new(0),
             affinity_binds: AtomicU64::new(0),
@@ -251,7 +316,7 @@ impl ThreadRtWorkgroupSubsystem {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let words = if get_default {
+        let words = if get_default || self.inner.active() == 0 {
             match flavor {
                 THREAD_EXTENDED_POLICY => vec![THREAD_EXTENDED_DEFAULT_TIMESHARE],
                 THREAD_TIME_CONSTRAINT_POLICY => vec![0, 0, 0, 0],
@@ -289,6 +354,9 @@ impl ThreadRtWorkgroupSubsystem {
     /// `0..3` (`Some((tag as usize) % 4)`), or `None` when `affinity_tag == 0` / unset.
     #[inline]
     pub fn preferred_cpu_for_thread(&self, pid: u32, tid: u64) -> Option<usize> {
+        if self.inner.active() == 0 {
+            return None;
+        }
         let guard = self.inner.read();
         let tag = guard.threads.get(&(pid, tid))?.affinity_tag;
         if tag == THREAD_AFFINITY_TAG_NULL {
@@ -301,12 +369,18 @@ impl ThreadRtWorkgroupSubsystem {
     /// Returns the active Band `97` `TimeConstraintSpec` for `(pid, tid)`, if promoted to realtime.
     #[inline]
     pub fn time_constraint_for_thread(&self, pid: u32, tid: u64) -> Option<TimeConstraintSpec> {
+        if self.inner.active() == 0 {
+            return None;
+        }
         self.inner.read().threads.get(&(pid, tid))?.rt_constraint
     }
 
     /// Returns `Some(RT_BAND_PRIORITY_BASE)` (`97`) when `(pid, tid)` is running under Band `97` EDF.
     #[inline]
     pub fn effective_band_for_thread(&self, pid: u32, tid: u64) -> Option<u8> {
+        if self.inner.active() == 0 {
+            return None;
+        }
         self.inner.read().threads.get(&(pid, tid))?.band_priority
     }
 }

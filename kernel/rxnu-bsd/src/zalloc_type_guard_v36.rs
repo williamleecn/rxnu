@@ -95,7 +95,7 @@ impl ZallocZoneGuardTable {
 /// Kernel-wide Stage M185 (`v36.0.0` Major GA) Darwin 24.2 `zalloc` `zone_require`
 /// Type-Isolated Kernel Zone Guard & `kalloc_type` Signature Anti-Confusion Trap (`/dev/zoneguard`).
 pub struct ZallocTypeGuardV36Subsystem {
-    table: IrqRwLock<ZallocZoneGuardTable>,
+    table: ActivePidRwLock<ZallocZoneGuardTable>,
     typed_allocs: AtomicU64,
     zone_verifications: AtomicU64,
     type_confusion_traps: AtomicU64,
@@ -113,7 +113,7 @@ impl ZallocTypeGuardV36Subsystem {
     /// empty live zone table & quarantine tombstone ring, and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(ZallocZoneGuardTable::new()),
+            table: ActivePidRwLock::new(ZallocZoneGuardTable::new()),
             typed_allocs: AtomicU64::new(0),
             zone_verifications: AtomicU64::new(0),
             type_confusion_traps: AtomicU64::new(0),
@@ -367,5 +367,78 @@ impl ZallocTypeGuardV36Subsystem {
 
         self.zone_verifications.fetch_add(1, Ordering::Relaxed);
         Ok(self.type_confusion_traps_count() as u32)
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for ZallocZoneGuardTable {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.live_elems.iter().filter(|r| r.owner_pid != 0).count() + self.quarantine_ring.iter().filter(|r| r.owner_pid != 0).count()
     }
 }

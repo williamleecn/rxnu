@@ -18,9 +18,9 @@ pub use crate::trustcache_execpol_consts::*;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -73,8 +73,68 @@ impl TrustCacheTable {
 
 /// Kernel-wide Stage M150 (`v29.0.0` Sesquicentennial GA) Apple Darwin `TrustCache` &
 /// `ExecutionPolicy` launch constraint verdict engine (`/dev/trustcache`).
+struct TrustCacheTrackedRwLock {
+    inner: IrqRwLock<TrustCacheTable>,
+    active_items: AtomicUsize,
+}
+
+struct TrustCacheTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, TrustCacheTable>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for TrustCacheTrackedRwLockWriteGuard<'_> {
+    type Target = TrustCacheTable;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for TrustCacheTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for TrustCacheTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.entries.len(), Ordering::Release);
+    }
+}
+
+impl TrustCacheTrackedRwLock {
+    const fn new(inner: TrustCacheTable) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, TrustCacheTable> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrustCacheTrackedRwLockWriteGuard<'_> {
+        TrustCacheTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct TrustCacheExecPolSubsystem {
-    table: IrqRwLock<TrustCacheTable>,
+    table: TrustCacheTrackedRwLock,
     entries_loaded: AtomicU64,
     lookups_performed: AtomicU64,
     policy_allows: AtomicU64,
@@ -92,7 +152,7 @@ impl TrustCacheExecPolSubsystem {
     /// Const-constructible `TrustCacheExecPolSubsystem` with empty sorted table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(TrustCacheTable::new()),
+            table: TrustCacheTrackedRwLock::new(TrustCacheTable::new()),
             entries_loaded: AtomicU64::new(0),
             lookups_performed: AtomicU64::new(0),
             policy_allows: AtomicU64::new(0),
@@ -157,6 +217,10 @@ impl TrustCacheExecPolSubsystem {
         &self,
         cdhash: &[u8; CDHASH_LEN],
     ) -> Option<(u32, u8, u8)> {
+        if self.table.active_count() == 0 {
+            self.lookups_performed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let found = {
             let tbl = self.table.read();
             tbl.entries

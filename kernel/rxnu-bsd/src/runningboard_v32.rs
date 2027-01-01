@@ -20,9 +20,9 @@ mod runningboard_v32_ext;
 pub use crate::runningboard_v32_consts::*;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -117,8 +117,77 @@ impl RunningBoardTable {
 
 /// Kernel-wide Stage M165 (`v32.0.0` Major GA) Darwin 24.2 `RunningBoard` Process Lifecycle
 /// Assertion & Dynamic Entitlement Domain Irreversible Seal subsystem (`/dev/runningboard`).
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct RunningBoardV32Subsystem {
-    table: IrqRwLock<RunningBoardTable>,
+    table: ActiveTrackedRwLock<RunningBoardTable>,
     assertions_acquired: AtomicU64,
     assertions_invalidated: AtomicU64,
     dynamic_grants: AtomicU64,
@@ -137,7 +206,7 @@ impl RunningBoardV32Subsystem {
     /// Const-constructible `RunningBoardV32Subsystem` with empty assertion/entitlement tables.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(RunningBoardTable::new()),
+            table: ActiveTrackedRwLock::new(RunningBoardTable::new(), |tbl| tbl.assertions.len() + tbl.entitlements.len()),
             assertions_acquired: AtomicU64::new(0),
             assertions_invalidated: AtomicU64::new(0),
             dynamic_grants: AtomicU64::new(0),

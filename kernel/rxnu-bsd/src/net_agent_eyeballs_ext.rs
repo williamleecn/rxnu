@@ -121,7 +121,10 @@ impl NetAgentEyeballsSubsystem {
     /// Releases all assertions held by `pid` upon process exit and deactivates any registered
     /// `NetworkAgent` whose `assert_count` drops to `0`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().assertions.iter().any(|rec| rec.pid == pid) {
             return;
         }
         let mut tbl = self.state.write();

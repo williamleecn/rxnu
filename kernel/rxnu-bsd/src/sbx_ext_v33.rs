@@ -20,10 +20,10 @@ mod sbx_ext_v33_ext;
 pub use crate::sbx_ext_v33_consts::*;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_crypto::hmac_sha256;
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -134,8 +134,77 @@ const fn constant_time_tag_eq(expected: u64, provided: u64) -> bool {
 
 /// Kernel-wide Stage M170 (`v33.0.0` Major GA) Darwin 24.2 `Sandbox Extension` Keyed-HMAC
 /// Capability Delegation & `MACF` Multi-Policy Unanimous Veto Arbiter (`/dev/sbxext`).
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct SbxExtV33Subsystem {
-    table: IrqRwLock<SbxExtTable>,
+    table: ActiveTrackedRwLock<SbxExtTable>,
     tokens_issued: AtomicU64,
     tokens_consumed: AtomicU64,
     macf_allows: AtomicU64,
@@ -153,7 +222,7 @@ impl SbxExtV33Subsystem {
     /// Const-constructible `SbxExtV33Subsystem` with empty capability lease table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(SbxExtTable::new()),
+            table: ActiveTrackedRwLock::new(SbxExtTable::new(), |tbl| tbl.leases.len()),
             tokens_issued: AtomicU64::new(0),
             tokens_consumed: AtomicU64::new(0),
             macf_allows: AtomicU64::new(0),

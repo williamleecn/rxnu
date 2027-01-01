@@ -13,9 +13,9 @@ mod net_tcp_ao_paws_p64;
 
 pub use crate::net_tcp_ao_paws_consts::*;
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -173,8 +173,80 @@ const fn sat_u64_to_u32(val: u64) -> u32 {
 /// Kernel-wide Stage M197 (`v38.2.0`, RXNU Bicentennial Phase XL) Darwin 24.2 / IETF RFC 5925
 /// `TCP-AO` (`Kind = 29`, Zero-Downtime `MKT` Rotation & `SNE`) + RFC 7323 `PAWS-TSopt` &
 /// RFC 5961 Exact-Sequence Blind `RST` Spoof Guard subsystem.
+
+struct ActiveTrackedLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active_pid_items
+            .store((self.count_fn)(&self.guard), Ordering::Release);
+    }
+}
+
+impl<T> ActiveTrackedLock<T> {
+    #[inline]
+    const fn new(inner: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: self.inner.write(),
+            active_pid_items: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
+#[inline]
+fn count_active_pid_items(tbl: &TcpAoConnTable) -> usize {
+    tbl.active_conns_count()
+}
+
 pub struct NetTcpAoPawsSubsystem {
-    state: IrqRwLock<TcpAoConnTable>,
+    state: ActiveTrackedLock<TcpAoConnTable>,
     global_strict: AtomicBool,
     segments_authenticated: AtomicU64,
     mkt_rotations: AtomicU64,
@@ -193,7 +265,7 @@ impl NetTcpAoPawsSubsystem {
     /// Const-constructible Darwin 24.2 / RFC 5925 `TCP-AO` + RFC 7323 `PAWS` subsystem.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(TcpAoConnTable::new()),
+            state: ActiveTrackedLock::new(TcpAoConnTable::new(), count_active_pid_items),
             global_strict: AtomicBool::new(false),
             segments_authenticated: AtomicU64::new(0),
             mkt_rotations: AtomicU64::new(0),

@@ -184,7 +184,10 @@ impl VmFootprintJetsamSubsystem {
 
     /// Crash-safe process exit cleanup: removes any tracked `phys_footprint` ledger entry for `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self.table.read().procs_by_pid.contains_key(&pid) {
             return;
         }
         self.table.write().procs_by_pid.remove(&pid);

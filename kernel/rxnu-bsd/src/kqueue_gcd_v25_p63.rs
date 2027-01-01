@@ -143,6 +143,18 @@ impl KqueueGcdV25Subsystem {
 
     /// Reclaims all dynamic workloop kqueue instances owned by `pid` on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.workloops.active() == 0 {
+            return;
+        }
+        if self
+            .workloops
+            .read()
+            .range((pid, 0)..=(pid, u64::MAX))
+            .next()
+            .is_none()
+        {
+            return;
+        }
         self.workloops
             .write()
             .retain(|&(owner_pid, _), _| owner_pid != pid);
@@ -150,11 +162,14 @@ impl KqueueGcdV25Subsystem {
 
     #[inline]
     pub fn has_workloop(&self, pid: u32, kq_id: u64) -> bool {
+        if self.workloops.active() == 0 {
+            return false;
+        }
         self.workloops.read().contains_key(&(pid, kq_id))
     }
 
     pub fn active_workloops_count(&self) -> usize {
-        self.workloops.read().len()
+        self.workloops.active()
     }
 
     #[inline]

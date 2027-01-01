@@ -28,13 +28,17 @@ impl BsmAuditKauthSubsystem {
                 if rec_va == 0 {
                     return Err(Errno::Efault);
                 }
-                let max_len = self.audit.lock().qctrl.bufsz.max(MAXAUDITDATA as i32) as isize;
+                let max_len = self.max_bufsz_atomic.load(Ordering::Acquire) as isize;
                 if len <= 0 || len > max_len {
                     return Err(Errno::Einval);
                 }
                 let ulen = len as usize;
                 let raw = read_vm(proc, rec_va, ulen)?;
-                let mut g = self.audit.lock();
+                let cond_fast = self.cond_atomic.load(Ordering::Acquire);
+                if cond_fast == AUC_NOAUDIT || cond_fast == AUC_DISABLED {
+                    return Ok(0);
+                }
+                let mut g = self.audit.write();
                 if g.cond == AUC_NOAUDIT || g.cond == AUC_DISABLED {
                     return Ok(0);
                 }
@@ -47,6 +51,7 @@ impl BsmAuditKauthSubsystem {
                 g.total_bytes += ulen as u64;
                 g.fstat_currsz += ulen as u64;
                 let seq = g.total_records;
+                self.total_records_atomic.store(seq, Ordering::Release);
                 if g.records.len() >= BSM_RECORD_RING_CAP {
                     g.records.pop_front();
                 }
@@ -80,7 +85,7 @@ impl BsmAuditKauthSubsystem {
                 let raw = read_vm(proc, in_va, 4)?;
                 let auid = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
                 let copy_aia = {
-                    let mut g = self.audit.lock();
+                    let mut g = self.audit.write();
                     let aia = g
                         .proc_audit
                         .entry(proc.pid)
@@ -95,6 +100,8 @@ impl BsmAuditKauthSubsystem {
                     let asid = aia.ai_asid;
                     let c = *aia;
                     g.sessions.insert(asid, c);
+                    self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
+                    self.active_sessions.store(g.sessions.len(), Ordering::Release);
                     c
                 };
                 proc.task.update_audit_session(copy_aia.ai_auid, copy_aia.ai_asid as u32);
@@ -120,7 +127,7 @@ impl BsmAuditKauthSubsystem {
                 let raw = read_vm(proc, in_va, AUDITINFO_BYTES)?;
                 let req_asid = i32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
                 let assigned_asid = if req_asid <= 0 { self.alloc_positive_asid() } else { req_asid };
-                let mut g = self.audit.lock();
+                let mut g = self.audit.write();
                 let mut aia = g
                     .proc_audit
                     .get(&proc.pid)
@@ -138,6 +145,8 @@ impl BsmAuditKauthSubsystem {
                 }
                 g.proc_audit.insert(proc.pid, aia);
                 g.sessions.insert(aia.ai_asid, aia);
+                self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
+                self.active_sessions.store(g.sessions.len(), Ordering::Release);
                 drop(g);
                 proc.task.update_audit_session(aia.ai_auid, aia.ai_asid as u32);
                 Ok(0)
@@ -179,7 +188,7 @@ impl BsmAuditKauthSubsystem {
                     aia.ai_flags |= AU_SESSION_FLAG_HAS_AUTHENTICATED;
                 }
                 {
-                    let mut g = self.audit.lock();
+                    let mut g = self.audit.write();
                     if let Some(prev) = g.sessions.get(&aia.ai_asid) {
                         aia.ai_flags |= prev.ai_flags
                             & (AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS
@@ -188,6 +197,8 @@ impl BsmAuditKauthSubsystem {
                     }
                     g.proc_audit.insert(proc.pid, aia);
                     g.sessions.insert(aia.ai_asid, aia);
+                    self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
+                    self.active_sessions.store(g.sessions.len(), Ordering::Release);
                 }
                 proc.task.update_audit_session(aia.ai_auid, aia.ai_asid as u32);
                 let wb_res = write_vm(proc, in_va, &aia.encode_48b());
@@ -201,20 +212,22 @@ impl BsmAuditKauthSubsystem {
                     return Err(Errno::Eperm);
                 }
                 let path_va = frame.arg0_rdi;
-                let mut g = self.audit.lock();
+                let mut g = self.audit.write();
                 g.auditctl_calls += 1;
                 if path_va == 0 {
                     g.trail_path.clear();
                     g.cond = AUC_NOAUDIT;
+                    self.cond_atomic.store(AUC_NOAUDIT, Ordering::Release);
                 } else {
                     drop(g);
                     let path = read_user_cstr_checked(proc, path_va, 256)?;
                     if path.is_empty() || !path.starts_with('/') {
                         return Err(Errno::Einval);
                     }
-                    let mut g2 = self.audit.lock();
+                    let mut g2 = self.audit.write();
                     g2.trail_path = path;
                     g2.cond = AUC_AUDITING;
+                    self.cond_atomic.store(AUC_AUDITING, Ordering::Release);
                 }
                 Ok(0)
             }
@@ -248,14 +261,14 @@ impl BsmAuditKauthSubsystem {
                     }
                 } else {
                     let cand_asid = raw_arg as i32;
-                    if cand_asid > 0 && self.audit.lock().sessions.contains_key(&cand_asid) {
+                    if cand_asid > 0 && self.audit.read().sessions.contains_key(&cand_asid) {
                         cand_asid
                     } else {
                         return Err(Errno::Einval);
                     }
                 };
                 let sess_aia = {
-                    let mut g = self.audit.lock();
+                    let mut g = self.audit.write();
                     let s = g
                         .sessions
                         .get(&target_asid)
@@ -263,6 +276,8 @@ impl BsmAuditKauthSubsystem {
                         .unwrap_or_else(|| AuditInfoAddr::initial_for_asid(target_asid));
                     g.sessions.insert(target_asid, s);
                     g.proc_audit.insert(proc.pid, s);
+                    self.active_sessions.store(g.sessions.len(), Ordering::Release);
+                    self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
                     s
                 };
                 proc.task.update_audit_session(sess_aia.ai_auid, sess_aia.ai_asid as u32);
@@ -277,10 +292,11 @@ impl BsmAuditKauthSubsystem {
                 }
                 let asid = if raw_asid <= 0 { self.proc_aia(proc.pid).ai_asid } else { raw_asid };
                 {
-                    let mut g = self.audit.lock();
+                    let mut g = self.audit.write();
                     g.sessions
                         .entry(asid)
                         .or_insert_with(|| AuditInfoAddr::initial_for_asid(asid));
+                    self.active_sessions.store(g.sessions.len(), Ordering::Release);
                 }
                 let port = IpcPort::new_kobject(KernelObject::IoService(Arc::new(
                     AuditSessionKObject { asid },
@@ -301,7 +317,7 @@ impl BsmAuditKauthSubsystem {
     /// Formats `sysctl kern.bsm_audit_summary` (`[1, 151]`).
     pub fn telemetry_summary(&self) -> String {
         let (cond, policy, sessions, records, ring_len, trail, auditctl_calls) = {
-            let g = self.audit.lock();
+            let g = self.audit.read();
             (
                 g.cond,
                 g.policy,

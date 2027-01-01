@@ -95,6 +95,18 @@ impl IopmSmcSubsystem {
     /// Automatic process exit cleanup: reaps all leaked `IOPMrootDomain` sleep assertions held
     /// by exiting `pid` so an unexpected process crash cannot permanently block system idle sleep.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .state
+            .read()
+            .assertions
+            .values()
+            .any(|entry| entry.owner_pid == pid)
+        {
+            return;
+        }
         let reaped = {
             let mut st = self.state.write();
             let owned_ids: Vec<u32> = st

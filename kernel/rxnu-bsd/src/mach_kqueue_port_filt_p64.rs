@@ -90,7 +90,10 @@ impl MachKqueuePortFiltSubsystem {
 
     /// Reaps all active `EVFILT_MACHPORT` knotes owned by exiting process `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().knotes.values().any(|kn| kn.owner_pid == pid) {
             return;
         }
         self.state

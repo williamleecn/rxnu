@@ -11,10 +11,11 @@ mod vm_madvise_mincore_p62;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -58,8 +59,69 @@ impl VmPageAdvState {
 /// Kernel-wide Darwin `#75 madvise`, `#78 mincore`, `#203 mlock`, and `#204 munlock`
 /// fine-grained VMA page residency engine backed by per-process sparse `BTreeMap` tables
 /// and lock-free atomic `sysctl [1, 189]` telemetry counters.
+struct TrackedPagesMap {
+    lock: IrqRwLock<BTreeMap<u32, BTreeMap<u64, VmPageAdvState>>>,
+    active_pids: AtomicUsize,
+}
+
+struct TrackedPagesWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<u32, BTreeMap<u64, VmPageAdvState>>>,
+    active_pids: &'a AtomicUsize,
+}
+
+impl Deref for TrackedPagesWriteGuard<'_> {
+    type Target = BTreeMap<u32, BTreeMap<u64, VmPageAdvState>>;
+    #[inline]
+    fn deref(&self) -> &BTreeMap<u32, BTreeMap<u64, VmPageAdvState>> {
+        &self.guard
+    }
+}
+
+impl DerefMut for TrackedPagesWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BTreeMap<u32, BTreeMap<u64, VmPageAdvState>> {
+        &mut self.guard
+    }
+}
+
+impl Drop for TrackedPagesWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.active_pids.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl TrackedPagesMap {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(BTreeMap::new()),
+            active_pids: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_pids.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<u32, BTreeMap<u64, VmPageAdvState>>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedPagesWriteGuard<'_> {
+        TrackedPagesWriteGuard {
+            guard: self.lock.write(),
+            active_pids: &self.active_pids,
+        }
+    }
+}
+
+/// Kernel-wide Darwin `#75 madvise`, `#78 mincore`, `#203 mlock`, and `#204 munlock`
+/// fine-grained VMA page residency engine backed by per-process sparse `BTreeMap` tables
+/// and lock-free atomic `sysctl [1, 189]` telemetry counters.
 pub struct VmMadviseMincoreSubsystem {
-    pages: IrqRwLock<BTreeMap<u32, BTreeMap<u64, VmPageAdvState>>>,
+    pages: TrackedPagesMap,
     madvise_calls: AtomicU64,
     reusable_pages: AtomicU64,
     mincore_calls: AtomicU64,
@@ -78,7 +140,7 @@ impl VmMadviseMincoreSubsystem {
     /// Constructs an empty `VmMadviseMincoreSubsystem` with all gauges and call counters at `0`.
     pub const fn new() -> Self {
         Self {
-            pages: IrqRwLock::new(BTreeMap::new()),
+            pages: TrackedPagesMap::new(),
             madvise_calls: AtomicU64::new(0),
             reusable_pages: AtomicU64::new(0),
             mincore_calls: AtomicU64::new(0),

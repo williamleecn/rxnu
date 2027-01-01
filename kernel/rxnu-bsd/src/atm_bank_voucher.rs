@@ -10,7 +10,7 @@ mod atm_bank_voucher_p65;
 
 pub use crate::atm_bank_voucher_consts::*;
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::sync::IrqRwLock;
 use crate::errno::{BsdResult, Errno};
 
@@ -55,8 +55,72 @@ impl AtmBankVoucherInner {
 /// Kernel-wide Stage M133 (`v25.3.0`) Darwin `ATM` Distributed Activity Trace (`aid_t`),
 /// `Bank` Cross-Process Voucher Resource Charge Ledger, and `MACH_SEND_IMPORTANCE` Adaptive
 /// Boost Donation Subsystem (`sysctl [1, 214]` `kern.atm_bank_voucher_summary`).
+struct AtmBankVoucherLock {
+    lock: IrqRwLock<AtmBankVoucherInner>,
+    active_pid_items: AtomicUsize,
+}
+
+impl AtmBankVoucherLock {
+    const fn new(inner: AtmBankVoucherInner) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, AtmBankVoucherInner> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> AtmBankVoucherWriteGuard<'_> {
+        AtmBankVoucherWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct AtmBankVoucherWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, AtmBankVoucherInner>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for AtmBankVoucherWriteGuard<'_> {
+    type Target = AtmBankVoucherInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for AtmBankVoucherWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for AtmBankVoucherWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &AtmBankVoucherInner = &guard;
+            self.active_pid_items
+                .store(inner.activities.len() + inner.vouchers.len() + inner.daemon_boost_counts.len() + inner.originator_billed_ns.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct AtmBankVoucherSubsystem {
-    inner: IrqRwLock<AtmBankVoucherInner>,
+    inner: AtmBankVoucherLock,
     atm_activities_created: AtomicU64,
     bank_vouchers_created: AtomicU64,
     importance_donations: AtomicU64,
@@ -75,7 +139,7 @@ impl AtmBankVoucherSubsystem {
     /// Creates an empty, const-initialized `AtmBankVoucherSubsystem`.
     pub const fn new() -> Self {
         Self {
-            inner: IrqRwLock::new(AtmBankVoucherInner::new()),
+            inner: AtmBankVoucherLock::new(AtmBankVoucherInner::new()),
             atm_activities_created: AtomicU64::new(0),
             bank_vouchers_created: AtomicU64::new(0),
             importance_donations: AtomicU64::new(0),
@@ -187,11 +251,12 @@ impl AtmBankVoucherSubsystem {
             voucher.tuple.originator_pid
         };
 
-        let boost_entry = guard.daemon_boost_counts.entry(daemon_pid).or_insert(0);
+        let inner = &mut *guard;
+        let boost_entry = inner.daemon_boost_counts.entry(daemon_pid).or_insert(0);
         *boost_entry = boost_entry.saturating_add(1);
         let new_boost_count = *boost_entry;
 
-        let ledger_entry = guard
+        let ledger_entry = inner
             .originator_billed_ns
             .entry(originator_pid)
             .or_insert(0);

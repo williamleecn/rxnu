@@ -16,6 +16,9 @@ pub(in crate::vfs) struct FdSlotMap {
     slots: Vec<Option<(i32, FdEntry)>>,
     occupied_bits: Vec<u64>,
     cloexec_bits: Vec<u64>,
+    kqueue_bits: Vec<u64>,
+    kqueue_flat_count: usize,
+    overflow_kqueue_count: usize,
     len: usize,
     overflow: BTreeMap<i32, FdEntry>,
 }
@@ -66,9 +69,17 @@ impl FdSlotMap {
             slots,
             occupied_bits: vec![0u64],
             cloexec_bits: vec![0u64],
+            kqueue_bits: vec![0u64],
+            kqueue_flat_count: 0,
+            overflow_kqueue_count: 0,
             len: 0,
             overflow: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    fn is_kqueue_entry(entry: &FdEntry) -> bool {
+        matches!(entry.file.entry, VfsEntry::Kqueue(_))
     }
 
     #[inline]
@@ -83,6 +94,7 @@ impl FdSlotMap {
             self.slots.resize_with(new_cap, || None);
             self.occupied_bits.resize(new_words, 0);
             self.cloexec_bits.resize(new_words, 0);
+            self.kqueue_bits.resize(new_words, 0);
         }
     }
 
@@ -127,12 +139,14 @@ impl FdSlotMap {
     }
 
     pub(in crate::vfs) fn insert(&mut self, fd: i32, entry: FdEntry) -> Option<FdEntry> {
+        let is_kq = Self::is_kqueue_entry(&entry);
         if let Some(idx) = Self::flat_index(fd) {
             self.ensure_capacity_for(idx);
             let w = idx / FD_BITMAP_BITS;
             let mask = 1u64 << (idx % FD_BITMAP_BITS);
             let cloexec = entry.is_cloexec();
             let prev = self.slots[idx].replace((fd, entry)).map(|(_, e)| e);
+            let old_kq = (self.kqueue_bits[w] & mask) != 0;
             if prev.is_none() {
                 self.len += 1;
             }
@@ -142,9 +156,27 @@ impl FdSlotMap {
             } else {
                 self.cloexec_bits[w] &= !mask;
             }
+            match (old_kq, is_kq) {
+                (false, true) => {
+                    self.kqueue_bits[w] |= mask;
+                    self.kqueue_flat_count += 1;
+                }
+                (true, false) => {
+                    self.kqueue_bits[w] &= !mask;
+                    self.kqueue_flat_count -= 1;
+                }
+                _ => {}
+            }
             return prev;
         }
-        self.overflow.insert(fd, entry)
+        let prev = self.overflow.insert(fd, entry);
+        let old_kq = prev.as_ref().is_some_and(Self::is_kqueue_entry);
+        match (old_kq, is_kq) {
+            (false, true) => self.overflow_kqueue_count += 1,
+            (true, false) => self.overflow_kqueue_count -= 1,
+            _ => {}
+        }
+        prev
     }
 
     pub(in crate::vfs) fn remove(&mut self, fd: &i32) -> Option<FdEntry> {
@@ -154,10 +186,18 @@ impl FdSlotMap {
             let mask = 1u64 << (idx % FD_BITMAP_BITS);
             self.occupied_bits[w] &= !mask;
             self.cloexec_bits[w] &= !mask;
+            if (self.kqueue_bits[w] & mask) != 0 {
+                self.kqueue_bits[w] &= !mask;
+                self.kqueue_flat_count -= 1;
+            }
             self.len -= 1;
             return Some(prev);
         }
-        self.overflow.remove(fd)
+        let prev = self.overflow.remove(fd)?;
+        if Self::is_kqueue_entry(&prev) {
+            self.overflow_kqueue_count -= 1;
+        }
+        Some(prev)
     }
 
     #[inline]
@@ -189,7 +229,10 @@ impl FdSlotMap {
             }
             self.occupied_bits[w_idx] = 0;
             self.cloexec_bits[w_idx] = 0;
+            self.kqueue_bits[w_idx] = 0;
         }
+        self.kqueue_flat_count = 0;
+        self.overflow_kqueue_count = 0;
         self.len = 0;
         self.overflow.clear();
     }
@@ -218,6 +261,10 @@ impl FdSlotMap {
                     self.slots[idx] = None;
                     self.occupied_bits[w_idx] &= !mask;
                     self.cloexec_bits[w_idx] &= !mask;
+                    if (self.kqueue_bits[w_idx] & mask) != 0 {
+                        self.kqueue_bits[w_idx] &= !mask;
+                        self.kqueue_flat_count -= 1;
+                    }
                     self.len -= 1;
                 } else if cloexec {
                     self.cloexec_bits[w_idx] |= mask;
@@ -227,7 +274,15 @@ impl FdSlotMap {
             }
         }
         if !self.overflow.is_empty() {
-            self.overflow.retain(f);
+            let mut removed_kq = 0usize;
+            self.overflow.retain(|k, e| {
+                let keep = f(k, e);
+                if !keep && Self::is_kqueue_entry(e) {
+                    removed_kq += 1;
+                }
+                keep
+            });
+            self.overflow_kqueue_count -= removed_kq;
         }
     }
 
@@ -256,6 +311,10 @@ impl FdSlotMap {
                     self.slots[idx] = None;
                     self.occupied_bits[w_idx] &= !mask;
                     self.cloexec_bits[w_idx] &= !mask;
+                    if (self.kqueue_bits[w_idx] & mask) != 0 {
+                        self.kqueue_bits[w_idx] &= !mask;
+                        self.kqueue_flat_count -= 1;
+                    }
                     self.len -= 1;
                 } else {
                     self.cloexec_bits[w_idx] &= !mask;
@@ -263,8 +322,47 @@ impl FdSlotMap {
             }
         }
         if !self.overflow.is_empty() {
-            self.overflow
-                .retain(|fd, e| keep.is_some_and(|k| k.contains(fd)) || !e.is_cloexec());
+            let mut removed_kq = 0usize;
+            self.overflow.retain(|fd, e| {
+                let remain = keep.is_some_and(|k| k.contains(fd)) || !e.is_cloexec();
+                if !remain && Self::is_kqueue_entry(e) {
+                    removed_kq += 1;
+                }
+                remain
+            });
+            self.overflow_kqueue_count -= removed_kq;
+        }
+    }
+
+    #[inline]
+    pub(in crate::vfs) fn for_each_kqueue<F: FnMut(&Arc<KqueueInstance>)>(&self, mut f: F) {
+        if self.kqueue_flat_count == 0 && self.overflow_kqueue_count == 0 {
+            return;
+        }
+        if self.kqueue_flat_count > 0 {
+            for w_idx in 0..self.kqueue_bits.len() {
+                let mut word = self.kqueue_bits[w_idx];
+                if word == 0 {
+                    continue;
+                }
+                let base = w_idx * FD_BITMAP_BITS;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    if let Some(Some((_, entry))) = self.slots.get(base + bit) {
+                        if let VfsEntry::Kqueue(ref kq) = entry.file.entry {
+                            f(kq);
+                        }
+                    }
+                }
+            }
+        }
+        if self.overflow_kqueue_count > 0 {
+            for entry in self.overflow.values() {
+                if let VfsEntry::Kqueue(ref kq) = entry.file.entry {
+                    f(kq);
+                }
+            }
         }
     }
 
@@ -380,11 +478,9 @@ impl FdTable {
     }
 
     pub(super) fn purge_fd_knotes_in_table(&self, fd: i32) {
-        for entry in self.table.values() {
-            if let VfsEntry::Kqueue(ref kq) = entry.file.entry {
-                kq.remove_fd_knotes(fd);
-            }
-        }
+        self.table.for_each_kqueue(|kq| {
+            kq.remove_fd_knotes(fd);
+        });
     }
 
     pub fn close(&mut self, fd: i32) -> BsdResult<()> {

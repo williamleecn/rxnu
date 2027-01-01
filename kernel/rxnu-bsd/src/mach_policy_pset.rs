@@ -14,7 +14,7 @@ pub use crate::mach_policy_pset_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
@@ -35,8 +35,73 @@ struct StoredTaskPolicy {
 /// Kernel-wide Stage M122 (`v23.2.0`) Mach Task Policy (`MIG 3420/3421`), Purgable Info (`MIG 3437`),
 /// Processor-Set Task Flavor Validation (`MIG 4010`), and Extended Mach Traps (`#17`, `#51`, `#62`)
 /// Subsystem with `sysctl [1, 203]` telemetry.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn policies_len(m: &BTreeMap<u32, StoredTaskPolicy>) -> usize { m.len() }
+
 pub struct MachPolicyPsetSubsystem {
-    policies: IrqRwLock<BTreeMap<u32, StoredTaskPolicy>>,
+    policies: CountedRwLock<BTreeMap<u32, StoredTaskPolicy>>,
     policy_set_calls: AtomicU64,
     policy_get_calls: AtomicU64,
     pset_queries: AtomicU64,
@@ -55,7 +120,7 @@ impl MachPolicyPsetSubsystem {
     /// Creates an empty `MachPolicyPsetSubsystem` with zeroed task policies and telemetry counters.
     pub const fn new() -> Self {
         Self {
-            policies: IrqRwLock::new(BTreeMap::new()),
+            policies: CountedRwLock::new(BTreeMap::new(), policies_len),
             policy_set_calls: AtomicU64::new(0),
             policy_get_calls: AtomicU64::new(0),
             pset_queries: AtomicU64::new(0),
@@ -157,7 +222,7 @@ impl MachPolicyPsetSubsystem {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let words = if get_default {
+        let words = if get_default || self.policies.active() == 0 {
             match flavor {
                 TASK_POLICY_STATE => vec![0, 0, 0, 0],
                 _ => vec![0],
@@ -213,6 +278,9 @@ impl MachPolicyPsetSubsystem {
     /// Returns a snapshot of `TaskPolicyRecord` for `pid` (or `TaskPolicyRecord::default()` if unset).
     #[inline]
     pub fn policy_record_for_pid(&self, pid: u32) -> TaskPolicyRecord {
+        if self.policies.active() == 0 {
+            return TaskPolicyRecord::default();
+        }
         self.policies
             .read()
             .get(&pid)

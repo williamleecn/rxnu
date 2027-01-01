@@ -10,8 +10,8 @@ mod l4s_kev_net_p65;
 
 pub use crate::l4s_kev_net_consts::*;
 use alloc::format;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqRwLock;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use crate::errno::{BsdResult, Errno};
 
 /// Global static `/dev/l4skev` subsystem instance for callers without an owned `RamFs` handle.
@@ -86,8 +86,77 @@ impl L4sKevNetState {
 
 /// Kernel-wide Stage M162 (`v31.2.0`) Darwin `L4S` Dual-Queue Coupled AQM (RFC 9330 / RFC 9331)
 /// & `PF_SYSTEM` `SYSPROTO_EVENT` (`KEV_NETWORK_CLASS`) Event Bus Subsystem (`/dev/l4skev`).
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct L4sKevNetSubsystem {
-    state: IrqRwLock<L4sKevNetState>,
+    state: ActiveTrackedRwLock<L4sKevNetState>,
     l4s_packets: AtomicU64,
     l4s_ce_marks: AtomicU64,
     accecn_cep_counter: AtomicU64,
@@ -109,7 +178,7 @@ impl L4sKevNetSubsystem {
     /// Const-constructible Darwin `L4S` DualQ Coupled AQM & `KEV_NETWORK_CLASS` event bus.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(L4sKevNetState::new()),
+            state: ActiveTrackedRwLock::new(L4sKevNetState::new(), |_| 0),
             l4s_packets: AtomicU64::new(0),
             l4s_ce_marks: AtomicU64::new(0),
             accecn_cep_counter: AtomicU64::new(0),

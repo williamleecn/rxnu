@@ -17,7 +17,7 @@ pub use crate::driverkit_dext_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -110,8 +110,72 @@ impl DextServerTable {
 /// Kernel-wide Stage M140 (`v27.0.0` GA) Apple `DriverKit` `/dev/dext` User-Space Driver Runtime
 /// managing `IOUserServer` check-in sandboxes, W^X VT-d user-space DMA IOVA pins, crash-safe
 /// IOTLB teardown, and `IOReporter` channel counters.
+struct DextServerTableLock {
+    lock: IrqRwLock<DextServerTable>,
+    active_pid_items: AtomicUsize,
+}
+
+impl DextServerTableLock {
+    const fn new(inner: DextServerTable) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, DextServerTable> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> DextServerTableWriteGuard<'_> {
+        DextServerTableWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct DextServerTableWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, DextServerTable>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for DextServerTableWriteGuard<'_> {
+    type Target = DextServerTable;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for DextServerTableWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for DextServerTableWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &DextServerTable = &guard;
+            self.active_pid_items
+                .store(inner.servers.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct DriverKitDextSubsystem {
-    table: IrqRwLock<DextServerTable>,
+    table: DextServerTableLock,
     servers_checked_in: AtomicU64,
     dma_pins: AtomicU64,
     wx_dma_rejects: AtomicU64,
@@ -130,7 +194,7 @@ impl DriverKitDextSubsystem {
     /// Const-constructible `DriverKitDextSubsystem` with empty server table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(DextServerTable::new()),
+            table: DextServerTableLock::new(DextServerTable::new()),
             servers_checked_in: AtomicU64::new(0),
             dma_pins: AtomicU64::new(0),
             wx_dma_rejects: AtomicU64::new(0),
@@ -243,7 +307,8 @@ impl DriverKitDextSubsystem {
     /// Reclaims all pinned VT-d DMA pages owned by `(pid, server_id)`.
     pub fn unpin_all_server_dma_raw(&self, pid: u32, server_id: u32) -> BsdResult<u64> {
         let reclaimed = {
-            let mut tbl = self.table.write();
+            let mut tbl_guard = self.table.write();
+            let tbl = &mut *tbl_guard;
             let srv = tbl.servers.get_mut(&server_id).ok_or(Errno::Enoent)?;
             if srv.owner_pid != pid {
                 return Err(Errno::Enoent);

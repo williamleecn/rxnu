@@ -12,7 +12,7 @@ impl BsmAuditKauthSubsystem {
         if lookup_pid == caller.pid || lookup_pid == 1 || caller.vfs.get_pid_pgid(lookup_pid).is_ok() {
             return Ok((lookup_pid, self.proc_aia(lookup_pid)));
         }
-        let aia = self.audit.lock().proc_audit.get(&lookup_pid).copied().ok_or(Errno::Esrch)?;
+        let aia = self.audit.read().proc_audit.get(&lookup_pid).copied().ok_or(Errno::Esrch)?;
         Ok((lookup_pid, aia))
     }
 
@@ -31,7 +31,7 @@ impl BsmAuditKauthSubsystem {
                 if data_va == 0 || len < 4 {
                     return Err(Errno::Einval);
                 }
-                let pol = self.audit.lock().policy;
+                let pol = self.policy_atomic.load(Ordering::Acquire);
                 let mut out = vec![0u8; len.min(8)];
                 out[0..4].copy_from_slice(&pol.to_le_bytes());
                 write_vm(proc, data_va, &out)?;
@@ -45,14 +45,17 @@ impl BsmAuditKauthSubsystem {
                     return Err(Errno::Einval);
                 }
                 let b = read_vm(proc, data_va, 4)?;
-                self.audit.lock().policy = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let pol = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let mut g = self.audit.write();
+                g.policy = pol;
+                self.policy_atomic.store(pol, Ordering::Release);
                 Ok(0)
             }
             A_OLDGETCOND | A_GETCOND => {
                 if data_va == 0 || len < 4 {
                     return Err(Errno::Einval);
                 }
-                let cond = self.audit.lock().cond;
+                let cond = self.cond_atomic.load(Ordering::Acquire);
                 let mut out = vec![0u8; len.min(8)];
                 out[0..4].copy_from_slice(&cond.to_le_bytes());
                 write_vm(proc, data_va, &out)?;
@@ -70,7 +73,9 @@ impl BsmAuditKauthSubsystem {
                 if !matches!(c, AUC_UNSET | AUC_AUDITING | AUC_NOAUDIT | AUC_DISABLED) {
                     return Err(Errno::Einval);
                 }
-                self.audit.lock().cond = c;
+                let mut g = self.audit.write();
+                g.cond = c;
+                self.cond_atomic.store(c, Ordering::Release);
                 Ok(0)
             }
             A_GETKMASK => {
@@ -78,7 +83,7 @@ impl BsmAuditKauthSubsystem {
                     return Err(Errno::Einval);
                 }
                 let (s, f) = {
-                    let g = self.audit.lock();
+                    let g = self.audit.read();
                     (g.kmask_success, g.kmask_failure)
                 };
                 let mut out = [0u8; AU_MASK_BYTES];
@@ -95,7 +100,7 @@ impl BsmAuditKauthSubsystem {
                     return Err(Errno::Einval);
                 }
                 let b = read_vm(proc, data_va, AU_MASK_BYTES)?;
-                let mut g = self.audit.lock();
+                let mut g = self.audit.write();
                 g.kmask_success = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                 g.kmask_failure = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
                 Ok(0)
@@ -104,7 +109,7 @@ impl BsmAuditKauthSubsystem {
                 if data_va == 0 || len < AU_QCTRL_BYTES {
                     return Err(Errno::Einval);
                 }
-                let qc = self.audit.lock().qctrl;
+                let qc = self.audit.read().qctrl;
                 let mut out = [0u8; AU_QCTRL_BYTES];
                 out[0..4].copy_from_slice(&qc.hiwater.to_le_bytes());
                 out[4..8].copy_from_slice(&qc.lowater.to_le_bytes());
@@ -136,13 +141,16 @@ impl BsmAuditKauthSubsystem {
                 {
                     return Err(Errno::Einval);
                 }
-                self.audit.lock().qctrl = AuditQueueCtrl {
+                let mut g = self.audit.write();
+                g.qctrl = AuditQueueCtrl {
                     hiwater: hi,
                     lowater: lo,
                     bufsz,
                     delay,
                     minfree,
                 };
+                self.max_bufsz_atomic
+                    .store(bufsz.max(MAXAUDITDATA as i32), Ordering::Release);
                 Ok(0)
             }
             A_GETSTAT => {
@@ -150,7 +158,7 @@ impl BsmAuditKauthSubsystem {
                     return Err(Errno::Einval);
                 }
                 let mut st = [0u8; AUDIT_STAT_BYTES];
-                let g = self.audit.lock();
+                let g = self.audit.read();
                 st[0..4].copy_from_slice(&1u32.to_le_bytes());
                 st[4..8].copy_from_slice(&(g.evclass_map.len() as u32).to_le_bytes());
                 st[8..12].copy_from_slice(&(g.total_records as i32).to_le_bytes());
@@ -186,9 +194,11 @@ impl BsmAuditKauthSubsystem {
                 let (lookup_pid, mut aia) = self.resolve_target_proc_aia(proc, raw_pid)?;
                 aia.am_success = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
                 aia.am_failure = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-                let mut g = self.audit.lock();
+                let mut g = self.audit.write();
                 g.proc_audit.insert(lookup_pid, aia);
                 g.sessions.insert(aia.ai_asid, aia);
+                self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
+                self.active_sessions.store(g.sessions.len(), Ordering::Release);
                 Ok(0)
             }
             A_GETPINFO_ADDR => {
@@ -205,7 +215,7 @@ impl BsmAuditKauthSubsystem {
                 if data_va == 0 || len < AUDITINFO_ADDR_BYTES {
                     return Err(Errno::Einval);
                 }
-                let ka = self.audit.lock().host_kaudit;
+                let ka = self.audit.read().host_kaudit;
                 Self::write_aia_to_user(proc, data_va, len, &ka)?;
                 Ok(0)
             }
@@ -217,7 +227,7 @@ impl BsmAuditKauthSubsystem {
                     return Err(Errno::Einval);
                 }
                 let raw = read_vm(proc, data_va, AUDITINFO_ADDR_BYTES)?;
-                self.audit.lock().host_kaudit = AuditInfoAddr::decode_48b(&raw)?;
+                self.audit.write().host_kaudit = AuditInfoAddr::decode_48b(&raw)?;
                 Ok(0)
             }
             A_GETSINFO_ADDR => {
@@ -234,11 +244,17 @@ impl BsmAuditKauthSubsystem {
                 } else {
                     raw_asid
                 };
-                let sess = {
-                    let mut g = self.audit.lock();
-                    *g.sessions
-                        .entry(asid)
-                        .or_insert_with(|| AuditInfoAddr::initial_for_asid(asid))
+                let sess = match self.audit.read().sessions.get(&asid).copied() {
+                    Some(s) => s,
+                    None => {
+                        let mut g = self.audit.write();
+                        let s = *g
+                            .sessions
+                            .entry(asid)
+                            .or_insert_with(|| AuditInfoAddr::initial_for_asid(asid));
+                        self.active_sessions.store(g.sessions.len(), Ordering::Release);
+                        s
+                    }
                 };
                 Self::write_aia_to_user(proc, data_va, len, &sess)?;
                 Ok(0)
@@ -267,9 +283,9 @@ impl BsmAuditKauthSubsystem {
                         return Err(Errno::Eperm);
                     }
                     let cls = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-                    self.audit.lock().evclass_map.insert(ev, cls);
+                    self.audit.write().evclass_map.insert(ev, cls);
                 } else {
-                    let cls = self.audit.lock().evclass_map.get(&ev).copied().unwrap_or(0);
+                    let cls = self.audit.read().evclass_map.get(&ev).copied().unwrap_or(0);
                     let mut out = raw;
                     out[4..8].copy_from_slice(&cls.to_le_bytes());
                     write_vm(proc, data_va, &out)?;
@@ -285,11 +301,11 @@ impl BsmAuditKauthSubsystem {
                         return Err(Errno::Eperm);
                     }
                     let raw = read_vm(proc, data_va, AUDIT_FSTAT_BYTES)?;
-                    self.audit.lock().fstat_filesz =
+                    self.audit.write().fstat_filesz =
                         u64::from_le_bytes(raw[0..8].try_into().unwrap());
                 } else {
                     let (fsz, csz) = {
-                        let g = self.audit.lock();
+                        let g = self.audit.read();
                         (g.fstat_filesz, g.fstat_currsz)
                     };
                     let mut out = [0u8; AUDIT_FSTAT_BYTES];
@@ -311,7 +327,7 @@ impl BsmAuditKauthSubsystem {
                 if !(AUDIT_TRIGGER_MIN..=AUDIT_TRIGGER_MAX).contains(&trig) {
                     return Err(Errno::Einval);
                 }
-                self.audit.lock().last_trigger = trig;
+                self.audit.write().last_trigger = trig;
                 Ok(0)
             }
             A_GETSFLAGS | A_SETSFLAGS => {
@@ -324,7 +340,7 @@ impl BsmAuditKauthSubsystem {
                     }
                     let raw = read_vm(proc, data_va, 8)?;
                     let fl = u64::from_le_bytes(raw.try_into().unwrap());
-                    let mut g = self.audit.lock();
+                    let mut g = self.audit.write();
                     let aia = g
                         .proc_audit
                         .entry(proc.pid)
@@ -336,6 +352,8 @@ impl BsmAuditKauthSubsystem {
                     let asid = aia.ai_asid;
                     let copy_aia = *aia;
                     g.sessions.insert(asid, copy_aia);
+                    self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
+                    self.active_sessions.store(g.sessions.len(), Ordering::Release);
                 } else {
                     let aia = self.proc_aia(proc.pid);
                     write_vm(proc, data_va, &aia.ai_flags.to_le_bytes())?;
@@ -354,9 +372,11 @@ impl BsmAuditKauthSubsystem {
                     if !matches!(raw[0], AUDIT_CTLMODE_NORMAL | AUDIT_CTLMODE_EXTERNAL) {
                         return Err(Errno::Einval);
                     }
-                    self.audit.lock().ctlmode = raw[0];
+                    let mut g = self.audit.write();
+                    g.ctlmode = raw[0];
+                    self.ctlmode_atomic.store(raw[0], Ordering::Release);
                 } else {
-                    let m = self.audit.lock().ctlmode;
+                    let m = self.ctlmode_atomic.load(Ordering::Acquire);
                     write_vm(proc, data_va, &[m])?;
                 }
                 Ok(0)

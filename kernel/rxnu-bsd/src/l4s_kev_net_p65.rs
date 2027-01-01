@@ -66,7 +66,11 @@ impl L4sKevNetSubsystem {
 
     /// Process exit hook invoked by Phase XXXIII subsystem lifecycle management.
     #[inline]
-    pub fn on_process_exit(&self, _pid: u32) {}
+    pub fn on_process_exit(&self, pid: u32) {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+    }
 
     /// Number of unread `KEV_NETWORK_CLASS` events currently queued in the 64-event ring.
     #[inline]

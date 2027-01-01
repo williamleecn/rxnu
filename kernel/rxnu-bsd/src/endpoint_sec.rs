@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::TaskVmSpace;
 use crate::errno::{BsdResult, Errno};
 pub use crate::endpoint_sec_consts::*;
@@ -80,12 +80,15 @@ fn copyin_bounded_utf8(vm: &mut TaskVmSpace, str_va: u64, max_len: usize) -> Bsd
 pub struct EndpointSecSubsystem {
     rule_count: AtomicUsize,
     sub_mask: AtomicUsize,
+    auth_cache_count: AtomicUsize,
+    es_event_count: AtomicUsize,
+    system_event_count: AtomicUsize,
     next_es_seq: AtomicU64,
     next_sys_event_seq: AtomicU64,
     rules: IrqRwLock<Vec<EsPathRule>>,
     auth_cache: IrqRwLock<BTreeMap<(u32, String), u32>>,
-    es_events: IrqSpinLock<VecDeque<EsEventWire>>,
-    system_events: IrqSpinLock<VecDeque<SystemEventRecord>>,
+    es_events: IrqRwLock<VecDeque<EsEventWire>>,
+    system_events: IrqRwLock<VecDeque<SystemEventRecord>>,
     inspect_ports_granted: AtomicU64,
     read_ports_granted: AtomicU64,
     port_denials: AtomicU64,
@@ -108,12 +111,15 @@ impl EndpointSecSubsystem {
         Self {
             rule_count: AtomicUsize::new(0),
             sub_mask: AtomicUsize::new(0),
+            auth_cache_count: AtomicUsize::new(0),
+            es_event_count: AtomicUsize::new(0),
+            system_event_count: AtomicUsize::new(0),
             next_es_seq: AtomicU64::new(1),
             next_sys_event_seq: AtomicU64::new(1),
             rules: IrqRwLock::new(Vec::new()),
             auth_cache: IrqRwLock::new(BTreeMap::new()),
-            es_events: IrqSpinLock::new(VecDeque::new()),
-            system_events: IrqSpinLock::new(VecDeque::new()),
+            es_events: IrqRwLock::new(VecDeque::new()),
+            system_events: IrqRwLock::new(VecDeque::new()),
             inspect_ports_granted: AtomicU64::new(0),
             read_ports_granted: AtomicU64::new(0),
             port_denials: AtomicU64::new(0),
@@ -182,27 +188,33 @@ impl EndpointSecSubsystem {
 
     #[inline]
     pub fn auth_cache_len(&self) -> usize {
-        self.auth_cache.read().len()
+        self.auth_cache_count.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn es_event_ring_len(&self) -> usize {
-        self.es_events.lock().len()
+        self.es_event_count.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn system_event_ring_len(&self) -> usize {
-        self.system_events.lock().len()
+        self.system_event_count.load(Ordering::Acquire)
     }
 
     /// Returns chronologically ordered (`oldest..=newest`) recorded `#552` `SystemEventRecord`s.
     pub fn recent_system_events(&self) -> Vec<SystemEventRecord> {
-        self.system_events.lock().iter().cloned().collect()
+        if self.system_event_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.system_events.read().iter().cloned().collect()
     }
 
     /// Returns the most recent `#552` `SystemEventRecord`, if any.
     pub fn last_system_event(&self) -> Option<SystemEventRecord> {
-        self.system_events.lock().back().cloned()
+        if self.system_event_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.system_events.read().back().cloned()
     }
 
     /// Installs or updates an `EndpointSecurity` path-prefix rule and flushes stale `auth_cache` entries.
@@ -247,7 +259,9 @@ impl EndpointSecSubsystem {
             }
             self.rule_count.store(rules.len(), Ordering::Release);
         }
-        self.auth_cache.write().clear();
+        let mut cache = self.auth_cache.write();
+        cache.clear();
+        self.auth_cache_count.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -258,20 +272,29 @@ impl EndpointSecSubsystem {
             rules.clear();
             self.rule_count.store(0, Ordering::Release);
         }
-        self.auth_cache.write().clear();
+        let mut cache = self.auth_cache.write();
+        cache.clear();
+        self.auth_cache_count.store(0, Ordering::Release);
     }
 
     /// Pops the oldest queued `EsEventWire` from the 64-slot `/dev/es` event ring.
     pub fn pop_event(&self) -> Option<EsEventWire> {
-        self.es_events.lock().pop_front()
+        if self.es_event_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut ring = self.es_events.write();
+        let ev = ring.pop_front();
+        self.es_event_count.store(ring.len(), Ordering::Release);
+        ev
     }
 
     #[inline]
     fn push_es_event(&self, ev: EsEventWire) {
-        let mut ring = self.es_events.lock();
+        let mut ring = self.es_events.write();
         if ring.len() >= ES_EVENT_RING_CAP {
             let _ = ring.pop_front();
         }
         ring.push_back(ev);
+        self.es_event_count.store(ring.len(), Ordering::Release);
     }
 }

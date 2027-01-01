@@ -109,7 +109,7 @@ impl MptcpSessionTable {
 /// Kernel-wide Stage M182 (`v35.2.0`, Phase XXXVII) Darwin 24.2 `AF_MULTIPATH` `MPTCP` RFC 8684
 /// `BLEST` / `minRTT` HoL-Blocking-Aware Subflow Scheduler & `ADD_ADDR` / `MP_PRIO` Failover Engine.
 pub struct NetMptcpBlestSubsystem {
-    state: IrqRwLock<MptcpSessionTable>,
+    state: ActivePidRwLock<MptcpSessionTable>,
     secret_k0: u64,
     secret_k1: u64,
     default_policy: AtomicU32,
@@ -135,7 +135,7 @@ impl NetMptcpBlestSubsystem {
     /// Const-constructible subsystem with an explicit 128-bit `(secret_k0, secret_k1)` boot secret.
     pub const fn with_boot_secret(secret_k0: u64, secret_k1: u64) -> Self {
         Self {
-            state: IrqRwLock::new(MptcpSessionTable::new()),
+            state: ActivePidRwLock::new(MptcpSessionTable::new()),
             secret_k0,
             secret_k1,
             default_policy: AtomicU32::new(MPTCP_SCHED_BLEST),
@@ -362,5 +362,78 @@ impl NetMptcpBlestSubsystem {
             }
             _ => Err(Errno::Einval),
         }
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for MptcpSessionTable {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.active && s.owner_pid != 0).count()
     }
 }

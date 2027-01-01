@@ -8,10 +8,10 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::TaskVmSpace;
 
 use crate::os_reason_consts::*;
@@ -65,7 +65,8 @@ pub struct OsReasonSubsystem {
     last_exc_code: AtomicU64,
     launchd_fast_logout: AtomicBool,
     system_shutdown_initiated: AtomicBool,
-    ring: IrqSpinLock<VecDeque<OsReasonRecord>>,
+    ring_count: AtomicUsize,
+    ring: IrqRwLock<VecDeque<OsReasonRecord>>,
 }
 
 impl Default for OsReasonSubsystem {
@@ -118,7 +119,8 @@ impl OsReasonSubsystem {
             last_exc_code: AtomicU64::new(0),
             launchd_fast_logout: AtomicBool::new(false),
             system_shutdown_initiated: AtomicBool::new(false),
-            ring: IrqSpinLock::new(VecDeque::new()),
+            ring_count: AtomicUsize::new(0),
+            ring: IrqRwLock::new(VecDeque::new()),
         }
     }
 
@@ -195,7 +197,7 @@ impl OsReasonSubsystem {
 
     #[inline]
     pub fn ring_len(&self) -> usize {
-        self.ring.lock().len()
+        self.ring_count.load(Ordering::Acquire)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -264,11 +266,12 @@ impl OsReasonSubsystem {
         };
 
         self.last_exc_code.store(mach_exc_code, Ordering::Release);
-        let mut ring = self.ring.lock();
+        let mut ring = self.ring.write();
         if ring.len() >= OS_REASON_RING_CAP {
             let _ = ring.pop_front();
         }
         ring.push_back(record.clone());
+        self.ring_count.store(ring.len(), Ordering::Release);
         drop(ring);
 
         record

@@ -20,9 +20,9 @@ mod launch_constraints_v31_p64;
 pub use crate::launch_constraints_v31_consts::*;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -69,8 +69,68 @@ impl LaunchConstraintsTable {
 
 /// Kernel-wide Stage M160 (`v31.0.0` Major GA) macOS 15 Sequoia `LaunchConstraints` &
 /// Darwin 24.2 `GUARD_TYPE_VIRT_MEMORY` (`EXC_GUARD` VMA protection) subsystem (`/dev/launchcons`).
+struct LaunchConsTrackedRwLock {
+    inner: IrqRwLock<LaunchConstraintsTable>,
+    active_items: AtomicUsize,
+}
+
+struct LaunchConsTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, LaunchConstraintsTable>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for LaunchConsTrackedRwLockWriteGuard<'_> {
+    type Target = LaunchConstraintsTable;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for LaunchConsTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for LaunchConsTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.launch_rules.len().saturating_add(s.vma_guards.len()), Ordering::Release);
+    }
+}
+
+impl LaunchConsTrackedRwLock {
+    const fn new(inner: LaunchConstraintsTable) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> IrqRwReadGuard<'_, LaunchConstraintsTable> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> LaunchConsTrackedRwLockWriteGuard<'_> {
+        LaunchConsTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct LaunchConstraintsV31Subsystem {
-    table: IrqRwLock<LaunchConstraintsTable>,
+    table: LaunchConsTrackedRwLock,
     constraint_allows: AtomicU64,
     constraint_denials: AtomicU64,
     vma_guards_installed: AtomicU64,
@@ -88,7 +148,7 @@ impl LaunchConstraintsV31Subsystem {
     /// Const-constructible `LaunchConstraintsV31Subsystem` with empty policy/VMA tables and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(LaunchConstraintsTable::new()),
+            table: LaunchConsTrackedRwLock::new(LaunchConstraintsTable::new()),
             constraint_allows: AtomicU64::new(0),
             constraint_denials: AtomicU64::new(0),
             vma_guards_installed: AtomicU64::new(0),
@@ -131,7 +191,7 @@ impl LaunchConstraintsV31Subsystem {
     /// Returns any installed `LaunchConstraints` rule bitmask for `target_pid` (`0` if none).
     #[inline]
     pub fn installed_rule(&self, target_pid: u32) -> u32 {
-        if target_pid == 0 {
+        if target_pid == 0 || self.table.active_count() == 0 {
             return 0;
         }
         self.table
@@ -244,6 +304,9 @@ impl LaunchConstraintsV31Subsystem {
             return Err(Errno::Einval);
         }
         let end_va = base_va.checked_add(length).ok_or(Errno::Einval)?;
+        if self.table.active_count() == 0 {
+            return Ok(());
+        }
 
         let violated = {
             let tbl = self.table.read();

@@ -16,9 +16,9 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -49,8 +49,68 @@ impl IoAccelTable {
 /// Kernel-wide Stage M153 (`v29.3.0`) Darwin IOKit `IOAcceleratorFamily2` / `IOFramebuffer`
 /// (`/dev/ioaccel0`), `MTLSharedEvent` timeline fence, W^X command buffer sanitizer, and
 /// `CVDisplayLink` VBlank phase bus subsystem.
+struct IoAccelTrackedRwLock {
+    inner: IrqRwLock<IoAccelTable>,
+    active_items: AtomicUsize,
+}
+
+struct IoAccelTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, IoAccelTable>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for IoAccelTrackedRwLockWriteGuard<'_> {
+    type Target = IoAccelTable;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for IoAccelTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for IoAccelTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.events.len(), Ordering::Release);
+    }
+}
+
+impl IoAccelTrackedRwLock {
+    const fn new(inner: IoAccelTable) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, IoAccelTable> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> IoAccelTrackedRwLockWriteGuard<'_> {
+        IoAccelTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct IoAccelVblankSubsystem {
-    table: IrqRwLock<IoAccelTable>,
+    table: IoAccelTrackedRwLock,
     vblank_seq: AtomicU64,
     events_created: AtomicU64,
     fence_signals: AtomicU64,
@@ -69,7 +129,7 @@ impl IoAccelVblankSubsystem {
     /// Const-constructible `IoAccelVblankSubsystem` with empty `MTLSharedEvent` table and zeroed telemetry.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(IoAccelTable::new()),
+            table: IoAccelTrackedRwLock::new(IoAccelTable::new()),
             vblank_seq: AtomicU64::new(0),
             events_created: AtomicU64::new(0),
             fence_signals: AtomicU64::new(0),
@@ -240,7 +300,16 @@ impl IoAccelVblankSubsystem {
 
     /// Crash-safe process exit cleanup: reclaims all `MTLSharedEvent` objects owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_count() == 0 {
+            return;
+        }
+        let has_pid = self
+            .table
+            .read()
+            .events
+            .values()
+            .any(|entry| entry.owner_pid == pid);
+        if !has_pid {
             return;
         }
         let mut tbl = self.table.write();

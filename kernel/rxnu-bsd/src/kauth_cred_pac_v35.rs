@@ -71,7 +71,7 @@ impl CredAnchorTable {
 /// Kernel-wide Stage M180 (`v35.0.0` Major GA) Darwin 24.2 Read-Only `ucred`
 /// Integrity Seal & Anti-Privilege-Escalation `uid=0` Mutation Trap (`/dev/credguard`).
 pub struct KauthCredPacV35Subsystem {
-    table: IrqRwLock<CredAnchorTable>,
+    table: ActivePidRwLock<CredAnchorTable>,
     seals_issued: AtomicU64,
     integrity_audits: AtomicU64,
     escalation_traps: AtomicU64,
@@ -89,7 +89,7 @@ impl KauthCredPacV35Subsystem {
     /// empty read-only `ucred` anchor table, and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(CredAnchorTable::new()),
+            table: ActivePidRwLock::new(CredAnchorTable::new()),
             seals_issued: AtomicU64::new(0),
             integrity_audits: AtomicU64::new(0),
             escalation_traps: AtomicU64::new(0),
@@ -359,5 +359,78 @@ impl KauthCredPacV35Subsystem {
             return Err(Errno::Eperm);
         }
         Ok(())
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for CredAnchorTable {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.anchors.iter().filter(|s| s.pid != 0).count()
     }
 }

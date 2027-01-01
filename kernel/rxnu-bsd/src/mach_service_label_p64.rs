@@ -99,8 +99,20 @@ impl MachServiceLabelSubsystem {
     /// Reaps all active `IKOT_LABELH` service ports and derived peer connection ports owned
     /// by `pid` when process `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
             return;
+        }
+        {
+            let st = self.state.read();
+            let has_label = st.service_labels.values().any(|slot| slot.owner_pid == pid);
+            let has_conn = has_label
+                || st
+                    .connections
+                    .values()
+                    .any(|conn| conn.client_pid == pid || conn.owner_pid == pid);
+            if !has_conn {
+                return;
+            }
         }
         let mut st = self.state.write();
         st.service_labels.retain(|_, slot| slot.owner_pid != pid);

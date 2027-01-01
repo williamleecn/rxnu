@@ -16,9 +16,10 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::VmProt;
 
@@ -123,8 +124,76 @@ struct SysvShmInner {
     proc_attaches: BTreeMap<u32, Vec<ShmAttachment>>,
 }
 
+struct SyncedSysvShmInner {
+    lock: IrqRwLock<SysvShmInner>,
+    active_segments: AtomicUsize,
+    active_attachments: AtomicUsize,
+}
+
+struct SyncedSysvShmWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, SysvShmInner>,
+    active_segments: &'a AtomicUsize,
+    active_attachments: &'a AtomicUsize,
+}
+
+impl Deref for SyncedSysvShmWriteGuard<'_> {
+    type Target = SysvShmInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedSysvShmWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedSysvShmWriteGuard<'_> {
+    fn drop(&mut self) {
+        let inner = &*self.guard;
+        let segs = inner.segments.len();
+        let attaches: usize = inner.proc_attaches.values().map(|v| v.len()).sum();
+        self.active_segments.store(segs, Ordering::Release);
+        self.active_attachments.store(attaches, Ordering::Release);
+    }
+}
+
+impl SyncedSysvShmInner {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(SysvShmInner {
+                next_seq: 1,
+                next_slot: 1,
+                segments: BTreeMap::new(),
+                key_to_shmid: BTreeMap::new(),
+                proc_attaches: BTreeMap::new(),
+            }),
+            active_segments: AtomicUsize::new(0),
+            active_attachments: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, SysvShmInner> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedSysvShmWriteGuard<'_> {
+        SyncedSysvShmWriteGuard {
+            guard: self.lock.write(),
+            active_segments: &self.active_segments,
+            active_attachments: &self.active_attachments,
+        }
+    }
+}
+
 pub struct SysvShmSubsystem {
-    inner: IrqSpinLock<SysvShmInner>,
+    inner: SyncedSysvShmInner,
     shmget_ops: AtomicU64,
     shmat_ops: AtomicU64,
     shmdt_ops: AtomicU64,
@@ -142,13 +211,7 @@ impl Default for SysvShmSubsystem {
 impl SysvShmSubsystem {
     pub const fn new() -> Self {
         Self {
-            inner: IrqSpinLock::new(SysvShmInner {
-                next_seq: 1,
-                next_slot: 1,
-                segments: BTreeMap::new(),
-                key_to_shmid: BTreeMap::new(),
-                proc_attaches: BTreeMap::new(),
-            }),
+            inner: SyncedSysvShmInner::new(),
             shmget_ops: AtomicU64::new(0),
             shmat_ops: AtomicU64::new(0),
             shmdt_ops: AtomicU64::new(0),
@@ -156,6 +219,16 @@ impl SysvShmSubsystem {
             segments_created: AtomicU64::new(0),
             segments_reclaimed: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub fn active_segments_count(&self) -> usize {
+        self.inner.active_segments.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_attachments_count(&self) -> usize {
+        self.inner.active_attachments.load(Ordering::Acquire)
     }
 
     fn check_ipc_perm(ds: &DarwinShmidDs, euid: u32, egid: u32, want_write: bool) -> BsdResult<()> {
@@ -185,7 +258,7 @@ impl SysvShmSubsystem {
         let use_hw = proc.task.vm.lock().uses_hardware_pmap();
         let req_mode = (shmflg as u16) & 0o777;
 
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         if key != IPC_PRIVATE {
             if let Some(&existing_id) = g.key_to_shmid.get(&key) {
                 if let Some(seg) = g.segments.get(&existing_id) {
@@ -292,7 +365,10 @@ impl SysvShmSubsystem {
         };
 
         let (backing, aligned_len) = {
-            let g = self.inner.lock();
+            if self.inner.active_segments.load(Ordering::Acquire) == 0 {
+                return Err(Errno::Einval);
+            }
+            let g = self.inner.read();
             if g.proc_attaches
                 .get(&proc.pid)
                 .map(|v| v.len())
@@ -331,7 +407,7 @@ impl SysvShmSubsystem {
             )
             .map_err(Errno::from_kern_return)?;
 
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let Some(seg) = g.segments.get_mut(&shmid) else {
             let _ = proc.task.vm.lock().unmap_range(mapped_va, aligned_len);
             return Err(Errno::Einval);

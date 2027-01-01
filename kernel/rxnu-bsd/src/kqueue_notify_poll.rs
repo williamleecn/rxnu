@@ -18,6 +18,9 @@ impl KqueueInstance {
     /// Delivers an `EVFILT_PROC` lifecycle notification (`NOTE_EXIT`, `NOTE_FORK`, `NOTE_EXEC`, `NOTE_SIGNAL`)
     /// and propagates `NOTE_TRACK` (`0x1`) onto newly forked children with `NOTE_CHILD` (`0x4`).
     pub fn notify_proc_event(&self, pid: u32, event_fflag: u32, status_or_child_data: i64) {
+        if self.active_proc_knote_count() == 0 {
+            return;
+        }
         let mut g = self.notes.lock();
         let mut tracked_children: Vec<((i16, u64, u64), Knote)> = Vec::new();
         for (&(_, _, key_udata), kn) in

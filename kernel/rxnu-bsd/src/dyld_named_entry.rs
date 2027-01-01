@@ -12,7 +12,7 @@ mod dyld_named_entry_ext;
 pub use crate::dyld_named_entry_consts::*;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -75,8 +75,72 @@ impl DyldNamedEntryInner {
 /// Kernel-wide Stage M138 (`v26.3.0`) Darwin `dyld` Cross-Process Image Load Notification,
 /// `IKOT_NAMED_ENTRY` Zero-Copy W^X Shared Memory, & `mach_vm_region_recurse` Subsystem
 /// (`sysctl [1, 219]` `kern.dyld_named_entry_summary`).
+struct DyldNamedEntryLock {
+    lock: IrqRwLock<DyldNamedEntryInner>,
+    active_pid_items: AtomicUsize,
+}
+
+impl DyldNamedEntryLock {
+    const fn new(inner: DyldNamedEntryInner) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, DyldNamedEntryInner> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> DyldNamedEntryWriteGuard<'_> {
+        DyldNamedEntryWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct DyldNamedEntryWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, DyldNamedEntryInner>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for DyldNamedEntryWriteGuard<'_> {
+    type Target = DyldNamedEntryInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for DyldNamedEntryWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for DyldNamedEntryWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &DyldNamedEntryInner = &guard;
+            self.active_pid_items
+                .store(inner.dyld_tasks.len() + inner.watchers_by_target.len() + inner.entries.len() + inner.pid_mappings.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct DyldNamedEntrySubsystem {
-    inner: IrqRwLock<DyldNamedEntryInner>,
+    inner: DyldNamedEntryLock,
     dyld_registrations: AtomicU64,
     dyld_notifications: AtomicU64,
     entries_created: AtomicU64,
@@ -96,7 +160,7 @@ impl DyldNamedEntrySubsystem {
     /// Creates an empty, const-initialized `DyldNamedEntrySubsystem`.
     pub const fn new() -> Self {
         Self {
-            inner: IrqRwLock::new(DyldNamedEntryInner::new()),
+            inner: DyldNamedEntryLock::new(DyldNamedEntryInner::new()),
             dyld_registrations: AtomicU64::new(0),
             dyld_notifications: AtomicU64::new(0),
             entries_created: AtomicU64::new(0),

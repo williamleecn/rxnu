@@ -16,9 +16,9 @@ pub use vm_deferred_reclaim_p64::*;
 pub use crate::vm_deferred_reclaim_consts::*;
 
 use alloc::collections::{BTreeMap, VecDeque};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -57,8 +57,77 @@ impl VmDeferredReclaimTable {
 
 /// Kernel-wide Stage M163 (`v31.3.0`) Darwin Mach `#551 mach_vm_deferred_reclamation`
 /// Syscall-Free Shared Ring Batch Virtual Memory Reclamation Engine (`/dev/vmreclaim`).
+
+pub(super) struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+pub(super) struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    pub(super) fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(super) fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct VmDeferredReclaimSubsystem {
-    pub(super) table: IrqRwLock<VmDeferredReclaimTable>,
+    pub(super) table: ActiveTrackedRwLock<VmDeferredReclaimTable>,
     pub(super) rings_initialized: AtomicU64,
     pub(super) entries_staged: AtomicU64,
     pub(super) flushes_executed: AtomicU64,
@@ -77,7 +146,7 @@ impl VmDeferredReclaimSubsystem {
     /// Const-constructible `VmDeferredReclaimSubsystem` with empty ring table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(VmDeferredReclaimTable::new()),
+            table: ActiveTrackedRwLock::new(VmDeferredReclaimTable::new(), |tbl| tbl.rings_by_pid.len()),
             rings_initialized: AtomicU64::new(0),
             entries_staged: AtomicU64::new(0),
             flushes_executed: AtomicU64::new(0),

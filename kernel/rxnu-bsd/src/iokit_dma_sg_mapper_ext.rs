@@ -100,7 +100,10 @@ impl IoKitDmaSgMapperSubsystem {
 
     /// Crash-safe process exit teardown: removes all `IODMACommand` specs owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().specs.iter().any(|s| s.owner_pid == pid) {
             return;
         }
         self.state.write().specs.retain(|s| s.owner_pid != pid);

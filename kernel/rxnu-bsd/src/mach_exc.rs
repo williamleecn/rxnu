@@ -15,8 +15,9 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_mach::kmsg::enqueue_mach_exception_upcall;
 use rxnu_mach::vm::MachTaskContext;
 
@@ -29,8 +30,73 @@ struct ProcTraceRecord {
     uexc_handler_sp: u64,
 }
 
+struct SyncedTraceRecords {
+    lock: IrqRwLock<BTreeMap<u32, ProcTraceRecord>>,
+    active_records: AtomicUsize,
+    active_traced_stops: AtomicUsize,
+}
+
+struct SyncedTraceRecordsWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<u32, ProcTraceRecord>>,
+    active_records: &'a AtomicUsize,
+    active_traced_stops: &'a AtomicUsize,
+}
+
+impl Deref for SyncedTraceRecordsWriteGuard<'_> {
+    type Target = BTreeMap<u32, ProcTraceRecord>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedTraceRecordsWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedTraceRecordsWriteGuard<'_> {
+    fn drop(&mut self) {
+        let map = &*self.guard;
+        let rec_count = map.len();
+        let stop_count = map
+            .values()
+            .filter(|r| r.tracer_pid.is_some() && r.pending_stop_wstatus.is_some())
+            .count();
+        self.active_records.store(rec_count, Ordering::Release);
+        self.active_traced_stops.store(stop_count, Ordering::Release);
+    }
+}
+
+impl SyncedTraceRecords {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(BTreeMap::new()),
+            active_records: AtomicUsize::new(0),
+            active_traced_stops: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<u32, ProcTraceRecord>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedTraceRecordsWriteGuard<'_> {
+        SyncedTraceRecordsWriteGuard {
+            guard: self.lock.write(),
+            active_records: &self.active_records,
+            active_traced_stops: &self.active_traced_stops,
+        }
+    }
+}
+
 pub struct MachExceptionPtraceSubsystem {
-    records: IrqSpinLock<BTreeMap<u32, ProcTraceRecord>>,
+    records: SyncedTraceRecords,
     ptrace_ops: AtomicU64,
     deny_attach_calls: AtomicU64,
     attach_blocked: AtomicU64,
@@ -51,7 +117,7 @@ impl Default for MachExceptionPtraceSubsystem {
 impl MachExceptionPtraceSubsystem {
     pub const fn new() -> Self {
         Self {
-            records: IrqSpinLock::new(BTreeMap::new()),
+            records: SyncedTraceRecords::new(),
             ptrace_ops: AtomicU64::new(0),
             deny_attach_calls: AtomicU64::new(0),
             attach_blocked: AtomicU64::new(0),
@@ -64,10 +130,23 @@ impl MachExceptionPtraceSubsystem {
         }
     }
 
+    #[inline]
+    pub fn active_records_count(&self) -> usize {
+        self.records.active_records.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_traced_stops_count(&self) -> usize {
+        self.records.active_traced_stops.load(Ordering::Acquire)
+    }
+
     /// Returns additional `p_flag` bits (`P_TRACED | P_LNOATTACH | P_SIGEXC`) for `pid`.
     pub fn proc_p_flags(&self, pid: u32) -> u32 {
+        if self.records.active_records.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         self.records
-            .lock()
+            .read()
             .get(&pid)
             .map(|r| r.p_flags)
             .unwrap_or(0)
@@ -75,15 +154,18 @@ impl MachExceptionPtraceSubsystem {
 
     /// Copies `P_LNOATTACH` inheritance on `fork` (note: `P_TRACED` is NOT inherited across `fork`).
     pub fn inherit_on_fork(&self, parent_pid: u32, child_pid: u32) {
+        if self.records.active_records.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let parent_noattach = self
             .records
-            .lock()
+            .read()
             .get(&parent_pid)
             .map(|r| r.p_flags & P_LNOATTACH)
             .unwrap_or(0);
         if parent_noattach != 0 {
             self.records
-                .lock()
+                .write()
                 .entry(child_pid)
                 .or_default()
                 .p_flags |= P_LNOATTACH;
@@ -92,14 +174,17 @@ impl MachExceptionPtraceSubsystem {
 
     /// Registers `#519 SYS_REGISTER_UEXC_HANDLER` user-space exception handler stack & PC.
     pub fn register_uexc_handler(&self, pid: u32, stack_sp: u64, handler_pc: u64) {
-        let mut g = self.records.lock();
+        let mut g = self.records.write();
         let rec = g.entry(pid).or_default();
         rec.uexc_handler_sp = stack_sp;
         rec.uexc_handler_va = handler_pc;
     }
 
     pub fn uexc_handler(&self, pid: u32) -> Option<(u64, u64)> {
-        let g = self.records.lock();
+        if self.records.active_records.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let g = self.records.read();
         let rec = g.get(&pid)?;
         if rec.uexc_handler_va != 0 {
             Some((rec.uexc_handler_sp, rec.uexc_handler_va))
@@ -110,7 +195,18 @@ impl MachExceptionPtraceSubsystem {
 
     /// Cleans up tracing metadata when `exiting_pid` terminates (also detaching any tracees it owned).
     pub fn cleanup_on_exit(&self, exiting_pid: u32) {
-        let mut g = self.records.lock();
+        if self.records.active_records.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let needs_write = {
+            let g = self.records.read();
+            g.contains_key(&exiting_pid)
+                || g.values().any(|r| r.tracer_pid == Some(exiting_pid))
+        };
+        if !needs_write {
+            return;
+        }
+        let mut g = self.records.write();
         g.remove(&exiting_pid);
         for rec in g.values_mut() {
             if rec.tracer_pid == Some(exiting_pid) {
@@ -180,9 +276,12 @@ impl MachExceptionPtraceSubsystem {
         if signo == 0 || signo == SIGKILL {
             return;
         }
+        if self.records.active_records.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let has_sigexc = self
             .records
-            .lock()
+            .read()
             .get(&target_pid)
             .map(|r| (r.p_flags & P_SIGEXC) != 0)
             .unwrap_or(false);
@@ -213,9 +312,27 @@ impl MachExceptionPtraceSubsystem {
         if (options & WUNTRACED_DARWIN) == 0 {
             return None;
         }
-        let mut matched: Option<(u32, i32)> = None;
-        {
-            let mut g = self.records.lock();
+        if self.records.active_traced_stops.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let matched_peek = {
+            let g = self.records.read();
+            g.iter()
+                .find(|(&tpid, rec)| {
+                    rec.tracer_pid == Some(caller_pid)
+                        && (req_pid <= 0 || tpid == (req_pid as u32))
+                        && rec.pending_stop_wstatus.is_some()
+                })
+                .map(|(&tpid, rec)| (tpid, rec.pending_stop_wstatus.unwrap()))
+        };
+        let Some((peek_tpid, peek_ws)) = matched_peek else {
+            return None;
+        };
+        let matched = if peek_only {
+            Some((peek_tpid, peek_ws))
+        } else {
+            let mut g = self.records.write();
+            let mut found = None;
             for (&tpid, rec) in g.iter_mut() {
                 if rec.tracer_pid != Some(caller_pid) {
                     continue;
@@ -223,15 +340,13 @@ impl MachExceptionPtraceSubsystem {
                 if req_pid > 0 && tpid != (req_pid as u32) {
                     continue;
                 }
-                if let Some(ws) = rec.pending_stop_wstatus {
-                    if !peek_only {
-                        rec.pending_stop_wstatus = None;
-                    }
-                    matched = Some((tpid, ws));
+                if let Some(ws) = rec.pending_stop_wstatus.take() {
+                    found = Some((tpid, ws));
                     break;
                 }
             }
-        }
+            found
+        };
         let (tpid, wstatus) = matched?;
         let (pgid, uid) = {
             let pg = vfs.proc_signals.lock();
@@ -249,9 +364,12 @@ impl MachExceptionPtraceSubsystem {
     }
 
     pub fn has_live_tracee_for_tracer(&self, vfs: &RamFs, tracer_pid: u32, req_pid: i32) -> bool {
+        if self.records.active_records.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let tracees: alloc::vec::Vec<u32> = self
             .records
-            .lock()
+            .read()
             .iter()
             .filter(|(&tpid, r)| {
                 r.tracer_pid == Some(tracer_pid) && (req_pid <= 0 || tpid == (req_pid as u32))

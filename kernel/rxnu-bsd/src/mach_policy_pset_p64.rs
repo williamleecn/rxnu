@@ -151,12 +151,18 @@ impl MachPolicyPsetSubsystem {
 
     /// Reclaims stored task policy records when `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.policies.active() == 0 {
+            return;
+        }
+        if !self.policies.read().contains_key(&pid) {
+            return;
+        }
         self.policies.write().remove(&pid);
     }
 
     #[inline]
     pub fn active_policies_count(&self) -> usize {
-        self.policies.read().len()
+        self.policies.active()
     }
 
     #[inline]

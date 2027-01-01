@@ -18,7 +18,7 @@ mod content_filter_cfil_p64;
 pub use crate::content_filter_cfil_consts::*;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -111,8 +111,72 @@ impl CfilFilterTable {
 
 /// Kernel-wide Stage M145 (`v28.0.0` GA) Apple `NetworkExtension` `ContentFilter` & `DNSProxy`
 /// socket stream verdict engine (`/dev/cfil`).
+struct CfilFilterTableLock {
+    lock: IrqRwLock<CfilFilterTable>,
+    active_pid_items: AtomicUsize,
+}
+
+impl CfilFilterTableLock {
+    const fn new(inner: CfilFilterTable) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, CfilFilterTable> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CfilFilterTableWriteGuard<'_> {
+        CfilFilterTableWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct CfilFilterTableWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, CfilFilterTable>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for CfilFilterTableWriteGuard<'_> {
+    type Target = CfilFilterTable;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for CfilFilterTableWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for CfilFilterTableWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &CfilFilterTable = &guard;
+            self.active_pid_items
+                .store(inner.filters.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct ContentFilterCfilSubsystem {
-    table: IrqRwLock<CfilFilterTable>,
+    table: CfilFilterTableLock,
     filters_attached: AtomicU64,
     verdicts_applied: AtomicU64,
     verdict_drops: AtomicU64,
@@ -131,7 +195,7 @@ impl ContentFilterCfilSubsystem {
     /// Const-constructible `ContentFilterCfilSubsystem` with empty filter table and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(CfilFilterTable::new()),
+            table: CfilFilterTableLock::new(CfilFilterTable::new()),
             filters_attached: AtomicU64::new(0),
             verdicts_applied: AtomicU64::new(0),
             verdict_drops: AtomicU64::new(0),

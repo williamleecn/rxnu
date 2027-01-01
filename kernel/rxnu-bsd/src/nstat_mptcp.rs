@@ -12,7 +12,7 @@ pub use crate::nstat_mptcp_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
@@ -87,8 +87,72 @@ impl NstatMptcpState {
 /// Kernel-wide Stage M137 (`v26.2.0`) Darwin `PF_SYSTEM` `com.apple.network.statistics`
 /// (`NSTAT` Flow Telemetry), `AF_MULTIPATH` (`PF_MULTIPATH = 39` RFC 8684 `MPTCP` Multi-Subflow
 /// Scheduler & Lossy Subflow Failover), & `gif0..gif3` IP-in-IP Tunnel Subsystem.
+struct NstatMptcpLock {
+    lock: IrqRwLock<NstatMptcpState>,
+    active_pid_items: AtomicUsize,
+}
+
+impl NstatMptcpLock {
+    const fn new(inner: NstatMptcpState) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, NstatMptcpState> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> NstatMptcpWriteGuard<'_> {
+        NstatMptcpWriteGuard {
+            guard: Some(self.lock.write()),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct NstatMptcpWriteGuard<'a> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, NstatMptcpState>>,
+    active_pid_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for NstatMptcpWriteGuard<'_> {
+    type Target = NstatMptcpState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard active")
+    }
+}
+
+impl core::ops::DerefMut for NstatMptcpWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard active")
+    }
+}
+
+impl Drop for NstatMptcpWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let inner: &NstatMptcpState = &guard;
+            self.active_pid_items
+                .store(inner.nstat_sources.len() + inner.mptcp_sessions.len(), Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
 pub struct NstatMptcpSubsystem {
-    state: IrqRwLock<NstatMptcpState>,
+    state: NstatMptcpLock,
     nstat_sources_added: AtomicU64,
     nstat_queries: AtomicU64,
     mptcp_sessions_created: AtomicU64,
@@ -109,7 +173,7 @@ impl NstatMptcpSubsystem {
     /// Const-constructible Darwin `NSTAT` / `AF_MULTIPATH` `MPTCP` / `gif0..gif3` subsystem.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(NstatMptcpState::new()),
+            state: NstatMptcpLock::new(NstatMptcpState::new()),
             nstat_sources_added: AtomicU64::new(0),
             nstat_queries: AtomicU64::new(0),
             mptcp_sessions_created: AtomicU64::new(0),

@@ -10,7 +10,7 @@ pub use crate::mac_exec_v23_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
@@ -31,8 +31,73 @@ fn has_valid_mac_exec_policy_prefix(label: &str) -> bool {
 /// Kernel-wide Stage M120 (`v23.0.0` GA) subsystem managing `#380 __mac_execve` per-process
 /// MAC label transition staging & validation, `#38 crossarch_trap` protocol negotiation,
 /// `#85 swapon` Mach `dynamic_pager` gatekeeping, and `#155 nfssvc` NFS server control hooks.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn staged_labels_len(m: &BTreeMap<u32, String>) -> usize { m.len() }
+
 pub struct MacExecV23Subsystem {
-    staged_labels: IrqRwLock<BTreeMap<u32, String>>,
+    staged_labels: CountedRwLock<BTreeMap<u32, String>>,
     mac_exec_ops: AtomicU64,
     crossarch_calls: AtomicU64,
     swapon_calls: AtomicU64,
@@ -49,7 +114,7 @@ impl MacExecV23Subsystem {
     /// Creates an empty `MacExecV23Subsystem` with zeroed transition tables and telemetry counters.
     pub const fn new() -> Self {
         Self {
-            staged_labels: IrqRwLock::new(BTreeMap::new()),
+            staged_labels: CountedRwLock::new(BTreeMap::new(), staged_labels_len),
             mac_exec_ops: AtomicU64::new(0),
             crossarch_calls: AtomicU64::new(0),
             swapon_calls: AtomicU64::new(0),
@@ -99,6 +164,9 @@ impl MacExecV23Subsystem {
     /// Queries the staged or committed `#380 __mac_execve` MAC policy label for `pid`, if any.
     #[inline]
     pub fn mac_exec_label_for_pid(&self, pid: u32) -> Option<alloc::string::String> {
+        if self.staged_labels.active() == 0 {
+            return None;
+        }
         self.staged_labels.read().get(&pid).cloned()
     }
 
@@ -145,12 +213,18 @@ impl MacExecV23Subsystem {
 
     /// Reclaims per-process `#380 __mac_execve` staged label state upon process termination.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.staged_labels.active() == 0 {
+            return;
+        }
+        if !self.staged_labels.read().contains_key(&pid) {
+            return;
+        }
         self.staged_labels.write().remove(&pid);
     }
 
     #[inline]
     pub fn staged_labels_count(&self) -> usize {
-        self.staged_labels.read().len()
+        self.staged_labels.active()
     }
 
     #[inline]

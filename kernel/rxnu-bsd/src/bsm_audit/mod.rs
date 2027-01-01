@@ -12,9 +12,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use rxnu_hal::arch::SyscallFrame;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KObjectOps, KernelObject};
 
 mod auditon;
@@ -88,10 +88,17 @@ struct BsmEngineState {
 }
 
 pub struct BsmAuditKauthSubsystem {
-    audit: IrqSpinLock<BsmEngineState>,
+    audit: IrqRwLock<BsmEngineState>,
+    cond_atomic: AtomicI32,
+    policy_atomic: AtomicI32,
+    ctlmode_atomic: AtomicU8,
+    max_bufsz_atomic: AtomicI32,
+    active_sessions: AtomicUsize,
+    active_proc_audits: AtomicUsize,
     next_asid: AtomicI32,
     auditon_ops: AtomicU64,
     session_joins: AtomicU64,
+    total_records_atomic: AtomicU64,
     pub kauth: KauthCredCache,
 }
 
@@ -118,16 +125,18 @@ impl BsmAuditKauthSubsystem {
         sessions.insert(INITIAL_PID1_ASID, init_aia);
         let mut proc_audit = BTreeMap::new();
         proc_audit.insert(1, init_aia);
+        let init_policy = AUDIT_CNT | AUDIT_ARGV;
+        let qctrl = AuditQueueCtrl::default();
 
         Self {
-            audit: IrqSpinLock::new(BsmEngineState {
+            audit: IrqRwLock::new(BsmEngineState {
                 cond: AUC_AUDITING,
-                policy: AUDIT_CNT | AUDIT_ARGV,
+                policy: init_policy,
                 ctlmode: AUDIT_CTLMODE_NORMAL,
                 last_trigger: 0,
                 kmask_success: 0xFFFF_FFFF,
                 kmask_failure: 0xFFFF_FFFF,
-                qctrl: AuditQueueCtrl::default(),
+                qctrl,
                 fstat_filesz: 0,
                 fstat_currsz: 0,
                 host_kaudit: init_aia,
@@ -140,11 +149,33 @@ impl BsmAuditKauthSubsystem {
                 total_bytes: 0,
                 auditctl_calls: 0,
             }),
+            cond_atomic: AtomicI32::new(AUC_AUDITING),
+            policy_atomic: AtomicI32::new(init_policy),
+            ctlmode_atomic: AtomicU8::new(AUDIT_CTLMODE_NORMAL),
+            max_bufsz_atomic: AtomicI32::new(qctrl.bufsz.max(MAXAUDITDATA as i32)),
+            active_sessions: AtomicUsize::new(1),
+            active_proc_audits: AtomicUsize::new(1),
             next_asid: AtomicI32::new(INITIAL_PID1_ASID + 1),
             auditon_ops: AtomicU64::new(0),
             session_joins: AtomicU64::new(0),
+            total_records_atomic: AtomicU64::new(0),
             kauth: KauthCredCache::new(),
         }
+    }
+
+    #[inline]
+    pub fn audit_condition(&self) -> i32 {
+        self.cond_atomic.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_session_count(&self) -> usize {
+        self.active_sessions.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn total_records_count(&self) -> u64 {
+        self.total_records_atomic.load(Ordering::Acquire)
     }
 
     fn alloc_positive_asid(&self) -> i32 {
@@ -179,7 +210,7 @@ impl BsmAuditKauthSubsystem {
     }
 
     fn copy_parent_aia_to_child(&self, parent_pid: u32, child_pid: u32) -> AuditInfoAddr {
-        let mut g = self.audit.lock();
+        let mut g = self.audit.write();
         let mut aia = g
             .proc_audit
             .get(&parent_pid)
@@ -191,8 +222,11 @@ impl BsmAuditKauthSubsystem {
         if aia.at_type != AU_IPV6 {
             aia.at_type = AU_IPV4;
         }
-        g.sessions.entry(aia.ai_asid).or_insert(aia);
+        if g.sessions.insert(aia.ai_asid, aia).is_none() {
+            self.active_sessions.store(g.sessions.len(), Ordering::Release);
+        }
         g.proc_audit.insert(child_pid, aia);
+        self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
         aia
     }
 
@@ -212,7 +246,7 @@ impl BsmAuditKauthSubsystem {
             return Ok(self.proc_aia(proc.pid).ai_asid);
         };
         let sess_aia = {
-            let mut g = self.audit.lock();
+            let mut g = self.audit.write();
             let s = g
                 .sessions
                 .get(&target_asid)
@@ -220,6 +254,8 @@ impl BsmAuditKauthSubsystem {
                 .unwrap_or_else(|| AuditInfoAddr::initial_for_asid(target_asid));
             g.sessions.insert(target_asid, s);
             g.proc_audit.insert(proc.pid, s);
+            self.active_sessions.store(g.sessions.len(), Ordering::Release);
+            self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
             s
         };
         proc.task
@@ -232,7 +268,12 @@ impl BsmAuditKauthSubsystem {
         if pid <= 1 {
             return;
         }
-        self.audit.lock().proc_audit.remove(&pid);
+        if self.active_proc_audits.load(Ordering::Acquire) > 0 {
+            let mut g = self.audit.write();
+            if g.proc_audit.remove(&pid).is_some() {
+                self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
+            }
+        }
         self.kauth.cleanup_for_pid(pid);
     }
 
@@ -252,7 +293,15 @@ impl BsmAuditKauthSubsystem {
     }
 
     fn proc_aia(&self, pid: u32) -> AuditInfoAddr {
-        let mut g = self.audit.lock();
+        {
+            let g = self.audit.read();
+            if let Some(&aia) = g.proc_audit.get(&pid) {
+                if aia.ai_asid > 0 && (aia.at_type == AU_IPV4 || aia.at_type == AU_IPV6) {
+                    return aia;
+                }
+            }
+        }
+        let mut g = self.audit.write();
         let mut aia = *g
             .proc_audit
             .entry(pid)
@@ -266,6 +315,8 @@ impl BsmAuditKauthSubsystem {
             g.proc_audit.insert(pid, aia);
         }
         g.sessions.entry(aia.ai_asid).or_insert(aia);
+        self.active_sessions.store(g.sessions.len(), Ordering::Release);
+        self.active_proc_audits.store(g.proc_audit.len(), Ordering::Release);
         aia
     }
 

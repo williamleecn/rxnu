@@ -20,9 +20,9 @@ pub use crate::mach_service_label_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -112,8 +112,77 @@ fn compute_conn_binding_tag(
 /// Kernel-wide Stage M161 (`v31.1.0`) Darwin Mach Service Port Anti-Spoofing Sandbox Label
 /// (`IKOT_LABELH = 22`, `ipc_service_port_label`) & `MIG 3237` XPC Peer Connection
 /// Authorization subsystem (`/dev/machlabel`).
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct MachServiceLabelSubsystem {
-    state: IrqRwLock<MachServiceLabelState>,
+    state: ActiveTrackedRwLock<MachServiceLabelState>,
     service_labels_created: AtomicU64,
     connections_derived: AtomicU64,
     connections_verified: AtomicU64,
@@ -132,7 +201,7 @@ impl MachServiceLabelSubsystem {
     /// `IKOT_LABELH` service label table, empty derived connection table, and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachServiceLabelState::new()),
+            state: ActiveTrackedRwLock::new(MachServiceLabelState::new(), |st| st.service_labels.len() + st.connections.len()),
             service_labels_created: AtomicU64::new(0),
             connections_derived: AtomicU64::new(0),
             connections_verified: AtomicU64::new(0),

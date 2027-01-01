@@ -18,7 +18,8 @@ pub use crate::mach_port_backpressure_consts::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use rxnu_hal::sync::IrqRwLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -232,8 +233,80 @@ impl MachPortBackpressureState {
 /// Kernel-wide Stage M201 (`v39.1.0`) Darwin 24.2 Mach `MACH_PORT_QLIMIT_MAX`
 /// Per-Sender Token-Bucket Backpressure, Full-Queue Turnstile QoS Priority Wait
 /// Queue & Starvation Guard (`/dev/machqlim`).
+
+struct ActiveTrackedLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active_pid_items
+            .store((self.count_fn)(&self.guard), Ordering::Release);
+    }
+}
+
+impl<T> ActiveTrackedLock<T> {
+    #[inline]
+    const fn new(inner: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: self.inner.write(),
+            active_pid_items: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
+#[inline]
+fn count_active_pid_items(st: &MachPortBackpressureState) -> usize {
+    st.ports.len()
+}
+
 pub struct MachPortBackpressureSubsystem {
-    state: IrqRwLock<MachPortBackpressureState>,
+    state: ActiveTrackedLock<MachPortBackpressureState>,
 }
 
 impl Default for MachPortBackpressureSubsystem {
@@ -247,7 +320,7 @@ impl MachPortBackpressureSubsystem {
     /// Const-constructible `MachPortBackpressureSubsystem` initialized with an empty port table.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachPortBackpressureState::new()),
+            state: ActiveTrackedLock::new(MachPortBackpressureState::new(), count_active_pid_items),
         }
     }
 

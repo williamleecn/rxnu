@@ -104,7 +104,7 @@ impl MachVoucherRecipeState {
 /// Kernel-wide Stage M181 (`v35.1.0`) Darwin 24.2 Mach `ipc_voucher_attr_control` Multi-Recipe
 /// Attribute Manager & `Trap #70/#72` Content-Addressed Deduplication Cache (`/dev/machvoucher`).
 pub struct MachVoucherRecipeSubsystem {
-    state: IrqRwLock<MachVoucherRecipeState>,
+    state: ActivePidRwLock<MachVoucherRecipeState>,
 }
 
 impl Default for MachVoucherRecipeSubsystem {
@@ -119,7 +119,7 @@ impl MachVoucherRecipeSubsystem {
     /// voucher cache (`voucher_id >= 1`) and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachVoucherRecipeState::new()),
+            state: ActivePidRwLock::new(MachVoucherRecipeState::new()),
         }
     }
 
@@ -365,5 +365,78 @@ impl MachVoucherRecipeSubsystem {
         req.out_user_data_tag = tuple.user_data_tag;
         arg_buf[..MACH_VOUCHER_EXTRACT_WIRE_LEN].copy_from_slice(&req.encode());
         Ok(MACH_VOUCHER_EXTRACT_WIRE_LEN)
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for MachVoucherRecipeState {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.vouchers.values().filter(|v| v.pid_refs.keys().any(|&p| p != 0)).count()
     }
 }

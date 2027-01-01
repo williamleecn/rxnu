@@ -99,7 +99,10 @@ impl MachVoucherRecipeSubsystem {
     /// Releases all voucher references held by `pid` and reaps any voucher whose `ref_count` drops
     /// to zero from both the active table and the content-addressed deduplication index.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().vouchers.values().any(|v| v.pid_refs.contains_key(&pid)) {
             return;
         }
         let mut st = self.state.write();

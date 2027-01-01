@@ -110,8 +110,18 @@ impl MachPortNotifySubsystem {
     /// belonging to other PIDs) and removes `dead_name` subscriptions belonging to `pid` across
     /// all surviving ports.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
             return;
+        }
+        {
+            let st = self.state.read();
+            let has_match = st.ports.values().any(|port| {
+                port.owner_pid == pid
+                    || port.dead_name_subs.iter().any(|&(sub_pid, _)| sub_pid == pid)
+            });
+            if !has_match {
+                return;
+            }
         }
         let mut st = self.state.write();
         let mut fired_dead_names: u64 = 0;

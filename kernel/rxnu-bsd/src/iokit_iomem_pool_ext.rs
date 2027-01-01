@@ -111,7 +111,10 @@ impl IoKitIoMemPoolSubsystem {
     /// same-PID and shared cross-PID parents), and then releases root `IOBufferMemoryDescriptor`
     /// buffers owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().descs.iter().any(|d| d.owner_pid == pid) {
             return;
         }
         let mut st = self.state.write();

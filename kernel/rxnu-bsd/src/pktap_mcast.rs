@@ -11,8 +11,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqRwLock;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -57,8 +57,68 @@ impl PktapMcastState {
 
 /// Kernel-wide Stage M157 (`v30.2.0`) Darwin `pktap` (`DLT_PKTAP = 258`) Packet Attribution Tap &
 /// Dual-Stack `IGMPv3` / `MLDv2` Source-Specific Multicast (`SSM`) Filter Engine (`/dev/pktap`).
+struct PktapTrackedRwLock {
+    inner: IrqRwLock<PktapMcastState>,
+    active_items: AtomicUsize,
+}
+
+struct PktapTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, PktapMcastState>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for PktapTrackedRwLockWriteGuard<'_> {
+    type Target = PktapMcastState;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for PktapTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for PktapTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.groups.len(), Ordering::Release);
+    }
+}
+
+impl PktapTrackedRwLock {
+    const fn new(inner: PktapMcastState) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> IrqRwReadGuard<'_, PktapMcastState> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> PktapTrackedRwLockWriteGuard<'_> {
+        PktapTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct PktapMcastSubsystem {
-    state: IrqRwLock<PktapMcastState>,
+    state: PktapTrackedRwLock,
     pktap_frames: AtomicU64,
     pktap_bytes: AtomicU64,
     mcast_reports: AtomicU64,
@@ -77,7 +137,7 @@ impl PktapMcastSubsystem {
     /// Const-constructible Darwin `pktap` (`DLT_PKTAP = 258`) & `IGMPv3` / `MLDv2` `SSM` subsystem.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(PktapMcastState::new()),
+            state: PktapTrackedRwLock::new(PktapMcastState::new()),
             pktap_frames: AtomicU64::new(0),
             pktap_bytes: AtomicU64::new(0),
             mcast_reports: AtomicU64::new(0),

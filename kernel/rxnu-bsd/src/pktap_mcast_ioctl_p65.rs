@@ -78,7 +78,16 @@ impl PktapMcastSubsystem {
 
     /// Crash-safe process exit hook: reaps all `IGMPv3` / `MLDv2` `SSM` memberships owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_count() == 0 {
+            return;
+        }
+        let has_pid = self
+            .state
+            .read()
+            .groups
+            .values()
+            .any(|entry| entry.owner_pid == pid);
+        if !has_pid {
             return;
         }
         let mut st = self.state.write();

@@ -152,7 +152,7 @@ const fn sat_u64_to_u32(val: u64) -> u32 {
 /// Kernel-wide Stage M187 (`v36.2.0`, Phase XXXVIII) Darwin 24.2 / IETF RFC 8985 TCP `RACK-TLP`
 /// Microsecond Time-Based Loss Detection, `PTO` Tail Loss Probe & `DSACK` Reordering Window Engine.
 pub struct NetTcpRackTlpSubsystem {
-    state: IrqRwLock<TcpRackFlowTable>,
+    state: ActivePidRwLock<TcpRackFlowTable>,
     min_pto_us: AtomicU32,
     rack_loss_recoveries: AtomicU64,
     tlp_probes_sent: AtomicU64,
@@ -171,7 +171,7 @@ impl NetTcpRackTlpSubsystem {
     /// Const-constructible Darwin 24.2 / RFC 8985 TCP `RACK-TLP` subsystem.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(TcpRackFlowTable::new()),
+            state: ActivePidRwLock::new(TcpRackFlowTable::new()),
             min_pto_us: AtomicU32::new(TRACK_DEFAULT_MIN_PTO_US),
             rack_loss_recoveries: AtomicU64::new(0),
             tlp_probes_sent: AtomicU64::new(0),
@@ -309,5 +309,78 @@ impl NetTcpRackTlpSubsystem {
             sat_u64_to_u32(rec_total),
             sat_u64_to_u32(dsack_total),
         ))
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for TcpRackFlowTable {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.active && s.owner_pid != 0).count()
     }
 }

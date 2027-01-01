@@ -112,6 +112,22 @@ impl AtmBankVoucherSubsystem {
     /// Reclaims all `ATM` activities, `Bank` vouchers, active importance boosts, and per-originator
     /// ledger entries owned by `pid` on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.inner.active_pid_items() == 0 {
+            return;
+        }
+        {
+            let guard = self.inner.read();
+            let has_owned = guard.activities.values().any(|rec| rec.owner_pid == pid)
+                || guard
+                    .vouchers
+                    .values()
+                    .any(|rec| rec.tuple.originator_pid == pid || rec.tuple.proximate_pid == pid)
+                || guard.daemon_boost_counts.contains_key(&pid)
+                || guard.originator_billed_ns.contains_key(&pid);
+            if !has_owned {
+                return;
+            }
+        }
         let mut guard = self.inner.write();
         guard.activities.retain(|_, rec| rec.owner_pid != pid);
         guard

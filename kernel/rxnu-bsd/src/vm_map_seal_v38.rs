@@ -22,9 +22,9 @@ mod vm_map_seal_v38_p63;
 pub use crate::vm_map_seal_v38_consts::*;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -99,8 +99,80 @@ impl VmMapSealTable {
 /// Kernel-wide Stage M195 (`v38.0.0` Major GA) Darwin 24.2 `VM_FLAGS_PERMANENT` /
 /// `mach_vm_protect` Irreversible VMA Permission Seal & `PPL`-Style Downgrade-Only
 /// Guard (`/dev/vmmapseal`).
+
+struct ActiveTrackedLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active_pid_items
+            .store((self.count_fn)(&self.guard), Ordering::Release);
+    }
+}
+
+impl<T> ActiveTrackedLock<T> {
+    #[inline]
+    const fn new(inner: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: self.inner.write(),
+            active_pid_items: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
+#[inline]
+fn count_active_pid_items(tbl: &VmMapSealTable) -> usize {
+    tbl.sealed_regions.len()
+}
+
 pub struct VmMapSealV38Subsystem {
-    table: IrqRwLock<VmMapSealTable>,
+    table: ActiveTrackedLock<VmMapSealTable>,
     seals_applied: AtomicU64,
     valid_narrowings: AtomicU64,
     vma_seal_guard_traps: AtomicU64,
@@ -118,7 +190,7 @@ impl VmMapSealV38Subsystem {
     /// empty sealed VMA region table, and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(VmMapSealTable::new()),
+            table: ActiveTrackedLock::new(VmMapSealTable::new(), count_active_pid_items),
             seals_applied: AtomicU64::new(0),
             valid_narrowings: AtomicU64::new(0),
             vma_seal_guard_traps: AtomicU64::new(0),

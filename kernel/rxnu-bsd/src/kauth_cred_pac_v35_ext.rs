@@ -103,7 +103,10 @@ impl KauthCredPacV35Subsystem {
 
     /// Reaps any read-only `ucred` integrity anchor belonging to exiting process `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self.table.read().anchors.iter().any(|s| s.pid == pid) {
             return;
         }
         let mut tbl = self.table.write();

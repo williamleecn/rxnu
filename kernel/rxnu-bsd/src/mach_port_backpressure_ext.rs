@@ -223,7 +223,13 @@ impl MachPortBackpressureSubsystem {
     /// Reaps all active ports owned by `pid` and purges any parked Turnstile waiters belonging
     /// to `pid` on surviving ports, recomputing their Turnstile `inherited_qos`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        let has_pid = self.state.read().ports.values().any(|port| {
+            port.owner_pid == pid || port.waiters.iter().any(|w| w.sender_pid == pid)
+        });
+        if !has_pid {
             return;
         }
         let mut st = self.state.write();

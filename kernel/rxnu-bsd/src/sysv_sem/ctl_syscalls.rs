@@ -131,6 +131,12 @@ impl SysvSemSubsystem {
 
     /// Atomically rolls back all accumulated `SEM_UNDO` `semadj` entries for exiting `pid`.
     pub fn on_process_exit(&self, pid: u32) -> usize {
+        if self.inner.active_undo_pids() == 0 {
+            return 0;
+        }
+        if !self.inner.read().proc_undos.contains_key(&pid) {
+            return 0;
+        }
         let mut g = self.inner.write();
         let Some(entries) = g.proc_undos.remove(&pid) else {
             return 0;

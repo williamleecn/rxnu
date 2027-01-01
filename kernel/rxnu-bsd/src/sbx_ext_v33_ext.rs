@@ -104,7 +104,12 @@ impl SbxExtV33Subsystem {
 
     /// Reaps all active `Sandbox Extension` leases where `pid` is the issuer, target, or consumer.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self.table.read().leases.iter().any(|slot| {
+            slot.issuer_pid == pid || slot.target_pid == pid || slot.consumer_pid == Some(pid)
+        }) {
             return;
         }
         let mut tbl = self.table.write();

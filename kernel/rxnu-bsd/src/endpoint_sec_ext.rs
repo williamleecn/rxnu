@@ -38,7 +38,11 @@ impl EndpointSecSubsystem {
         self.es_auth_evals.fetch_add(1, Ordering::Relaxed);
 
         let cache_key = (event_type, String::from(target_path));
-        let cached_opt = self.auth_cache.read().get(&cache_key).copied();
+        let cached_opt = if self.auth_cache_count.load(Ordering::Acquire) == 0 {
+            None
+        } else {
+            self.auth_cache.read().get(&cache_key).copied()
+        };
 
         let (auth_result, cached_hit) = if let Some(res) = cached_opt {
             self.es_cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -72,6 +76,7 @@ impl EndpointSecSubsystem {
                     cache.clear();
                 }
                 cache.insert(cache_key, res);
+                self.auth_cache_count.store(cache.len(), Ordering::Release);
             }
             (res, 0u32)
         };
@@ -187,9 +192,11 @@ impl EndpointSecSubsystem {
                 if arg_va == 0 {
                     return Err(Errno::Efault);
                 }
-                let ev = self.es_events.lock().pop_front().ok_or(Errno::Eagain)?;
+                let ev = self.pop_event().ok_or(Errno::Eagain)?;
                 if let Err(kr) = proc.task.vm.lock().write_user_bytes(arg_va, &ev.encode()) {
-                    self.es_events.lock().push_front(ev);
+                    let mut ring = self.es_events.write();
+                    ring.push_front(ev);
+                    self.es_event_count.store(ring.len(), Ordering::Release);
                     return Err(Errno::from_kern_return(kr));
                 }
                 Ok(0)

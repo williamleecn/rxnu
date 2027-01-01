@@ -58,6 +58,12 @@ impl VmPressureInheritSubsystem {
 
     /// Unwires all `#324 mlockall` pages held by `pid` and returns the released page count.
     pub fn munlockall_raw(&self, pid: u32) -> Result<u64, Errno> {
+        if self.mlock_table.active_count() == 0 {
+            return Ok(0);
+        }
+        if !self.mlock_table.read().contains_key(&pid) {
+            return Ok(0);
+        }
         let mut table = self.mlock_table.write();
         let released = table
             .remove(&pid)
@@ -71,7 +77,7 @@ impl VmPressureInheritSubsystem {
 
     /// Cleans up per-process `InheritRegion` entries and releases any wired `mlockall` pages on exit.
     pub fn on_process_exit(&self, pid: u32) {
-        {
+        if self.regions.active_count() > 0 && self.regions.read().contains_key(&pid) {
             let mut map = self.regions.write();
             if let Some(removed) = map.remove(&pid) {
                 let removed_none = removed
@@ -207,7 +213,7 @@ impl VmPressureInheritSubsystem {
             self.monitor_calls.load(Ordering::Relaxed),
             self.minherit_calls.load(Ordering::Relaxed),
             self.inherit_none_regions.load(Ordering::Acquire),
-            self.mlock_table.read().len(),
+            self.mlock_table.active_count(),
             self.wired_pages.load(Ordering::Acquire),
         )
     }
@@ -255,7 +261,7 @@ impl VmPressureInheritSubsystem {
 
     #[inline]
     pub fn mlockall_procs_count(&self) -> usize {
-        self.mlock_table.read().len()
+        self.mlock_table.active_count()
     }
 
     #[inline]
@@ -265,6 +271,9 @@ impl VmPressureInheritSubsystem {
 
     #[inline]
     pub fn lookup_mlockall_entry(&self, pid: u32) -> Option<MlockProcEntry> {
+        if self.mlock_table.active_count() == 0 {
+            return None;
+        }
         self.mlock_table.read().get(&pid).copied()
     }
 }

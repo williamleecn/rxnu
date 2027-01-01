@@ -135,8 +135,16 @@ impl PacThreadStateV37Subsystem {
 
     /// Reaps all active sealed thread-state frames and consumed-sigframe tombstones owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
             return;
+        }
+        {
+            let tbl = self.table.read();
+            if !tbl.active_frames.iter().any(|r| r.owner_pid == pid)
+                && !tbl.consumed_ring.iter().any(|r| r.owner_pid == pid)
+            {
+                return;
+            }
         }
         let mut tbl = self.table.write();
         tbl.active_frames.retain(|rec| rec.owner_pid != pid);

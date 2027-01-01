@@ -101,7 +101,10 @@ impl AddrpermCfiV34Subsystem {
 
     /// Reaps all active signed control-flow frames owned by exiting process `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self.table.read().frames.iter().any(|slot| slot.pid == pid) {
             return;
         }
         let mut tbl = self.table.write();

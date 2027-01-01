@@ -11,7 +11,7 @@ mod iosurface_mig_p64;
 pub use crate::iosurface_mig_consts::*;
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
@@ -62,8 +62,73 @@ impl IosurfaceTable {
 /// Kernel-wide Darwin IOKit `IOUserClient` (`MIG 2862..2875`) & `IOSurfaceRootUserClient`
 /// Shared Surface Lock / Mutation `seed` / 4-State Purgeable Aperture Engine backed by an
 /// `IrqRwLock` surface registry and atomic `sysctl [1, 207]` telemetry counters.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn iosurface_table_len(t: &IosurfaceTable) -> usize { t.surfaces.len() }
+
 pub struct IosurfaceMigSubsystem {
-    table: IrqRwLock<IosurfaceTable>,
+    table: CountedRwLock<IosurfaceTable>,
     create_ops: AtomicU64,
     lookup_ops: AtomicU64,
     lock_ops: AtomicU64,
@@ -83,7 +148,7 @@ impl IosurfaceMigSubsystem {
     /// Const-constructible `IosurfaceMigSubsystem` with zero boot-time heap allocation.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(IosurfaceTable::new()),
+            table: CountedRwLock::new(IosurfaceTable::new(), iosurface_table_len),
             create_ops: AtomicU64::new(0),
             lookup_ops: AtomicU64::new(0),
             lock_ops: AtomicU64::new(0),
@@ -102,6 +167,9 @@ impl IosurfaceMigSubsystem {
 
     /// Read-only snapshot of `surface_id` without modifying `ref_count` or operation counters.
     pub fn inspect_surface(&self, surface_id: u32) -> Option<IoSurfaceDescriptor> {
+        if self.table.active() == 0 {
+            return None;
+        }
         self.table
             .read()
             .surfaces

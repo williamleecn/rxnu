@@ -113,6 +113,18 @@ impl IosurfaceMigSubsystem {
     /// Detaches exiting process `pid` from all shared `IOSurface` allocations, destroying any
     /// surface whose `ref_count` drops to `0`.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.table.active() == 0 {
+            return;
+        }
+        let has_any = self
+            .table
+            .read()
+            .surfaces
+            .values()
+            .any(|rec| rec.attached_pids.contains(&pid));
+        if !has_any {
+            return;
+        }
         let mut tbl = self.table.write();
         let mut to_remove = Vec::new();
         for (&surface_id, rec) in tbl.surfaces.iter_mut() {
@@ -130,7 +142,7 @@ impl IosurfaceMigSubsystem {
 
     #[inline]
     pub fn active_surfaces_count(&self) -> usize {
-        self.table.read().surfaces.len()
+        self.table.active()
     }
 
     #[inline]

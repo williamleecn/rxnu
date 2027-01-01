@@ -212,7 +212,7 @@ impl MachSyncIpcLinkState {
 /// Kernel-wide Stage M186 (`v36.1.0`) Darwin 24.2 Mach `TH_OPT_IPC_HANDOFF` Cycle-Safe
 /// Synchronous IPC Chain & `thread_handoff_try` Direct Context Handoff (`/dev/machsynclink`).
 pub struct MachSyncIpcLinkSubsystem {
-    state: IrqRwLock<MachSyncIpcLinkState>,
+    state: ActivePidRwLock<MachSyncIpcLinkState>,
 }
 
 impl Default for MachSyncIpcLinkSubsystem {
@@ -227,7 +227,7 @@ impl MachSyncIpcLinkSubsystem {
     /// empty 64-entry `SEND_ONCE` tombstone ring, and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachSyncIpcLinkState::new()),
+            state: ActivePidRwLock::new(MachSyncIpcLinkState::new()),
         }
     }
 
@@ -250,5 +250,78 @@ impl MachSyncIpcLinkSubsystem {
             MSYNC_IOC_DIRECT_HANDOFF => self.handle_ioc_direct_handoff(arg_buf),
             _ => Err(Errno::Enotty),
         }
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for MachSyncIpcLinkState {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.edges.values().filter(|e| e.owner_pid != 0).count()
     }
 }

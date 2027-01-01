@@ -10,7 +10,7 @@ mod mach_vm_purgable_p63;
 pub use crate::mach_vm_purgable_consts::*;
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
@@ -47,8 +47,73 @@ impl PurgableRegionEntry {
 /// Kernel-wide Darwin Mach VM `4800` Extended Subsystem & Stateful 4-State `Trap #11`
 /// (`_kernelrpc_mach_vm_purgable_control_trap` / `MIG 4818 mach_vm_purgable_control`)
 /// Purgeable Memory Engine backed by `IrqRwLock` region tables and atomic `sysctl [1, 202]` counters.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn regions_len(m: &BTreeMap<(u32, u64), PurgableRegionEntry>) -> usize { m.len() }
+
 pub struct MachVmPurgableSubsystem {
-    regions: IrqRwLock<BTreeMap<(u32, u64), PurgableRegionEntry>>,
+    regions: CountedRwLock<BTreeMap<(u32, u64), PurgableRegionEntry>>,
     purgable_calls: AtomicU64,
     purge_all_ops: AtomicU64,
     purged_pages_total: AtomicU64,
@@ -67,7 +132,7 @@ impl MachVmPurgableSubsystem {
     /// Constructs an empty `MachVmPurgableSubsystem` with all gauges and atomic counters at `0`.
     pub const fn new() -> Self {
         Self {
-            regions: IrqRwLock::new(BTreeMap::new()),
+            regions: CountedRwLock::new(BTreeMap::new(), regions_len),
             purgable_calls: AtomicU64::new(0),
             purge_all_ops: AtomicU64::new(0),
             purged_pages_total: AtomicU64::new(0),
@@ -130,6 +195,9 @@ impl MachVmPurgableSubsystem {
     /// Queries the stored full `vm_purgable_t` state for `(pid, address)` without incrementing
     /// syscall counters (`VM_PURGABLE_NONVOLATILE` if not yet tracked).
     pub fn lookup_region_state(&self, pid: u32, address: u64) -> i32 {
+        if self.regions.active() == 0 {
+            return VM_PURGABLE_NONVOLATILE;
+        }
         let page_va = address & !MACH_VM_PAGE_MASK;
         self.regions
             .read()
@@ -155,11 +223,14 @@ impl MachVmPurgableSubsystem {
                 if page_va == 0 {
                     return Err(KernReturn::InvalidAddress);
                 }
-                let cur_state = self
-                    .regions
-                    .read()
-                    .get(&(pid, page_va))
-                    .map_or(VM_PURGABLE_NONVOLATILE, |entry| entry.state);
+                let cur_state = if self.regions.active() == 0 {
+                    VM_PURGABLE_NONVOLATILE
+                } else {
+                    self.regions
+                        .read()
+                        .get(&(pid, page_va))
+                        .map_or(VM_PURGABLE_NONVOLATILE, |entry| entry.state)
+                };
                 self.purgable_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(cur_state)
             }
@@ -231,7 +302,7 @@ impl MachVmPurgableSubsystem {
                     return Err(KernReturn::NoAccess);
                 }
                 let mut purged_pages = 0u64;
-                {
+                if self.regions.active() > 0 {
                     let mut table = self.regions.write();
                     for entry in table.values_mut() {
                         if entry.base_state() == VM_PURGABLE_VOLATILE {
@@ -255,6 +326,9 @@ impl MachVmPurgableSubsystem {
     /// Computes the 8-group (`VM_VOLATILE_GROUP_0..7`) FIFO/LIFO volatile page ledger for `pid`.
     pub fn group_ledger_for_pid(&self, pid: u32) -> PurgableGroupLedger {
         let mut ledger = PurgableGroupLedger::new();
+        if self.regions.active() == 0 {
+            return ledger;
+        }
         let table = self.regions.read();
         for (&(entry_pid, _), entry) in table.range((pid, 0)..=(pid, u64::MAX)) {
             if entry_pid == pid && entry.base_state() == VM_PURGABLE_VOLATILE {
@@ -273,6 +347,9 @@ impl MachVmPurgableSubsystem {
     /// summed across all active processes.
     pub fn global_group_ledger(&self) -> PurgableGroupLedger {
         let mut ledger = PurgableGroupLedger::new();
+        if self.regions.active() == 0 {
+            return ledger;
+        }
         let table = self.regions.read();
         for entry in table.values() {
             if entry.base_state() == VM_PURGABLE_VOLATILE {

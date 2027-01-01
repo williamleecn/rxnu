@@ -164,7 +164,7 @@ impl IoKitIoMemPoolState {
 /// `IOSubMemoryDescriptor` Zero-Copy Shared DMA Pool, Read-Only Sub-Slice Guard &
 /// `IODMACommand` 64-Bit Segment Auditor (`/dev/iomempool`).
 pub struct IoKitIoMemPoolSubsystem {
-    state: IrqRwLock<IoKitIoMemPoolState>,
+    state: ActivePidRwLock<IoKitIoMemPoolState>,
     unpriv_denials: AtomicU64,
 }
 
@@ -179,7 +179,7 @@ impl IoKitIoMemPoolSubsystem {
     /// Const-constructible `IoKitIoMemPoolSubsystem` with an empty 64-slot zero-copy DMA pool.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(IoKitIoMemPoolState::new()),
+            state: ActivePidRwLock::new(IoKitIoMemPoolState::new()),
             unpriv_denials: AtomicU64::new(0),
         }
     }
@@ -344,5 +344,78 @@ impl IoKitIoMemPoolSubsystem {
         req.out_active_descs = st.descs.len() as u32;
         req.out_iova_base = iova_base;
         Ok(())
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for IoKitIoMemPoolState {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.descs.iter().filter(|d| d.owner_pid != 0).count()
     }
 }

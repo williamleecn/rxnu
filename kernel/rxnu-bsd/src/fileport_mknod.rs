@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
@@ -77,8 +77,73 @@ impl KObjectOps for TrackedFileportKObject {
 /// Kernel-wide Stage M116 (`v22.1.0`) Darwin Mach `fileport` Handle Bridge
 /// (`#430 fileport_makeport`, `#431 fileport_makefd`) & Classic Special Node Subsystem
 /// (`#14 mknod`, `#132 mkfifo` on `RamFs`) with `sysctl [1, 197]` telemetry.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn tracked_ports_len(v: &Vec<(u32, u32)>) -> usize { v.len() }
+
 pub struct FileportMknodSubsystem {
-    tracked_ports: IrqRwLock<Vec<(u32, u32)>>,
+    tracked_ports: CountedRwLock<Vec<(u32, u32)>>,
     special_nodes: IrqRwLock<BTreeMap<String, (u16, u32)>>,
     makeport_calls: AtomicU64,
     makefd_calls: AtomicU64,
@@ -96,7 +161,7 @@ impl FileportMknodSubsystem {
     /// Creates an empty `FileportMknodSubsystem` with zeroed trackers and telemetry counters.
     pub const fn new() -> Self {
         Self {
-            tracked_ports: IrqRwLock::new(Vec::new()),
+            tracked_ports: CountedRwLock::new(Vec::new(), tracked_ports_len),
             special_nodes: IrqRwLock::new(BTreeMap::new()),
             makeport_calls: AtomicU64::new(0),
             makefd_calls: AtomicU64::new(0),
@@ -119,6 +184,17 @@ impl FileportMknodSubsystem {
 
     #[inline]
     fn remove_tracked_fileport(&self, pid: u32, port_raw: u32) {
+        if self.tracked_ports.active() == 0 {
+            return;
+        }
+        if !self
+            .tracked_ports
+            .read()
+            .iter()
+            .any(|&(p, pr)| p == pid && pr == port_raw)
+        {
+            return;
+        }
         self.tracked_ports
             .write()
             .retain(|&(p, pr)| !(p == pid && pr == port_raw));
@@ -291,6 +367,17 @@ impl FileportMknodSubsystem {
 
     /// Reclaims tracked `(pid, port_name)` fileport records when `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.tracked_ports.active() == 0 {
+            return;
+        }
+        if !self
+            .tracked_ports
+            .read()
+            .iter()
+            .any(|&(owner_pid, _)| owner_pid == pid)
+        {
+            return;
+        }
         self.tracked_ports
             .write()
             .retain(|&(owner_pid, _)| owner_pid != pid);
@@ -298,7 +385,7 @@ impl FileportMknodSubsystem {
 
     #[inline]
     pub fn active_fileports_count(&self) -> usize {
-        self.tracked_ports.read().len()
+        self.tracked_ports.active()
     }
 
     #[inline]

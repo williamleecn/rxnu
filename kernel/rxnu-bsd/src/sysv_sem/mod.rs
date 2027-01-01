@@ -11,9 +11,10 @@ mod ctl_syscalls;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_hal::time::monotonic_ns;
 
 use crate::errno::Errno;
@@ -93,8 +94,69 @@ impl SysvSemTable {
 
 /// Kernel-wide Darwin System V Semaphore Sets (`#251`, `#254..#256`) & Per-Process `SEM_UNDO`
 /// Exit Rollback Subsystem (`xnu/bsd/kern/sysv_sem.c`).
+struct TrackedSysvSemLock {
+    lock: IrqRwLock<SysvSemTable>,
+    active_undo_pids: AtomicUsize,
+}
+
+struct TrackedSysvSemWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, SysvSemTable>,
+    active_undo_pids: &'a AtomicUsize,
+}
+
+impl Deref for TrackedSysvSemWriteGuard<'_> {
+    type Target = SysvSemTable;
+    #[inline]
+    fn deref(&self) -> &SysvSemTable {
+        &self.guard
+    }
+}
+
+impl DerefMut for TrackedSysvSemWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut SysvSemTable {
+        &mut self.guard
+    }
+}
+
+impl Drop for TrackedSysvSemWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.active_undo_pids
+            .store(self.guard.proc_undos.len(), Ordering::Release);
+    }
+}
+
+impl TrackedSysvSemLock {
+    const fn new(table: SysvSemTable) -> Self {
+        Self {
+            lock: IrqRwLock::new(table),
+            active_undo_pids: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_undo_pids(&self) -> usize {
+        self.active_undo_pids.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, SysvSemTable> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedSysvSemWriteGuard<'_> {
+        TrackedSysvSemWriteGuard {
+            guard: self.lock.write(),
+            active_undo_pids: &self.active_undo_pids,
+        }
+    }
+}
+
+/// Kernel-wide Darwin System V Semaphore Sets (`#251`, `#254..#256`) & Per-Process `SEM_UNDO`
+/// Exit Rollback Subsystem (`xnu/bsd/kern/sysv_sem.c`).
 pub struct SysvSemSubsystem {
-    inner: IrqRwLock<SysvSemTable>,
+    inner: TrackedSysvSemLock,
     semget_calls: AtomicU64,
     semop_calls: AtomicU64,
     semctl_calls: AtomicU64,
@@ -112,7 +174,7 @@ impl SysvSemSubsystem {
     /// Creates an empty `SysvSemSubsystem` with monotonic `semid >= 100` and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            inner: IrqRwLock::new(SysvSemTable {
+            inner: TrackedSysvSemLock::new(SysvSemTable {
                 next_semid: SYSV_SEMID_BASE,
                 next_seq: 1,
                 sets: BTreeMap::new(),

@@ -9,10 +9,11 @@ pub use crate::pid_freeze_uexc_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -40,9 +41,69 @@ struct PidFreezeEntry {
 
 /// Kernel-wide Stage M105 (`v20.0.0` GA) subsystem managing `#519 register_uexc_handler`
 /// canonical trampoline registrations and `#433..#436` App-Nap process freeze lifecycle state.
+struct TrackedPidMap<V> {
+    lock: IrqRwLock<BTreeMap<u32, V>>,
+    active_pids: AtomicUsize,
+}
+
+struct TrackedPidMapWriteGuard<'a, V> {
+    guard: IrqRwWriteGuard<'a, BTreeMap<u32, V>>,
+    active_pids: &'a AtomicUsize,
+}
+
+impl<V> Deref for TrackedPidMapWriteGuard<'_, V> {
+    type Target = BTreeMap<u32, V>;
+    #[inline]
+    fn deref(&self) -> &BTreeMap<u32, V> {
+        &self.guard
+    }
+}
+
+impl<V> DerefMut for TrackedPidMapWriteGuard<'_, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BTreeMap<u32, V> {
+        &mut self.guard
+    }
+}
+
+impl<V> Drop for TrackedPidMapWriteGuard<'_, V> {
+    fn drop(&mut self) {
+        self.active_pids.store(self.guard.len(), Ordering::Release);
+    }
+}
+
+impl<V> TrackedPidMap<V> {
+    const fn new() -> Self {
+        Self {
+            lock: IrqRwLock::new(BTreeMap::new()),
+            active_pids: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_pids.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<u32, V>> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedPidMapWriteGuard<'_, V> {
+        TrackedPidMapWriteGuard {
+            guard: self.lock.write(),
+            active_pids: &self.active_pids,
+        }
+    }
+}
+
+/// Kernel-wide Stage M105 (`v20.0.0` GA) subsystem managing `#519 register_uexc_handler`
+/// canonical trampoline registrations and `#433..#436` App-Nap process freeze lifecycle state.
 pub struct PidFreezeUexcSubsystem {
-    uexc_handlers: IrqRwLock<BTreeMap<u32, UexcRegistration>>,
-    freeze_table: IrqRwLock<BTreeMap<u32, PidFreezeEntry>>,
+    uexc_handlers: TrackedPidMap<UexcRegistration>,
+    freeze_table: TrackedPidMap<PidFreezeEntry>,
     suspend_ops: AtomicU64,
     resume_ops: AtomicU64,
     hibernate_ops: AtomicU64,
@@ -60,8 +121,8 @@ impl PidFreezeUexcSubsystem {
     /// Creates an empty `PidFreezeUexcSubsystem` with zeroed App-Nap freeze and `uexc` counters.
     pub const fn new() -> Self {
         Self {
-            uexc_handlers: IrqRwLock::new(BTreeMap::new()),
-            freeze_table: IrqRwLock::new(BTreeMap::new()),
+            uexc_handlers: TrackedPidMap::new(),
+            freeze_table: TrackedPidMap::new(),
             suspend_ops: AtomicU64::new(0),
             resume_ops: AtomicU64::new(0),
             hibernate_ops: AtomicU64::new(0),
@@ -104,6 +165,9 @@ impl PidFreezeUexcSubsystem {
 
     /// Queries the currently registered `#519` user exception trampoline for `pid`, if active.
     pub fn query_uexc(&self, pid: u32) -> Option<UexcRegistration> {
+        if self.uexc_handlers.active_count() == 0 {
+            return None;
+        }
         self.uexc_handlers.read().get(&pid).copied()
     }
 
@@ -239,6 +303,9 @@ impl PidFreezeUexcSubsystem {
 
     /// Returns `(PidFreezeState, suspend_depth)` for `target_pid` (`(Awake, 0)` when not frozen).
     pub fn query_pid_state(&self, target_pid: u32) -> (PidFreezeState, u32) {
+        if self.freeze_table.active_count() == 0 {
+            return (PidFreezeState::Awake, 0);
+        }
         self.freeze_table
             .read()
             .get(&target_pid)
@@ -248,8 +315,12 @@ impl PidFreezeUexcSubsystem {
 
     /// Releases any registered `#519` user exception trampoline and App-Nap freeze entry when `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
-        let _ = self.uexc_handlers.write().remove(&pid);
-        let _ = self.freeze_table.write().remove(&pid);
+        if self.uexc_handlers.active_count() > 0 && self.uexc_handlers.read().contains_key(&pid) {
+            let _ = self.uexc_handlers.write().remove(&pid);
+        }
+        if self.freeze_table.active_count() > 0 && self.freeze_table.read().contains_key(&pid) {
+            let _ = self.freeze_table.write().remove(&pid);
+        }
     }
 
     /// Handles Darwin BSD syscall `#519 register_uexc_handler(user_addr_t handler_va, user_addr_t stack_va)`.

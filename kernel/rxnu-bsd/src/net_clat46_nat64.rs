@@ -10,9 +10,9 @@ mod net_clat46_nat64_p63;
 
 pub use crate::net_clat46_nat64_consts::*;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 
@@ -100,8 +100,77 @@ impl Clat46IfaceTable {
 
 /// Kernel-wide Stage M167 (`v32.2.0`, Phase XXXIV) Darwin `CLAT46` / `NAT64` Stateless
 /// Dual-Stack IPv4/IPv6 Packet & ICMP Translator Subsystem (`/dev/clat46`).
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct NetClat46Nat64Subsystem {
-    state: IrqRwLock<Clat46IfaceTable>,
+    state: ActiveTrackedRwLock<Clat46IfaceTable>,
     v4_to_v6_pkts: AtomicU64,
     v6_to_v4_pkts: AtomicU64,
     l4s_ect1_preserved: AtomicU64,
@@ -119,7 +188,7 @@ impl NetClat46Nat64Subsystem {
     /// Const-constructible Darwin `CLAT46` / `NAT64` stateless dual-stack packet translator.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(Clat46IfaceTable::new()),
+            state: ActiveTrackedRwLock::new(Clat46IfaceTable::new(), |tbl| tbl.slots.iter().filter(|s| s.active && s.owner_pid != 0).count()),
             v4_to_v6_pkts: AtomicU64::new(0),
             v6_to_v4_pkts: AtomicU64::new(0),
             l4s_ect1_preserved: AtomicU64::new(0),

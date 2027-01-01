@@ -108,7 +108,16 @@ impl IoKitReporterSubsystem {
     /// Crash-safe process exit teardown: removes all `IOService` interest subscriptions owned by
     /// `pid` while keeping kernel `IOReport` hardware telemetry channels intact across exits.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .table
+            .read()
+            .subscriptions
+            .iter()
+            .any(|sub| sub.owner_pid == pid)
+        {
             return;
         }
         self.table

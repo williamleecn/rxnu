@@ -115,7 +115,16 @@ impl VmMapSealV38Subsystem {
 
     /// Reaps all active sealed VMA regions owned by `pid` upon process exit.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self
+            .table
+            .read()
+            .sealed_regions
+            .iter()
+            .any(|rec| rec.owner_pid == pid)
+        {
             return;
         }
         let mut tbl = self.table.write();

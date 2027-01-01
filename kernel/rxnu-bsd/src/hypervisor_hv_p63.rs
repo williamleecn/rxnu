@@ -70,6 +70,12 @@ impl HypervisorHvSubsystem {
 
     /// Reclaims `pid`'s active VM sandbox, mapped EPT pages, and vCPUs on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self.table.read().vms.contains_key(&pid) {
+            return;
+        }
         let mut tbl = self.table.write();
         if let Some(vm) = tbl.vms.remove(&pid) {
             tbl.mapped_ept_pages = tbl.mapped_ept_pages.saturating_sub(vm.mapped_pages());

@@ -92,7 +92,15 @@ impl LaunchConstraintsV31Subsystem {
 
     /// Reclaims installed `LaunchConstraints` rules and active `GUARD_TYPE_VIRT_MEMORY` VMA guards for `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_count() == 0 {
+            return;
+        }
+        let has_pid = {
+            let tbl = self.table.read();
+            tbl.launch_rules.iter().any(|r| r.target_pid == pid)
+                || tbl.vma_guards.iter().any(|g| g.pid == pid)
+        };
+        if !has_pid {
             return;
         }
         let mut tbl = self.table.write();

@@ -156,7 +156,10 @@ impl VmDeferredReclaimSubsystem {
 
     /// Crash-safe process exit cleanup: reaps any active deferred reclamation ring owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
+            return;
+        }
+        if !self.table.read().rings_by_pid.contains_key(&pid) {
             return;
         }
         self.table.write().rings_by_pid.remove(&pid);

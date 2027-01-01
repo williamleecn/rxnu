@@ -275,7 +275,7 @@ impl MachVmPurgableSubsystem {
 
     /// Removes tracked purgeable entries overlapping `[start_va, end_va)` when unmapped/deallocated.
     pub fn on_range_unmapped(&self, pid: u32, start_va: u64, end_va: u64) {
-        if end_va <= start_va {
+        if end_va <= start_va || self.regions.active() == 0 {
             return;
         }
         // Fast read-only check: 99%+ of `munmap` calls target anonymous non-purgeable surfaces
@@ -301,6 +301,18 @@ impl MachVmPurgableSubsystem {
 
     /// Releases all tracked purgeable memory regions belonging to exiting process `pid`.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.regions.active() == 0 {
+            return;
+        }
+        if self
+            .regions
+            .read()
+            .range((pid, 0)..=(pid, u64::MAX))
+            .next()
+            .is_none()
+        {
+            return;
+        }
         let mut table = self.regions.write();
         let keys: Vec<(u32, u64)> = table
             .range((pid, 0)..=(pid, u64::MAX))
@@ -315,7 +327,7 @@ impl MachVmPurgableSubsystem {
 
     #[inline]
     pub fn tracked_regions_count(&self) -> usize {
-        self.regions.read().len()
+        self.regions.active()
     }
 
     pub fn volatile_pages_count(&self) -> u64 {

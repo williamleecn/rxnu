@@ -115,7 +115,10 @@ impl IoKitClpcPerfSubsystem {
     /// Crash-safe process exit teardown: removes all active DVFS votes owned by `pid` and
     /// immediately recomputes P/E cluster P-States so exited processes never pin turbo clocks.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().votes.iter().any(|v| v.owner_pid == pid) {
             return;
         }
         let mut st = self.state.write();

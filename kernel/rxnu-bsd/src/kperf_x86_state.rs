@@ -18,9 +18,9 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -62,8 +62,68 @@ impl KperfStateTable {
 
 /// Kernel-wide Stage M148 (`v28.3.0`) Darwin `kperf` / `kpc` (`/dev/kperf`) hardware PMU counter
 /// sampling, `TASK_POWER_INFO_V2` accounting, and `x86_DEBUG_STATE64` sanitization subsystem.
+struct KperfTrackedRwLock {
+    inner: IrqRwLock<KperfStateTable>,
+    active_items: AtomicUsize,
+}
+
+struct KperfTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, KperfStateTable>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for KperfTrackedRwLockWriteGuard<'_> {
+    type Target = KperfStateTable;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for KperfTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for KperfTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.debug_states.len().saturating_add(s.power_tasks.len()), Ordering::Release);
+    }
+}
+
+impl KperfTrackedRwLock {
+    const fn new(inner: KperfStateTable) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, KperfStateTable> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> KperfTrackedRwLockWriteGuard<'_> {
+        KperfTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct KperfX86StateSubsystem {
-    table: IrqRwLock<KperfStateTable>,
+    table: KperfTrackedRwLock,
     pmu_samples: AtomicU64,
     state_ops: AtomicU64,
     kernel_dr_rejects: AtomicU64,
@@ -80,7 +140,7 @@ impl KperfX86StateSubsystem {
     /// Const-constructible `KperfX86StateSubsystem` with disabled `kpc` mask and zeroed telemetry.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(KperfStateTable::new()),
+            table: KperfTrackedRwLock::new(KperfStateTable::new()),
             pmu_samples: AtomicU64::new(0),
             state_ops: AtomicU64::new(0),
             kernel_dr_rejects: AtomicU64::new(0),
@@ -253,6 +313,16 @@ impl KperfX86StateSubsystem {
     /// Crash-safe process exit cleanup: reaps per-PID `x86_DEBUG_STATE64` and `TASK_POWER_INFO_V2`
     /// records associated with `pid`.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.table.active_count() == 0 {
+            return;
+        }
+        let has_pid = {
+            let tbl = self.table.read();
+            tbl.debug_states.contains_key(&pid) || tbl.power_tasks.contains_key(&pid)
+        };
+        if !has_pid {
+            return;
+        }
         let mut tbl = self.table.write();
         tbl.debug_states.remove(&pid);
         tbl.power_tasks.remove(&pid);

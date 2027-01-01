@@ -116,6 +116,23 @@ impl DyldNamedEntrySubsystem {
     /// Reclaims all registered `dyld_all_image_infos` descriptors, watcher subscriptions,
     /// `IKOT_NAMED_ENTRY` handles owned by `pid`, and per-PID mappings on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.inner.active_pid_items() == 0 {
+            return;
+        }
+        {
+            let guard = self.inner.read();
+            let has_owned = guard.dyld_tasks.contains_key(&pid)
+                || guard.watchers_by_target.contains_key(&pid)
+                || guard
+                    .watchers_by_target
+                    .values()
+                    .any(|subs| subs.keys().any(|&(watcher_pid, _)| watcher_pid == pid))
+                || guard.pid_mappings.contains_key(&pid)
+                || guard.entries.values().any(|entry| entry.owner_pid == pid);
+            if !has_owned {
+                return;
+            }
+        }
         let mut guard = self.inner.write();
         guard.dyld_tasks.remove(&pid);
         guard.watchers_by_target.remove(&pid);

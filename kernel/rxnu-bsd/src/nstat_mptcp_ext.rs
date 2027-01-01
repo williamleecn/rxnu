@@ -96,6 +96,17 @@ impl NstatMptcpSubsystem {
 
     /// Reclaims all `NSTAT` telemetry sources and `MPTCP` sessions owned by `pid` on process exit.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.state.active_pid_items() == 0 {
+            return;
+        }
+        {
+            let st = self.state.read();
+            let has_owned = st.nstat_sources.values().any(|src| src.owner_pid == pid)
+                || st.mptcp_sessions.values().any(|sess| sess.owner_pid == pid);
+            if !has_owned {
+                return;
+            }
+        }
         let mut st = self.state.write();
         st.nstat_sources.retain(|_, src| src.owner_pid != pid);
         st.mptcp_sessions.retain(|_, sess| sess.owner_pid != pid);

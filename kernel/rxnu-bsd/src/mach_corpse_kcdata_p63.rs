@@ -157,6 +157,12 @@ impl MachCorpseKcdataSubsystem {
     /// Releases per-PID Mach exception handler registrations when `pid` exits while preserving
     /// any active post-mortem KCData corpse snapshots until explicitly reaped.
     pub fn on_process_exit(&self, pid: u32) {
+        if self.registry.active_pid_items() == 0 {
+            return;
+        }
+        if !self.registry.read().exc_ports_by_pid.contains_key(&pid) {
+            return;
+        }
         self.registry.write().exc_ports_by_pid.remove(&pid);
     }
 

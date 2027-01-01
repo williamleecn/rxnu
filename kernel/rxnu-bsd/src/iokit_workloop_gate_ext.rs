@@ -110,7 +110,10 @@ impl IoKitWorkLoopGateSubsystem {
 
     /// Crash-safe process exit teardown: removes all `IOWorkLoop` / `IOCommandGate` entries owned by `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().gates.iter().any(|g| g.owner_pid == pid) {
             return;
         }
         self.state.write().gates.retain(|g| g.owner_pid != pid);

@@ -213,7 +213,7 @@ impl IoKitClpcPerfState {
 /// Kernel-wide Stage M183 (`v35.3.0`) Darwin 24.2 IOKit `AppleCLPC` Closed-Loop P/E Cluster
 /// DVFS Performance Controller & Thermal TDP Power Envelope Matrix (`/dev/clpc0`).
 pub struct IoKitClpcPerfSubsystem {
-    state: IrqRwLock<IoKitClpcPerfState>,
+    state: ActivePidRwLock<IoKitClpcPerfState>,
     unpriv_denials: AtomicU64,
 }
 
@@ -229,7 +229,7 @@ impl IoKitClpcPerfSubsystem {
     /// `E=1200 MHz`, `tdp_budget_mw = 28_000`).
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(IoKitClpcPerfState::new()),
+            state: ActivePidRwLock::new(IoKitClpcPerfState::new()),
             unpriv_denials: AtomicU64::new(0),
         }
     }
@@ -323,5 +323,78 @@ impl IoKitClpcPerfSubsystem {
         req.out_thermal_clamps = st.thermal_clamps;
         req.out_ecluster_spills = st.ecluster_spills;
         Ok(())
+    }
+}
+
+trait PidItemCount {
+    fn active_pid_item_count(&self) -> usize;
+}
+
+struct ActivePidRwLock<T: PidItemCount> {
+    lock: IrqRwLock<T>,
+    active_pid_items: core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> ActivePidRwLock<T> {
+    const fn new(inner: T) -> Self {
+        Self {
+            lock: IrqRwLock::new(inner),
+            active_pid_items: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActivePidWriteGuard<'_, T> {
+        ActivePidWriteGuard {
+            guard: self.lock.write(),
+            active_pid_items: &self.active_pid_items,
+        }
+    }
+}
+
+struct ActivePidWriteGuard<'a, T: PidItemCount> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active_pid_items: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T: PidItemCount> core::ops::Deref for ActivePidWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T: PidItemCount> core::ops::DerefMut for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T: PidItemCount> Drop for ActivePidWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        let count = self.guard.active_pid_item_count();
+        self.active_pid_items
+            .store(count, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl PidItemCount for IoKitClpcPerfState {
+    #[inline]
+    fn active_pid_item_count(&self) -> usize {
+        self.votes.iter().filter(|v| v.owner_pid != 0).count()
     }
 }

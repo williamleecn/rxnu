@@ -10,7 +10,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
@@ -21,12 +21,49 @@ use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::vfs::resolve_cwd_path;
 
+const MAC_LABEL_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct MacProcShard(IrqRwLock<BTreeMap<u32, String>>);
+
+impl MacProcShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+struct MacPathShard(IrqRwLock<BTreeMap<String, String>>);
+
+impl MacPathShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn mac_pid_shard(pid: u32) -> usize {
+    (pid as usize) & (MAC_LABEL_SHARDS - 1)
+}
+
+#[inline]
+fn mac_path_shard(path: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (MAC_LABEL_SHARDS - 1)
+}
+
 /// Kernel-wide Darwin Mandatory Access Control Label Policy Bus (`#382..#390`) and
 /// FairPlay/Encrypted Mach-O Segment Remapper (`#489 mremap_encrypted`) backed by
-/// writer-preferring `IrqRwLock` tables and lock-free `AtomicU64` telemetry counters.
+/// 16-shard 64B-aligned `IrqRwLock` tables and lock-free atomic counters.
 pub struct MacLabelSubsystem {
-    proc_labels: IrqRwLock<BTreeMap<u32, String>>,
-    path_labels: IrqRwLock<BTreeMap<String, String>>,
+    proc_labels: [MacProcShard; MAC_LABEL_SHARDS],
+    path_labels: [MacPathShard; MAC_LABEL_SHARDS],
+    active_proc_labels: AtomicUsize,
+    active_path_labels: AtomicUsize,
     label_gets: AtomicU64,
     label_sets: AtomicU64,
     policy_denials: AtomicU64,
@@ -44,8 +81,10 @@ impl MacLabelSubsystem {
     /// Creates an empty `MacLabelSubsystem` with zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            proc_labels: IrqRwLock::new(BTreeMap::new()),
-            path_labels: IrqRwLock::new(BTreeMap::new()),
+            proc_labels: [const { MacProcShard::new() }; MAC_LABEL_SHARDS],
+            path_labels: [const { MacPathShard::new() }; MAC_LABEL_SHARDS],
+            active_proc_labels: AtomicUsize::new(0),
+            active_path_labels: AtomicUsize::new(0),
             label_gets: AtomicU64::new(0),
             label_sets: AtomicU64::new(0),
             policy_denials: AtomicU64::new(0),
@@ -57,7 +96,11 @@ impl MacLabelSubsystem {
     /// Returns the effective MAC label for `pid`, defaulting to `MAC_DEFAULT_PROC_LABEL`.
     #[inline]
     pub fn lookup_proc_label(&self, pid: u32) -> String {
-        self.proc_labels
+        if self.active_proc_labels.load(Ordering::Acquire) == 0 {
+            return String::from(MAC_DEFAULT_PROC_LABEL);
+        }
+        self.proc_labels[mac_pid_shard(pid)]
+            .0
             .read()
             .get(&pid)
             .cloned()
@@ -67,7 +110,11 @@ impl MacLabelSubsystem {
     /// Returns the effective MAC label for `resolved_path`, defaulting to `MAC_DEFAULT_VNODE_LABEL`.
     #[inline]
     pub fn lookup_path_label(&self, resolved_path: &str) -> String {
-        self.path_labels
+        if self.active_path_labels.load(Ordering::Acquire) == 0 {
+            return String::from(MAC_DEFAULT_VNODE_LABEL);
+        }
+        self.path_labels[mac_path_shard(resolved_path)]
+            .0
             .read()
             .get(resolved_path)
             .cloned()
@@ -76,15 +123,35 @@ impl MacLabelSubsystem {
 
     /// Propagates a parent's custom MAC label (if any) to `child_pid` across `fork`.
     pub fn inherit_proc_label_on_fork(&self, parent_pid: u32, child_pid: u32) {
-        let inherited = self.proc_labels.read().get(&parent_pid).cloned();
+        if self.active_proc_labels.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let inherited = self.proc_labels[mac_pid_shard(parent_pid)]
+            .0
+            .read()
+            .get(&parent_pid)
+            .cloned();
         if let Some(lbl) = inherited {
-            self.proc_labels.write().insert(child_pid, lbl);
+            let mut shard = self.proc_labels[mac_pid_shard(child_pid)].0.write();
+            if shard.insert(child_pid, lbl).is_none() {
+                self.active_proc_labels.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
     /// Removes per-PID MAC label state on process exit.
     pub fn cleanup_pid(&self, pid: u32) {
-        self.proc_labels.write().remove(&pid);
+        if self.active_proc_labels.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if self.proc_labels[mac_pid_shard(pid)]
+            .0
+            .write()
+            .remove(&pid)
+            .is_some()
+        {
+            self.active_proc_labels.fetch_sub(1, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -202,7 +269,10 @@ impl MacLabelSubsystem {
                 self.require_root_for_set(proc)?;
                 let wire = Self::read_mac_wire(proc, frame.arg0_rdi)?;
                 let label = Self::read_validated_label(proc, &wire)?;
-                self.proc_labels.write().insert(proc.pid, label);
+                let mut shard = self.proc_labels[mac_pid_shard(proc.pid)].0.write();
+                if shard.insert(proc.pid, label).is_none() {
+                    self.active_proc_labels.fetch_add(1, Ordering::Release);
+                }
                 self.label_sets.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
             }
@@ -213,7 +283,10 @@ impl MacLabelSubsystem {
                     Self::resolve_existing_vfs_path(proc, frame.arg0_rdi, follow_leaf)?;
                 let wire = Self::read_mac_wire(proc, frame.arg1_rsi)?;
                 let label = Self::read_validated_label(proc, &wire)?;
-                self.path_labels.write().insert(resolved_path, label);
+                let mut shard = self.path_labels[mac_path_shard(&resolved_path)].0.write();
+                if shard.insert(resolved_path, label).is_none() {
+                    self.active_path_labels.fetch_add(1, Ordering::Release);
+                }
                 self.label_sets.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
             }
@@ -223,7 +296,10 @@ impl MacLabelSubsystem {
                 let fd_path = proc.fds.lock().get_fd_path(fd)?;
                 let wire = Self::read_mac_wire(proc, frame.arg1_rsi)?;
                 let label = Self::read_validated_label(proc, &wire)?;
-                self.path_labels.write().insert(fd_path, label);
+                let mut shard = self.path_labels[mac_path_shard(&fd_path)].0.write();
+                if shard.insert(fd_path, label).is_none() {
+                    self.active_path_labels.fetch_add(1, Ordering::Release);
+                }
                 self.label_sets.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
             }

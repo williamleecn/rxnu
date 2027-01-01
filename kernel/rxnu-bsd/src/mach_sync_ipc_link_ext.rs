@@ -106,7 +106,10 @@ impl MachSyncIpcLinkSubsystem {
 
     /// Reaps all active synchronous wait edges owned by exiting process `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.state.active_pid_items() == 0 {
+            return;
+        }
+        if !self.state.read().edges.values().any(|e| e.owner_pid == pid) {
             return;
         }
         self.state.write().edges.retain(|_, edge| edge.owner_pid != pid);

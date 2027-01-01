@@ -63,7 +63,18 @@ impl TccLwcrV30Subsystem {
 
     /// Reclaims active `TCC` grants and `responsible_pid` attribution bindings associated with `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_count() == 0 {
+            return;
+        }
+        let has_pid = {
+            let tbl = self.table.read();
+            tbl.grants.iter().any(|g| g.responsible_pid == pid)
+                || tbl
+                    .resp_bindings
+                    .iter()
+                    .any(|b| b.child_pid == pid || b.responsible_pid == pid)
+        };
+        if !has_pid {
             return;
         }
         let mut tbl = self.table.write();

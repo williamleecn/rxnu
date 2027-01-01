@@ -19,7 +19,8 @@ mod mach_port_notify_p65;
 pub use crate::mach_port_notify_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqRwLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use crate::errno::{BsdResult, Errno};
 
 #[path = "mach_port_notify_ext.rs"]
@@ -124,8 +125,77 @@ impl MachPortNotifyState {
 
 /// Kernel-wide Stage M166 (`v32.1.0`) Darwin Mach Port Lifecycle Asynchronous Notifications &
 /// Receive-Queue `mpl_qlimit` Backpressure Engine (`/dev/machnotify`).
+
+struct ActiveTrackedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active_pid_items: AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+struct ActiveTrackedWriteGuard<'a, T> {
+    guard: Option<IrqRwWriteGuard<'a, T>>,
+    active: &'a AtomicUsize,
+    count_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for ActiveTrackedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("write guard dropped")
+    }
+}
+
+impl<T> core::ops::DerefMut for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("write guard dropped")
+    }
+}
+
+impl<T> Drop for ActiveTrackedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            let count = (self.count_fn)(&*guard);
+            self.active.store(count, Ordering::Release);
+            drop(guard);
+        }
+    }
+}
+
+impl<T> ActiveTrackedRwLock<T> {
+    #[inline]
+    const fn new(data: T, count_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(data),
+            active_pid_items: AtomicUsize::new(0),
+            count_fn,
+        }
+    }
+
+    #[inline]
+    fn active_pid_items(&self) -> usize {
+        self.active_pid_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> ActiveTrackedWriteGuard<'_, T> {
+        ActiveTrackedWriteGuard {
+            guard: Some(self.inner.write()),
+            active: &self.active_pid_items,
+            count_fn: self.count_fn,
+        }
+    }
+}
+
 pub struct MachPortNotifySubsystem {
-    state: IrqRwLock<MachPortNotifyState>,
+    state: ActiveTrackedRwLock<MachPortNotifyState>,
 }
 
 impl Default for MachPortNotifySubsystem {
@@ -140,7 +210,7 @@ impl MachPortNotifySubsystem {
     /// table starting at `MNOTIFY_PORT_BASE` (`0xA101`) and zeroed telemetry counters.
     pub const fn new() -> Self {
         Self {
-            state: IrqRwLock::new(MachPortNotifyState::new()),
+            state: ActiveTrackedRwLock::new(MachPortNotifyState::new(), |st| st.ports.len() + st.ports.values().map(|p| p.dead_name_subs.len()).sum::<usize>()),
         }
     }
 

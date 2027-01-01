@@ -7,7 +7,7 @@ pub use crate::uuid_policy_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_hal::sync::IrqRwLock;
@@ -16,6 +16,31 @@ use crate::errno::{BsdResult, Errno};
 use crate::mach_fat::unwrap_fat_macho_bytes;
 use crate::proc::BsdProcess;
 
+const UUID_POLICY_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct UuidPolicyShard(IrqRwLock<BTreeMap<[u8; UUID_BYTE_LEN], u32>>);
+
+impl UuidPolicyShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+struct UuidEntitleShard(IrqRwLock<BTreeMap<[u8; UUID_BYTE_LEN], u64>>);
+
+impl UuidEntitleShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn uuid_shard_idx(uuid: &[u8; UUID_BYTE_LEN]) -> usize {
+    ((uuid[0] ^ uuid[7] ^ uuid[15]) as usize) & (UUID_POLICY_SHARDS - 1)
+}
+
 #[inline]
 fn read_le_u32(buf: &[u8], offset: usize) -> Option<u32> {
     let slice = buf.get(offset..offset.checked_add(4)?)?;
@@ -23,10 +48,13 @@ fn read_le_u32(buf: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// Kernel-wide Darwin `proc_uuid_policy` (`#452`) table, Mach-O `LC_UUID` parser,
-/// and `AMFI` UUID entitlements cache backed by writer-preferring `IrqRwLock`s.
+/// and `AMFI` UUID entitlements cache backed by 16-shard 64B-aligned `IrqRwLock`s
+/// with zero-lock atomic empty-table fast-paths.
 pub struct ProcUuidPolicySubsystem {
-    policy_table: IrqRwLock<BTreeMap<[u8; UUID_BYTE_LEN], u32>>,
-    entitlements_cache: IrqRwLock<BTreeMap<[u8; UUID_BYTE_LEN], u64>>,
+    policy_shards: [UuidPolicyShard; UUID_POLICY_SHARDS],
+    entitlement_shards: [UuidEntitleShard; UUID_POLICY_SHARDS],
+    active_entries: AtomicUsize,
+    active_entitlements: AtomicUsize,
     gencount: AtomicU64,
     add_ops: AtomicU64,
     remove_ops: AtomicU64,
@@ -47,8 +75,10 @@ impl ProcUuidPolicySubsystem {
     /// Creates an empty `ProcUuidPolicySubsystem` with `gencount` initialized to `1`.
     pub const fn new() -> Self {
         Self {
-            policy_table: IrqRwLock::new(BTreeMap::new()),
-            entitlements_cache: IrqRwLock::new(BTreeMap::new()),
+            policy_shards: [const { UuidPolicyShard::new() }; UUID_POLICY_SHARDS],
+            entitlement_shards: [const { UuidEntitleShard::new() }; UUID_POLICY_SHARDS],
+            active_entries: AtomicUsize::new(0),
+            active_entitlements: AtomicUsize::new(0),
             gencount: AtomicU64::new(1),
             add_ops: AtomicU64::new(0),
             remove_ops: AtomicU64::new(0),
@@ -99,24 +129,33 @@ impl ProcUuidPolicySubsystem {
         match operation {
             PROC_UUID_POLICY_OPERATION_CLEAR => {
                 if uuid_va == 0 && uuid_len == 0 {
-                    {
-                        let mut table = self.policy_table.write();
-                        if flags == PROC_UUID_POLICY_FLAGS_NONE {
-                            table.clear();
-                        } else {
-                            table.retain(|_, entry_flags| {
-                                *entry_flags &= !flags;
-                                *entry_flags != 0
-                            });
+                    if self.active_entries.load(Ordering::Acquire) > 0 {
+                        let mut removed = 0usize;
+                        for shard in &self.policy_shards {
+                            let mut table = shard.0.write();
+                            let before = table.len();
+                            if flags == PROC_UUID_POLICY_FLAGS_NONE {
+                                table.clear();
+                            } else {
+                                table.retain(|_, entry_flags| {
+                                    *entry_flags &= !flags;
+                                    *entry_flags != 0
+                                });
+                            }
+                            removed = removed.saturating_add(before.saturating_sub(table.len()));
                         }
-                        self.gencount.fetch_add(1, Ordering::AcqRel);
+                        if removed > 0 {
+                            self.active_entries.fetch_sub(removed, Ordering::Release);
+                        }
                     }
+                    self.gencount.fetch_add(1, Ordering::AcqRel);
                     self.clear_ops.fetch_add(1, Ordering::Relaxed);
                     Ok(0)
                 } else {
                     let uuid = Self::read_user_uuid(proc, uuid_va, uuid_len)?;
                     {
-                        let mut table = self.policy_table.write();
+                        let mut table = self.policy_shards[uuid_shard_idx(&uuid)].0.write();
+                        let before = table.len();
                         if flags == PROC_UUID_POLICY_FLAGS_NONE {
                             table.remove(&uuid);
                         } else if let Some(entry_flags) = table.get_mut(&uuid) {
@@ -124,6 +163,9 @@ impl ProcUuidPolicySubsystem {
                             if *entry_flags == 0 {
                                 table.remove(&uuid);
                             }
+                        }
+                        if table.len() < before {
+                            self.active_entries.fetch_sub(1, Ordering::Release);
                         }
                         self.gencount.fetch_add(1, Ordering::AcqRel);
                     }
@@ -140,14 +182,15 @@ impl ProcUuidPolicySubsystem {
                     return Err(Errno::Einval);
                 }
                 {
-                    let mut table = self.policy_table.write();
+                    let mut table = self.policy_shards[uuid_shard_idx(&uuid)].0.write();
                     if let Some(entry_flags) = table.get_mut(&uuid) {
                         *entry_flags |= flags;
                     } else {
-                        if table.len() >= MAX_UUID_POLICY_ENTRIES {
+                        if self.active_entries.load(Ordering::Acquire) >= MAX_UUID_POLICY_ENTRIES {
                             return Err(Errno::Enospc);
                         }
                         table.insert(uuid, flags);
+                        self.active_entries.fetch_add(1, Ordering::Release);
                     }
                     self.gencount.fetch_add(1, Ordering::AcqRel);
                 }
@@ -163,7 +206,8 @@ impl ProcUuidPolicySubsystem {
                     return Err(Errno::Einval);
                 }
                 {
-                    let mut table = self.policy_table.write();
+                    let mut table = self.policy_shards[uuid_shard_idx(&uuid)].0.write();
+                    let before = table.len();
                     if flags == PROC_UUID_POLICY_FLAGS_NONE {
                         if table.remove(&uuid).is_none() {
                             return Err(Errno::Enoent);
@@ -177,6 +221,9 @@ impl ProcUuidPolicySubsystem {
                             table.remove(&uuid);
                         }
                     }
+                    if table.len() < before {
+                        self.active_entries.fetch_sub(1, Ordering::Release);
+                    }
                     self.gencount.fetch_add(1, Ordering::AcqRel);
                 }
                 self.remove_ops.fetch_add(1, Ordering::Relaxed);
@@ -187,13 +234,17 @@ impl ProcUuidPolicySubsystem {
     }
 
     /// Lock-shared SMP lookup returning `Some((flags, gencount))` on policy hit or `None` on miss.
-    /// Fast-paths all-zero `[0u8; 16]` UUIDs by returning `None` immediately.
+    /// Fast-paths all-zero `[0u8; 16]` UUIDs and empty policy tables with zero locks.
     pub fn lookup_uuid_flags(&self, uuid: &[u8; UUID_BYTE_LEN]) -> Option<(u32, u64)> {
         if *uuid == ZERO_UUID {
             return None;
         }
+        if self.active_entries.load(Ordering::Acquire) == 0 {
+            self.lookup_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let found = {
-            let table = self.policy_table.read();
+            let table = self.policy_shards[uuid_shard_idx(uuid)].0.read();
             table
                 .get(uuid)
                 .copied()
@@ -252,21 +303,31 @@ impl ProcUuidPolicySubsystem {
         if uuid == ZERO_UUID {
             return;
         }
-        let mut cache = self.entitlements_cache.write();
-        if cache.len() >= MAX_UUID_POLICY_ENTRIES && !cache.contains_key(&uuid) {
-            if let Some(&evict_key) = cache.keys().next() {
-                cache.remove(&evict_key);
+        let mut cache = self.entitlement_shards[uuid_shard_idx(&uuid)].0.write();
+        if !cache.contains_key(&uuid) {
+            if self.active_entitlements.load(Ordering::Acquire) >= MAX_UUID_POLICY_ENTRIES {
+                if let Some(&evict_key) = cache.keys().next() {
+                    cache.remove(&evict_key);
+                    self.active_entitlements.fetch_sub(1, Ordering::Release);
+                }
             }
+            cache.insert(uuid, mask);
+            self.active_entitlements.fetch_add(1, Ordering::Release);
+        } else {
+            cache.insert(uuid, mask);
         }
-        cache.insert(uuid, mask);
     }
 
     /// Looks up a cached 64-bit `AMFI` entitlement bitmask by Mach-O `LC_UUID`, returning `0` on miss.
     pub fn lookup_uuid_entitlements(&self, uuid: &[u8; UUID_BYTE_LEN]) -> u64 {
-        if *uuid == ZERO_UUID {
+        if *uuid == ZERO_UUID || self.active_entitlements.load(Ordering::Acquire) == 0 {
             return ENTITLEMENT_NONE;
         }
-        let hit = self.entitlements_cache.read().get(uuid).copied();
+        let hit = self.entitlement_shards[uuid_shard_idx(uuid)]
+            .0
+            .read()
+            .get(uuid)
+            .copied();
         if let Some(mask) = hit {
             self.entitlement_hits.fetch_add(1, Ordering::Relaxed);
             mask
@@ -278,7 +339,7 @@ impl ProcUuidPolicySubsystem {
     /// Returns the number of active UUID entries currently registered in the `proc_uuid_policy` table.
     #[inline]
     pub fn active_entry_count(&self) -> usize {
-        self.policy_table.read().len()
+        self.active_entries.load(Ordering::Acquire)
     }
 
     /// Returns the monotonic generation counter of the `proc_uuid_policy` table (`>= 1`).

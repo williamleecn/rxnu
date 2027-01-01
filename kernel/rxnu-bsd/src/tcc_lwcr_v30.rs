@@ -18,9 +18,9 @@ pub use crate::tcc_lwcr_v30_consts::*;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -65,8 +65,68 @@ impl TccPolicyTable {
 
 /// Kernel-wide Stage M155 (`v30.0.0` Tricennial GA) Apple Darwin `TCC` (`responsible_pid`
 /// Attribution Chain) & `LightweightCodeRequirements` (`LWCR`) verdict engine (`/dev/tcc`).
+struct TccTrackedRwLock {
+    inner: IrqRwLock<TccPolicyTable>,
+    active_items: AtomicUsize,
+}
+
+struct TccTrackedRwLockWriteGuard<'a> {
+    guard: IrqRwWriteGuard<'a, TccPolicyTable>,
+    active_items: &'a AtomicUsize,
+}
+
+impl core::ops::Deref for TccTrackedRwLockWriteGuard<'_> {
+    type Target = TccPolicyTable;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for TccTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for TccTrackedRwLockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let s = &*self.guard;
+        self.active_items.store(s.grants.len().saturating_add(s.resp_bindings.len()), Ordering::Release);
+    }
+}
+
+impl TccTrackedRwLock {
+    const fn new(inner: TccPolicyTable) -> Self {
+        Self {
+            inner: IrqRwLock::new(inner),
+            active_items: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_items.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn read(&self) -> IrqRwReadGuard<'_, TccPolicyTable> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub(crate) fn write(&self) -> TccTrackedRwLockWriteGuard<'_> {
+        TccTrackedRwLockWriteGuard {
+            guard: self.inner.write(),
+            active_items: &self.active_items,
+        }
+    }
+}
+
 pub struct TccLwcrV30Subsystem {
-    table: IrqRwLock<TccPolicyTable>,
+    table: TccTrackedRwLock,
     grants_installed: AtomicU64,
     tcc_allows: AtomicU64,
     tcc_denials: AtomicU64,
@@ -83,7 +143,7 @@ impl TccLwcrV30Subsystem {
     /// Const-constructible `TccLwcrV30Subsystem` with empty policy tables and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            table: IrqRwLock::new(TccPolicyTable::new()),
+            table: TccTrackedRwLock::new(TccPolicyTable::new()),
             grants_installed: AtomicU64::new(0),
             tcc_allows: AtomicU64::new(0),
             tcc_denials: AtomicU64::new(0),
@@ -128,6 +188,9 @@ impl TccLwcrV30Subsystem {
     pub fn resolve_responsible_pid(&self, pid: u32) -> u32 {
         if pid == 0 {
             return 0;
+        }
+        if self.table.active_count() == 0 {
+            return pid;
         }
         let tbl = self.table.read();
         let mut visited = [0u32; TCC_MAX_RESP_CHAIN_HOPS + 1];

@@ -120,8 +120,16 @@ impl ZallocTypeGuardV36Subsystem {
 
     /// Reaps all live typed zone elements and quarantine tombstones owned by exiting process `pid`.
     pub fn on_process_exit(&self, pid: u32) {
-        if pid == 0 {
+        if pid == 0 || self.table.active_pid_items() == 0 {
             return;
+        }
+        {
+            let tbl = self.table.read();
+            if !tbl.live_elems.iter().any(|r| r.owner_pid == pid)
+                && !tbl.quarantine_ring.iter().any(|r| r.owner_pid == pid)
+            {
+                return;
+            }
         }
         let mut tbl = self.table.write();
         tbl.live_elems.retain(|rec| rec.owner_pid != pid);

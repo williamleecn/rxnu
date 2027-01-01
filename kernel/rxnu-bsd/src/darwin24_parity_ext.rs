@@ -221,17 +221,37 @@ impl Darwin24ParitySubsystem {
 
     /// Reclaims all per-process Mach port guard table entries when `pid` exits.
     pub fn on_process_exit(&self, pid: u32) {
-        self.guarded_ports
-            .write()
-            .retain(|&(owner_pid, _), _| owner_pid != pid);
-        self.guarded_port_kuids
-            .write()
-            .retain(|&(owner_pid, _), _| owner_pid != pid);
+        if self.guarded_ports.active() > 0 {
+            let has_any = self
+                .guarded_ports
+                .read()
+                .range((pid, 0)..=(pid, u32::MAX))
+                .next()
+                .is_some();
+            if has_any {
+                self.guarded_ports
+                    .write()
+                    .retain(|&(owner_pid, _), _| owner_pid != pid);
+            }
+        }
+        if self.guarded_port_kuids.active() > 0 {
+            let has_any = self
+                .guarded_port_kuids
+                .read()
+                .range((pid, 0)..=(pid, u32::MAX))
+                .next()
+                .is_some();
+            if has_any {
+                self.guarded_port_kuids
+                    .write()
+                    .retain(|&(owner_pid, _), _| owner_pid != pid);
+            }
+        }
     }
 
     #[inline]
     pub fn guarded_ports_count(&self) -> usize {
-        self.guarded_ports.read().len()
+        self.guarded_ports.active()
     }
 
     #[inline]

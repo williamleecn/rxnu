@@ -13,7 +13,7 @@ pub use crate::pthread_cwd_cancel_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::arch::current_syscall_user_gs_base;
 use rxnu_hal::sync::IrqRwLock;
@@ -48,13 +48,80 @@ impl Default for ThreadCancelState {
 /// Kernel-wide Stage M118 (`v22.3.0`) subsystem implementing Darwin's per-thread signal
 /// suppression & POSIX cancellation state machine (`#331..#333`), per-thread working directory
 /// overrides (`#348 __pthread_chdir`, `#349 __pthread_fchdir`), and `#61 chroot` root jail ledger.
+struct CountedWriteGuard<'a, T> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, T>,
+    active: &'a AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> core::ops::Deref for CountedWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+impl<T> Drop for CountedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.active.store((self.len_fn)(&*self.guard), Ordering::Release);
+    }
+}
+
+struct CountedRwLock<T> {
+    inner: IrqRwLock<T>,
+    active: AtomicUsize,
+    len_fn: fn(&T) -> usize,
+}
+
+impl<T> CountedRwLock<T> {
+    const fn new(val: T, len_fn: fn(&T) -> usize) -> Self {
+        Self {
+            inner: IrqRwLock::new(val),
+            active: AtomicUsize::new(0),
+            len_fn,
+        }
+    }
+
+    #[inline]
+    fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> CountedWriteGuard<'_, T> {
+        CountedWriteGuard {
+            guard: self.inner.write(),
+            active: &self.active,
+            len_fn: self.len_fn,
+        }
+    }
+}
+
+fn thread_states_len(m: &BTreeMap<(u32, u64), ThreadCancelState>) -> usize { m.len() }
+fn thread_cwds_len(m: &BTreeMap<(u32, u64), String>) -> usize { m.len() }
+fn chroots_len(m: &BTreeMap<u32, String>) -> usize { m.len() }
+
 pub struct PthreadCwdCancelSubsystem {
     /// Keyed by `(pid, thread_or_port_key)` storing signal-disable and cancellation state.
-    thread_states: IrqRwLock<BTreeMap<(u32, u64), ThreadCancelState>>,
+    thread_states: CountedRwLock<BTreeMap<(u32, u64), ThreadCancelState>>,
     /// Keyed by `(pid, tid) -> canonical_dir` per-thread working directory overrides.
-    thread_cwds: IrqRwLock<BTreeMap<(u32, u64), String>>,
+    thread_cwds: CountedRwLock<BTreeMap<(u32, u64), String>>,
     /// Keyed by `pid -> canonical_root_dir` `#61 chroot` root jail ledger.
-    chroots_by_pid: IrqRwLock<BTreeMap<u32, String>>,
+    chroots_by_pid: CountedRwLock<BTreeMap<u32, String>>,
     disable_sig_calls: AtomicU64,
     markcancel_calls: AtomicU64,
     canceled_calls: AtomicU64,
@@ -72,9 +139,9 @@ impl PthreadCwdCancelSubsystem {
     /// Constructs an empty `PthreadCwdCancelSubsystem` with zeroed maps and telemetry counters.
     pub const fn new() -> Self {
         Self {
-            thread_states: IrqRwLock::new(BTreeMap::new()),
-            thread_cwds: IrqRwLock::new(BTreeMap::new()),
-            chroots_by_pid: IrqRwLock::new(BTreeMap::new()),
+            thread_states: CountedRwLock::new(BTreeMap::new(), thread_states_len),
+            thread_cwds: CountedRwLock::new(BTreeMap::new(), thread_cwds_len),
+            chroots_by_pid: CountedRwLock::new(BTreeMap::new(), chroots_len),
             disable_sig_calls: AtomicU64::new(0),
             markcancel_calls: AtomicU64::new(0),
             canceled_calls: AtomicU64::new(0),
@@ -129,6 +196,9 @@ impl PthreadCwdCancelSubsystem {
     /// Returns whether thread signals are currently disabled for `(pid, tid)` (default `false`).
     #[inline]
     pub fn is_threadsignal_disabled(&self, pid: u32, tid: u64) -> bool {
+        if self.thread_states.active() == 0 {
+            return false;
+        }
         self.thread_states
             .read()
             .get(&(pid, tid))
@@ -219,12 +289,17 @@ impl PthreadCwdCancelSubsystem {
 
     /// Clears any per-`(pid, tid)` working directory override (`#349 __pthread_fchdir(-1)`).
     pub fn clear_thread_cwd_raw(&self, pid: u32, tid: u64) {
-        self.thread_cwds.write().remove(&(pid, tid));
+        if self.thread_cwds.active() > 0 && self.thread_cwds.read().contains_key(&(pid, tid)) {
+            self.thread_cwds.write().remove(&(pid, tid));
+        }
         self.thread_chdir_calls.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Resolves the effective working directory for `(pid, tid)`, preferring a per-thread override.
     pub fn effective_cwd(&self, pid: u32, tid: u64, proc_cwd: &str) -> String {
+        if self.thread_cwds.active() == 0 {
+            return String::from(proc_cwd);
+        }
         self.thread_cwds
             .read()
             .get(&(pid, tid))
@@ -235,6 +310,9 @@ impl PthreadCwdCancelSubsystem {
     /// Queries the explicit per-thread working directory override for `(pid, tid)`, if active.
     #[inline]
     pub fn thread_cwd_override(&self, pid: u32, tid: u64) -> Option<String> {
+        if self.thread_cwds.active() == 0 {
+            return None;
+        }
         self.thread_cwds.read().get(&(pid, tid)).cloned()
     }
 
@@ -255,6 +333,9 @@ impl PthreadCwdCancelSubsystem {
     /// Returns the active `#61 chroot` jail root configured for `pid`, if any.
     #[inline]
     pub fn chroot_jail_for_pid(&self, pid: u32) -> Option<String> {
+        if self.chroots_by_pid.active() == 0 {
+            return None;
+        }
         self.chroots_by_pid.read().get(&pid).cloned()
     }
 
@@ -266,6 +347,9 @@ impl PthreadCwdCancelSubsystem {
             let prefixed = format!("/{}", resolved_path);
             normalize_vfs_path(&prefixed).unwrap_or_else(|_| String::from(PTHREAD_ROOT_DIR))
         };
+        if self.chroots_by_pid.active() == 0 {
+            return candidate;
+        }
 
         let jails = self.chroots_by_pid.read();
         let Some(jail) = jails.get(&pid) else {
@@ -292,19 +376,41 @@ impl PthreadCwdCancelSubsystem {
 
     /// Reclaims all per-thread signal/cancel state, CWD overrides, and chroot jail entries on exit.
     pub fn on_process_exit(&self, pid: u32) {
-        self.thread_states.write().retain(|&(p, _), _| p != pid);
-        self.thread_cwds.write().retain(|&(p, _), _| p != pid);
-        self.chroots_by_pid.write().remove(&pid);
+        if self.thread_states.active() > 0 {
+            let has_any = self
+                .thread_states
+                .read()
+                .range((pid, 0)..=(pid, u64::MAX))
+                .next()
+                .is_some();
+            if has_any {
+                self.thread_states.write().retain(|&(p, _), _| p != pid);
+            }
+        }
+        if self.thread_cwds.active() > 0 {
+            let has_any = self
+                .thread_cwds
+                .read()
+                .range((pid, 0)..=(pid, u64::MAX))
+                .next()
+                .is_some();
+            if has_any {
+                self.thread_cwds.write().retain(|&(p, _), _| p != pid);
+            }
+        }
+        if self.chroots_by_pid.active() > 0 && self.chroots_by_pid.read().contains_key(&pid) {
+            self.chroots_by_pid.write().remove(&pid);
+        }
     }
 
     #[inline]
     pub fn active_thread_cwds_count(&self) -> usize {
-        self.thread_cwds.read().len()
+        self.thread_cwds.active()
     }
 
     #[inline]
     pub fn active_chroots_count(&self) -> usize {
-        self.chroots_by_pid.read().len()
+        self.chroots_by_pid.active()
     }
 
     #[inline]
