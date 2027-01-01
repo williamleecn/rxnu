@@ -22,6 +22,7 @@ use crate::proc::BsdProcess;
 /// (`#556` / `#557`) backed by `AtomicU32`, `AtomicUsize`, and writer-preferring `IrqRwLock`.
 pub struct CsrMaplinkSubsystem {
     active_csr_config: AtomicU32,
+    active_csr_capabilities: AtomicU32,
     coalition_policies: IrqRwLock<BTreeMap<(u64, u32), u32>>,
     active_coalition_policies: AtomicUsize,
     active_maplinks: AtomicUsize,
@@ -41,10 +42,12 @@ impl Default for CsrMaplinkSubsystem {
 }
 
 impl CsrMaplinkSubsystem {
-    /// Creates a `CsrMaplinkSubsystem` initialized with `CSR_DEFAULT_BASESYSTEM_CONFIG` (`0x066F`).
+    /// Creates a `CsrMaplinkSubsystem` initialized with `CSR_DEFAULT_BASESYSTEM_CONFIG` (`0x066F`)
+    /// and `CSR_DEFAULT_CAPABILITIES` (`CSR_CAPABILITY_UNLIMITED | CSR_CAPABILITY_CONFIG`).
     pub const fn new() -> Self {
         Self {
             active_csr_config: AtomicU32::new(CSR_DEFAULT_BASESYSTEM_CONFIG),
+            active_csr_capabilities: AtomicU32::new(CSR_DEFAULT_CAPABILITIES),
             coalition_policies: IrqRwLock::new(BTreeMap::new()),
             active_coalition_policies: AtomicUsize::new(0),
             active_maplinks: AtomicUsize::new(0),
@@ -72,6 +75,45 @@ impl CsrMaplinkSubsystem {
     #[inline]
     pub fn active_csr_config(&self) -> u32 {
         self.active_csr_config.load(Ordering::Acquire)
+    }
+
+    /// Returns the effective 32-bit SIP config per `kern_csr.c` (`CSR_ALLOW_KERNEL_DEBUGGER` is
+    /// implied when `CSR_ALLOW_UNTRUSTED_KEXTS` or `CSR_ALLOW_APPLE_INTERNAL` is set).
+    #[inline]
+    pub fn effective_csr_config(&self) -> u32 {
+        let mut cfg = self.active_csr_config.load(Ordering::Acquire) & CSR_VALID_FLAGS_MASK;
+        if (cfg & (CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_APPLE_INTERNAL)) != 0 {
+            cfg |= CSR_ALLOW_KERNEL_DEBUGGER;
+        }
+        cfg
+    }
+
+    /// Returns the currently active 32-bit `CSR_CAPABILITY_*` bitmask (lock-free).
+    #[inline]
+    pub fn active_csr_capabilities(&self) -> u32 {
+        self.active_csr_capabilities.load(Ordering::Acquire) & CSR_VALID_CAPABILITIES
+    }
+
+    /// Updates the active 32-bit `CSR_CAPABILITY_*` bitmask, masking to `CSR_VALID_CAPABILITIES`.
+    #[inline]
+    pub fn set_csr_capabilities(&self, caps: u32) -> u32 {
+        let sanitized = caps & CSR_VALID_CAPABILITIES;
+        self.active_csr_capabilities
+            .store(sanitized, Ordering::Release);
+        sanitized
+    }
+
+    /// Checks whether all requested `CSR_CAPABILITY_*` bits are granted (lock-free).
+    #[inline]
+    pub fn csr_check_capability(&self, cap_mask: u32) -> BsdResult<()> {
+        if (cap_mask & !CSR_VALID_CAPABILITIES) != 0 {
+            return Err(Errno::Einval);
+        }
+        if (self.active_csr_capabilities() & cap_mask) == cap_mask {
+            Ok(())
+        } else {
+            Err(Errno::Eperm)
+        }
     }
 
     /// Returns the pending 32-bit SIP `CSR_ALLOW_*` bitmask stored in `IODTNVRAM` (`csr-active-config`),
@@ -122,7 +164,7 @@ impl CsrMaplinkSubsystem {
     #[inline]
     pub fn csr_check_mask(&self, mask: u32) -> BsdResult<()> {
         self.csr_checks.fetch_add(1, Ordering::Relaxed);
-        if (self.active_csr_config() & mask) == mask {
+        if (self.effective_csr_config() & mask) == mask {
             Ok(())
         } else {
             self.csr_denials.fetch_add(1, Ordering::Relaxed);
@@ -209,6 +251,18 @@ impl CsrMaplinkSubsystem {
                     .map_err(Errno::from_kern_return)?;
                 Ok(0)
             }
+            CSR_SYSCALL_GET_CAPABILITIES_RXNU => {
+                if uaddr == 0 || usz < CSR_CONFIG_WIRE_LEN {
+                    return Err(Errno::Einval);
+                }
+                let caps_bytes = self.active_csr_capabilities().to_le_bytes();
+                proc.task
+                    .vm
+                    .lock()
+                    .write_user_bytes(uaddr, &caps_bytes)
+                    .map_err(Errno::from_kern_return)?;
+                Ok(0)
+            }
             CSR_SYSCALL_CHECK => {
                 self.csr_checks.fetch_add(1, Ordering::Relaxed);
                 if uaddr == 0 || usz < CSR_CONFIG_WIRE_LEN {
@@ -225,7 +279,7 @@ impl CsrMaplinkSubsystem {
                     .read_user_bytes(uaddr, CSR_CONFIG_WIRE_LEN)
                     .map_err(Errno::from_kern_return)?;
                 let mask = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                if (self.active_csr_config() & mask) == mask {
+                if (self.effective_csr_config() & mask) == mask {
                     Ok(0)
                 } else {
                     self.csr_denials.fetch_add(1, Ordering::Relaxed);

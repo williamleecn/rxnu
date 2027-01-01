@@ -104,6 +104,105 @@ pub const fn is_valid_mknod_type(mode: u32) -> bool {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Wave 17 Track 2: Darwin 25 `xnu-12377.121.6/bsd/sys/fsctl.h` parity
+// ---------------------------------------------------------------------------
+
+/// `FSCTL_SYNC_FULLSYNC` (`1 << 0`): Flush data fully to disk if supported by filesystem.
+pub const FSCTL_SYNC_FULLSYNC: u32 = 1 << 0;
+/// `FSCTL_SYNC_WAIT` (`1 << 1`): Wait for volume sync to complete.
+pub const FSCTL_SYNC_WAIT: u32 = 1 << 1;
+/// Mask of all defined `FSIOC_SYNC_VOLUME` flags (`FSCTL_SYNC_FULLSYNC | FSCTL_SYNC_WAIT`).
+pub const FSCTL_SYNC_VALID_FLAGS: u32 = FSCTL_SYNC_FULLSYNC | FSCTL_SYNC_WAIT;
+
+/// `_IOW('A', 1, uint32_t)` — Sync volume command with parameter size.
+pub const FSIOC_SYNC_VOLUME: u64 = 0x8004_4101;
+/// `IOCBASECMD(FSIOC_SYNC_VOLUME)`.
+pub const FSCTL_SYNC_VOLUME: u64 = 0x8000_4101;
+
+/// `_IOW('A', 2, struct package_ext_info)` (16 bytes on 64-bit).
+pub const FSIOC_SET_PACKAGE_EXTS: u64 = 0x8010_4102;
+/// `IOCBASECMD(FSIOC_SET_PACKAGE_EXTS)`.
+pub const FSCTL_SET_PACKAGE_EXTS: u64 = 0x8000_4102;
+
+/// `_IOW('A', 10, fstypename_t)` (`MFSTYPENAMELEN = 16` bytes).
+pub const FSIOC_SET_FSTYPENAME_OVERRIDE: u64 = 0x8010_410A;
+/// `IOCBASECMD(FSIOC_SET_FSTYPENAME_OVERRIDE)`.
+pub const FSCTL_SET_FSTYPENAME_OVERRIDE: u64 = 0x8000_410A;
+
+/// `_IO('A', 15)`.
+pub const FSIOC_ROUTEFS_SETROUTEID: u64 = 0x2000_410F;
+/// `IOCBASECMD(FSIOC_ROUTEFS_SETROUTEID)`.
+pub const FSCTL_ROUTEFS_SETROUTEID: u64 = 0x2000_410F;
+
+/// `_IOWR('A', 16, off_t)` (8 bytes) — `SEEK_HOLE` via `fsctl`/`ffsctl`.
+pub const FSIOC_FIOSEEKHOLE: u64 = 0xC008_4110;
+/// `IOCBASECMD(FSIOC_FIOSEEKHOLE)`.
+pub const FSCTL_FIOSEEKHOLE: u64 = 0xC000_4110;
+
+/// `_IOWR('A', 17, off_t)` (8 bytes) — `SEEK_DATA` via `fsctl`/`ffsctl`.
+pub const FSIOC_FIOSEEKDATA: u64 = 0xC008_4111;
+/// `IOCBASECMD(FSIOC_FIOSEEKDATA)`.
+pub const FSCTL_FIOSEEKDATA: u64 = 0xC000_4111;
+
+/// `_IO('h', 20)` — Mark file's extents as frozen.
+pub const FSIOC_FREEZE_EXTENTS: u64 = 0x2000_6814;
+/// `IOCBASECMD(FSIOC_FREEZE_EXTENTS)`.
+pub const FSCTL_FREEZE_EXTENTS: u64 = 0x2000_6814;
+
+/// `_IO('h', 21)` — Clear frozen status of file's extents.
+pub const FSIOC_THAW_EXTENTS: u64 = 0x2000_6815;
+/// `IOCBASECMD(FSIOC_THAW_EXTENTS)`.
+pub const FSCTL_THAW_EXTENTS: u64 = 0x2000_6815;
+
+/// `FSIOC_GRAFT_VERSION` (`2`).
+pub const FSIOC_GRAFT_VERSION: u32 = 2;
+
+/// Preserve underlying mount until shutdown (`0x01`).
+pub const FSCTL_GRAFT_PRESERVE_MOUNT: u64 = 0x0000_0000_0000_0001;
+/// Binaries within should use alternate shared region (`0x02`).
+pub const FSCTL_GRAFT_ALTERNATE_SHARED_REGION: u64 = 0x0000_0000_0000_0002;
+/// Cryptex contains system content (`0x04`).
+pub const FSCTL_GRAFT_SYSTEM_CONTENT: u64 = 0x0000_0000_0000_0004;
+/// On failure to authenticate, panic (`0x08`).
+pub const FSCTL_GRAFT_PANIC_ON_AUTHFAIL: u64 = 0x0000_0000_0000_0008;
+/// Strict authentication mode (`0x10`).
+pub const FSCTL_GRAFT_STRICT_AUTH: u64 = 0x0000_0000_0000_0010;
+/// Preserve graft itself until unmount (`0x20`).
+pub const FSCTL_GRAFT_PRESERVE_GRAFT: u64 = 0x0000_0000_0000_0020;
+/// Mask of all valid `FSCTL_GRAFT_*` flags (`0x3F`).
+pub const FSCTL_GRAFT_VALID_FLAGS: u64 = FSCTL_GRAFT_PRESERVE_MOUNT
+    | FSCTL_GRAFT_ALTERNATE_SHARED_REGION
+    | FSCTL_GRAFT_SYSTEM_CONTENT
+    | FSCTL_GRAFT_PANIC_ON_AUTHFAIL
+    | FSCTL_GRAFT_STRICT_AUTH
+    | FSCTL_GRAFT_PRESERVE_GRAFT;
+
+/// Ungraft all currently grafted filesystems (`0x01`).
+pub const FSCTL_UNGRAFT_UNGRAFTALL: u64 = 0x0000_0000_0000_0001;
+/// Disallow ungraft if a non-dir vnode inside the graft is in use (`0x02`).
+pub const FSCTL_UNGRAFT_NOFORCE: u64 = 0x0000_0000_0000_0002;
+/// Mask of all valid `FSCTL_UNGRAFT_*` flags (`0x03`).
+pub const FSCTL_UNGRAFT_VALID_FLAGS: u64 = FSCTL_UNGRAFT_UNGRAFTALL | FSCTL_UNGRAFT_NOFORCE;
+
+/// Returns `true` when `flags` contains only valid `FSCTL_SYNC_*` bits.
+#[inline]
+pub const fn is_valid_fsctl_sync_flags(flags: u32) -> bool {
+    (flags & !FSCTL_SYNC_VALID_FLAGS) == 0
+}
+
+/// Returns `true` when `flags` contains only valid `FSCTL_GRAFT_*` bits.
+#[inline]
+pub const fn is_valid_fsctl_graft_flags(flags: u64) -> bool {
+    (flags & !FSCTL_GRAFT_VALID_FLAGS) == 0
+}
+
+/// Returns `true` when `flags` contains only valid `FSCTL_UNGRAFT_*` bits.
+#[inline]
+pub const fn is_valid_fsctl_ungraft_flags(flags: u64) -> bool {
+    (flags & !FSCTL_UNGRAFT_VALID_FLAGS) == 0
+}
+
 /// 64-byte binary LLVM raw PGO profile snapshot exported by `#493 grab_pgo_data`:
 /// - `[0..8]`   `magic`: `LLVM_INSTR_PROF_RAW_MAGIC_64` (`0xFF6C_7072_6F66_7281`)
 /// - `[8..16]`  `version`: `8`

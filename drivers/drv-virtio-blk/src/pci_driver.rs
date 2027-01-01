@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -281,13 +281,13 @@ impl Driver<PciBus> for VirtioBlkDriver {
             max_seg_count,
             read_only,
             flush_supported,
-            serial_id: IrqSpinLock::new(String::from("VIRTIO-BLK")),
+            serial_id: IrqRwLock::new(String::from("VIRTIO-BLK")),
             read_ops: AtomicU64::new(0),
             write_ops: AtomicU64::new(0),
             flush_ops: AtomicU64::new(0),
             sectors_read: AtomicU64::new(0),
             sectors_written: AtomicU64::new(0),
-            hw: IrqSpinLock::new(VirtioBlkHw {
+            hw: IrqRwLock::new(VirtioBlkHw {
                 notify_bar_mmio,
                 notify_off_bytes: notify_bytes,
                 _ring_dma: ring_dma,

@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -305,7 +305,7 @@ impl Driver<PciBus> for VirtioVsockDriver {
             common_cfg_off: c_off,
             bdf: dev.bdf,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(VirtioVsockHwState {
+            state: IrqRwLock::new(VirtioVsockHwState {
                 common_bar_mmio,
                 notify_bar_mmio,
                 dev_bar_mmio,

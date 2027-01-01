@@ -15,8 +15,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqSpinLock, IrqSpinGuard};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 
 pub(super) struct PtyInner {
     master_to_slave: VecDeque<u8>,
@@ -43,7 +43,7 @@ pub(super) struct PtyInner {
 pub struct PtyPair {
     handle_id: u64,
     tty_index: u32,
-    inner: IrqSpinLock<PtyInner>,
+    inner: IrqRwLock<PtyInner>,
     master_readable_atomic: AtomicUsize,
     slave_readable_atomic: AtomicUsize,
     raw_slave_unread_atomic: AtomicUsize,
@@ -51,11 +51,13 @@ pub struct PtyPair {
     slave_count_atomic: AtomicUsize,
     master_ever_opened_atomic: AtomicBool,
     slave_ever_opened_atomic: AtomicBool,
+    modem_bits: AtomicU32,
+    exclusive: AtomicBool,
 }
 
 pub(super) struct PtyInnerGuard<'a> {
     pair: &'a PtyPair,
-    guard: IrqSpinGuard<'a, PtyInner>,
+    guard: IrqRwWriteGuard<'a, PtyInner>,
 }
 
 impl Deref for PtyInnerGuard<'_> {
@@ -115,7 +117,7 @@ impl PtyPair {
     pub(super) fn lock_inner_mut(&self) -> PtyInnerGuard<'_> {
         PtyInnerGuard {
             pair: self,
-            guard: self.inner.lock(),
+            guard: self.inner.write(),
         }
     }
 
@@ -138,7 +140,7 @@ impl PtyPair {
         let pair = Arc::new(Self {
             handle_id,
             tty_index,
-            inner: IrqSpinLock::new(PtyInner {
+            inner: IrqRwLock::new(PtyInner {
                 master_to_slave: VecDeque::with_capacity(1024),
                 slave_to_master: VecDeque::with_capacity(1024),
                 canon_line_buf: Vec::with_capacity(256),
@@ -165,6 +167,8 @@ impl PtyPair {
             slave_count_atomic: AtomicUsize::new(0),
             master_ever_opened_atomic: AtomicBool::new(false),
             slave_ever_opened_atomic: AtomicBool::new(false),
+            modem_bits: AtomicU32::new(TIOCM_DEFAULT_ACTIVE),
+            exclusive: AtomicBool::new(false),
         });
         {
             let mut reg = PTY_HANDLE_REGISTRY.lock();
@@ -207,24 +211,26 @@ impl PtyPair {
         g.master_pids = [0; 4];
         g.slave_pids = [0; 4];
         g.pid_overflow = false;
+        self.modem_bits.store(TIOCM_DEFAULT_ACTIVE, Ordering::Release);
+        self.exclusive.store(false, Ordering::Release);
     }
 
     pub fn record_master_pid(&self, pid: u32) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let mut ov = g.pid_overflow;
         insert_holder_pid(&mut g.master_pids, &mut ov, pid);
         g.pid_overflow = ov;
     }
 
     pub fn record_slave_pid(&self, pid: u32) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let mut ov = g.pid_overflow;
         insert_holder_pid(&mut g.slave_pids, &mut ov, pid);
         g.pid_overflow = ov;
     }
 
     pub fn peer_slave_wake_pids(&self, is_close: bool) -> Option<[u32; 4]> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         if is_close && g.masters_open <= 1 && g.fg_pgid > 1 {
             return None;
         }
@@ -252,7 +258,7 @@ impl PtyPair {
     }
 
     pub fn peer_master_wake_pids(&self) -> Option<[u32; 4]> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         if g.masters_open == 0 {
             Some([0; 4])
         } else if g.pid_overflow || g.master_pids == [0; 4] {

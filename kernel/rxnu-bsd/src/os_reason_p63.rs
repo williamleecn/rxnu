@@ -96,7 +96,7 @@ impl OsReasonSubsystem {
         frame: &SyscallFrame,
     ) -> BsdResult<i64> {
         let namespace = frame.arg0_rdi as u32;
-        if namespace == OS_REASON_INVALID || namespace > OS_REASON_MAX_VALID_NAMESPACE {
+        if !is_valid_os_reason_namespace(namespace) {
             return Err(Errno::Einval);
         }
         let code = frame.arg1_rsi;
@@ -170,7 +170,7 @@ impl OsReasonSubsystem {
         }
 
         let namespace = frame.arg1_rsi as u32;
-        if namespace == OS_REASON_INVALID || namespace > OS_REASON_MAX_VALID_NAMESPACE {
+        if !is_valid_os_reason_namespace(namespace) {
             return Err(Errno::Einval);
         }
         if target_pid == 1 {

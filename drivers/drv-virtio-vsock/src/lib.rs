@@ -23,7 +23,7 @@ use core::sync::atomic::{fence, Ordering};
 use rio_kit::ServiceInstance;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
-use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -98,7 +98,7 @@ pub struct VirtioVsockController {
     pub(crate) common_cfg_off: usize,
     pub(crate) bdf: PciBdf,
     pub(crate) telemetry_seqlock: SeqLock<VirtioVsockTelemetrySnapshot>,
-    pub(crate) state: IrqSpinLock<VirtioVsockHwState>,
+    pub(crate) state: IrqRwLock<VirtioVsockHwState>,
 }
 
 impl VirtioVsockController {
@@ -140,7 +140,7 @@ impl VirtioVsockController {
             .pci_dev
             .enable_msix_entry(0, apic_id, vector)
             .map_err(|_| KernReturn::Failure)?;
-        let st = self.state.lock();
+        let st = self.state.read();
         let mmio = st.common_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
         let c_off = self.common_cfg_off;
         for q in [VSOCK_VQ_RX, VSOCK_VQ_TX, VSOCK_VQ_EVENT] {
@@ -164,7 +164,7 @@ impl VirtioVsockController {
         if payload.len() > VIRTIO_VSOCK_MAX_SLOT_PAYLOAD || (hdr.len as usize) != payload.len() {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot_idx = select_tx_slot_index(st.tx_avail_idx);
         let page_idx = slot_idx / 2;
         let in_page_off = (slot_idx % 2) * SLOT_BUF_BYTES;
@@ -300,10 +300,10 @@ impl VirtioVsockController {
         decoded_frame
     }
 
-    /// Non-blocking poll of `VSOCK_VQ_RX` and `VSOCK_VQ_EVENT` using `try_lock`.
+    /// Non-blocking poll of `VSOCK_VQ_RX` and `VSOCK_VQ_EVENT` using `try_write`.
     pub fn try_poll_receive_frame(&self) -> Option<(VirtioVsockHdr, Vec<u8>)> {
         let _ = self.try_poll_event_queue();
-        let mut st = self.state.try_lock()?;
+        let mut st = self.state.try_write()?;
         self.poll_receive_frame_locked(&mut st)
     }
 
@@ -311,7 +311,7 @@ impl VirtioVsockController {
     /// reposts the descriptor slot, and updates `SeqLock<VirtioVsockTelemetrySnapshot>`.
     pub fn poll_receive_frame(&self) -> Option<(VirtioVsockHdr, Vec<u8>)> {
         let _ = self.poll_event_queue();
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         self.poll_receive_frame_locked(&mut st)
     }
 

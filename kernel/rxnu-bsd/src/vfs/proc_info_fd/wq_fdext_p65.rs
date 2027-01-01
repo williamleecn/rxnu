@@ -170,6 +170,8 @@ pub(in crate::vfs::proc_info_fd) fn query_proc_bsdshortinfo(
     if sid == pid {
         flags |= PROC_FLAG_SLEADER_PROCINFO;
     }
+    let pcontrol = crate::posix_spawn_abi::lookup_spawn_pcontrol(pid);
+    flags |= pcontrol_to_proc_flag_pc(pcontrol);
 
     let mut sb = [0u8; SIZEOF_PROC_BSDSHORTINFO];
     sb[0x00..0x04].copy_from_slice(&pid.to_le_bytes());
@@ -257,7 +259,8 @@ pub(in crate::vfs::proc_info_fd) fn query_proc_dynkqueueinfo(
             let mut out = alloc::vec![0u8; SIZEOF_KQUEUE_DYNINFO];
             let vst = super::encode_vinfo_stat(0, 0o020600, kq_id, uid, gid, 0, 0, 1_733_529_600);
             out[0..SIZEOF_VINFO_STAT].copy_from_slice(&vst);
-            out[SIZEOF_VINFO_STAT..SIZEOF_VINFO_STAT + 4].copy_from_slice(&0x30u32.to_le_bytes());
+            let kq_state = PROC_KQUEUE_64 | PROC_KQUEUE_QOS;
+            out[SIZEOF_VINFO_STAT..SIZEOF_VINFO_STAT + 4].copy_from_slice(&kq_state.to_le_bytes());
             let take = out.len().min(buffersize);
             out.truncate(take);
             Ok((out, take as i64))

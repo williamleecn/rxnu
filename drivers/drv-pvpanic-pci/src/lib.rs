@@ -22,7 +22,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -114,7 +114,7 @@ pub struct PvPanicPciController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<PvPanicTelemetry>,
-    state: IrqSpinLock<PvPanicHwState>,
+    state: IrqRwLock<PvPanicHwState>,
 }
 
 impl PvPanicPciController {
@@ -182,7 +182,7 @@ impl PvPanicPciController {
             bdf: dev.bdf,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(PvPanicHwState {
+            state: IrqRwLock::new(PvPanicHwState {
                 bar0_mmio,
                 _scratch_dma: Some(scratch_dma),
                 scratch_io: Some(scratch_io),
@@ -224,7 +224,7 @@ impl PvPanicPciController {
             },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(PvPanicHwState {
+            state: IrqRwLock::new(PvPanicHwState {
                 bar0_mmio: Revocable::new(mmio),
                 _scratch_dma: None,
                 scratch_io: None,
@@ -256,12 +256,12 @@ impl PvPanicPciController {
 
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
 
     /// Reads the raw 1-byte `PVPANIC_REG_EVENTS` (`offset 0x00`) value from BAR0 MMIO.
     pub fn read_events_reg(&self) -> Result<u8, KernReturn> {
-        let st = self.state.lock();
+        let st = self.state.read();
         let mmio = st.bar0_mmio.try_access().ok_or(KernReturn::Failure)?;
         kfail(mmio.read_u8(PVPANIC_REG_EVENTS))
     }
@@ -269,7 +269,7 @@ impl PvPanicPciController {
     /// Writes a non-fatal event byte to BAR0 `PVPANIC_REG_EVENTS`, strictly masking out
     /// `PVPANIC_PANICKED (0x01)` (`val & !PVPANIC_PANICKED`) so QEMU is NEVER paused or halted.
     pub fn write_nonfatal_events(&self, requested_events: u8) -> Result<u8, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let safe_val = sanitize_nonfatal_pvpanic_write(requested_events) & st.snap.host_caps;
         if (safe_val & PVPANIC_CRASH_LOADED) == 0 {
             return Ok(0);
@@ -308,7 +308,7 @@ impl PvPanicPciController {
     /// unrecoverable terminal kernel panics; NEVER invoked by `probe`, `arm_crash_loaded`,
     /// `/dev/pvpanic0` ioctls, `#185 sys_panic_with_data`, or `pvpanicctl`.
     pub fn trigger_fatal_panic_mmio(&self) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if (st.snap.host_caps & PVPANIC_PANICKED) == 0 {
             return Err(KernReturn::NotSupported);
         }

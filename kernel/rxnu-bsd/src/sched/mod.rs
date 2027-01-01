@@ -471,8 +471,98 @@ impl SchedulerInner {
     }
 }
 
+pub struct CachedRootVfsWriteGuard<'a> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, Option<Arc<crate::vfs::RamFs>>>,
+    is_set: &'a core::sync::atomic::AtomicBool,
+}
+
+impl core::ops::Deref for CachedRootVfsWriteGuard<'_> {
+    type Target = Option<Arc<crate::vfs::RamFs>>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for CachedRootVfsWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for CachedRootVfsWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.is_set.store(self.guard.is_some(), Ordering::Release);
+    }
+}
+
+/// `IrqRwLock`-backed cached preempt root VFS paired with an `AtomicBool` set mirror so unset
+/// checks are 0-lock and concurrent timer/preempt ticks clone `Arc<RamFs>` under shared `.read()`.
+pub struct SyncedCachedRootVfs {
+    inner: rxnu_hal::sync::IrqRwLock<Option<Arc<crate::vfs::RamFs>>>,
+    is_set: core::sync::atomic::AtomicBool,
+}
+
+impl SyncedCachedRootVfs {
+    pub const fn new() -> Self {
+        Self {
+            inner: rxnu_hal::sync::IrqRwLock::new(None),
+            is_set: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub fn is_set(&self) -> bool {
+        self.is_set.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Option<Arc<crate::vfs::RamFs>>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    pub fn read_cloned(&self) -> Option<Arc<crate::vfs::RamFs>> {
+        if !self.is_set() {
+            return None;
+        }
+        self.inner.read().as_ref().cloned()
+    }
+
+    #[inline]
+    pub fn write(&self) -> CachedRootVfsWriteGuard<'_> {
+        CachedRootVfsWriteGuard {
+            guard: self.inner.write(),
+            is_set: &self.is_set,
+        }
+    }
+
+    /// Legacy compatibility shim for untouched sibling callers using `.lock()`.
+    #[inline]
+    pub fn lock(&self) -> CachedRootVfsWriteGuard<'_> {
+        self.write()
+    }
+}
+
 pub(crate) static GLOBAL_PREEMPT_SCHED: IrqSpinLock<Option<SchedulerInner>> = IrqSpinLock::new(None);
-pub(crate) static CACHED_PREEMPT_ROOT_VFS: IrqSpinLock<Option<Arc<crate::vfs::RamFs>>> = IrqSpinLock::new(None);
+pub(crate) static CACHED_PREEMPT_ROOT_VFS: SyncedCachedRootVfs = SyncedCachedRootVfs::new();
+
+#[inline]
+pub fn cached_preempt_root_vfs_is_set() -> bool {
+    CACHED_PREEMPT_ROOT_VFS.is_set()
+}
+
+#[inline]
+pub fn cached_preempt_root_vfs_cloned() -> Option<Arc<crate::vfs::RamFs>> {
+    CACHED_PREEMPT_ROOT_VFS.read_cloned()
+}
+
+#[inline]
+pub fn set_cached_preempt_root_vfs(vfs: Option<Arc<crate::vfs::RamFs>>) {
+    *CACHED_PREEMPT_ROOT_VFS.write() = vfs;
+}
 
 pub(crate) fn is_multi_task_preempt_active() -> bool {
     GLOBAL_PREEMPT_SCHED

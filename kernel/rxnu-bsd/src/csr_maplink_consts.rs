@@ -22,12 +22,14 @@ pub const SYS_COALITION_POLICY_GET_NUM: u32 = 557;
 pub const KERN_CSR_MAPLINK_SUMMARY_OID: i32 = 171;
 pub const CTL_KERN_CSR_MAPLINK_SUMMARY: i32 = KERN_CSR_MAPLINK_SUMMARY_OID;
 
-/// System Integrity Protection (`CSR_ALLOW_*`) configuration flags (`xnu/bsd/sys/csr.h`).
+/// System Integrity Protection (`CSR_ALLOW_*`) configuration flags (`xnu-12377.121.6/bsd/sys/csr.h`).
 pub const CSR_ALLOW_UNTRUSTED_KEXTS: u32 = 1 << 0;
 pub const CSR_ALLOW_UNRESTRICTED_FS: u32 = 1 << 1;
 pub const CSR_ALLOW_TASK_FOR_PID: u32 = 1 << 2;
 pub const CSR_ALLOW_KERNEL_DEBUGGER: u32 = 1 << 3;
 pub const CSR_ALLOW_APPLE_INTERNAL: u32 = 1 << 4;
+/// Deprecated alias for `CSR_ALLOW_UNRESTRICTED_DTRACE` (`xnu-12377.121.6/bsd/sys/csr.h`).
+pub const CSR_ALLOW_DESTRUCTIVE_DTRACE: u32 = 1 << 5;
 pub const CSR_ALLOW_UNRESTRICTED_DTRACE: u32 = 1 << 5;
 pub const CSR_ALLOW_UNRESTRICTED_NVRAM: u32 = 1 << 6;
 pub const CSR_ALLOW_DEVICE_CONFIGURATION: u32 = 1 << 7;
@@ -38,8 +40,48 @@ pub const CSR_ALLOW_UNAUTHENTICATED_ROOT: u32 = 1 << 11;
 pub const CSR_ALLOW_RESEARCH_GUESTS: u32 = 1 << 12;
 pub const CSR_ALLOW_EXEC_MAPPED_FILES: u32 = 1 << 13;
 
-/// Bitmask of all valid Darwin 24 SIP `CSR_ALLOW_*` bits (`bits 0..=13`, `0x0000_3FFF`).
-pub const CSR_VALID_FLAGS_MASK: u32 = 0x0000_3FFF;
+/// Exact Darwin 25 `CSR_VALID_FLAGS` bitmask (`xnu-12377.121.6/bsd/sys/csr.h`, bits `0..=12`, `0x0000_1FFF`).
+pub const CSR_VALID_FLAGS: u32 = CSR_ALLOW_UNTRUSTED_KEXTS
+    | CSR_ALLOW_UNRESTRICTED_FS
+    | CSR_ALLOW_TASK_FOR_PID
+    | CSR_ALLOW_KERNEL_DEBUGGER
+    | CSR_ALLOW_APPLE_INTERNAL
+    | CSR_ALLOW_UNRESTRICTED_DTRACE
+    | CSR_ALLOW_UNRESTRICTED_NVRAM
+    | CSR_ALLOW_DEVICE_CONFIGURATION
+    | CSR_ALLOW_ANY_RECOVERY_OS
+    | CSR_ALLOW_UNAPPROVED_KEXTS
+    | CSR_ALLOW_EXECUTABLE_POLICY_OVERRIDE
+    | CSR_ALLOW_UNAUTHENTICATED_ROOT
+    | CSR_ALLOW_RESEARCH_GUESTS;
+
+/// Flags that are always enforced even on BaseSystem/recovery overrides (`xnu-12377.121.6/bsd/sys/csr.h`).
+pub const CSR_ALWAYS_ENFORCED_FLAGS: u32 =
+    CSR_ALLOW_DEVICE_CONFIGURATION | CSR_ALLOW_ANY_RECOVERY_OS;
+
+/// Flags set by `csrutil disable` (`xnu-12377.121.6/bsd/sys/csr.h`, bits `0..=6`, `0x0000_007F`).
+pub const CSR_DISABLE_FLAGS: u32 = CSR_ALLOW_UNTRUSTED_KEXTS
+    | CSR_ALLOW_UNRESTRICTED_FS
+    | CSR_ALLOW_TASK_FOR_PID
+    | CSR_ALLOW_KERNEL_DEBUGGER
+    | CSR_ALLOW_APPLE_INTERNAL
+    | CSR_ALLOW_UNRESTRICTED_DTRACE
+    | CSR_ALLOW_UNRESTRICTED_NVRAM;
+
+/// CSR capabilities granted by the booter (`xnu-12377.121.6/bsd/sys/csr.h`).
+pub const CSR_CAPABILITY_UNLIMITED: u32 = 1 << 0;
+pub const CSR_CAPABILITY_CONFIG: u32 = 1 << 1;
+pub const CSR_CAPABILITY_APPLE_INTERNAL: u32 = 1 << 2;
+
+/// Bitmask of all valid Darwin 25 CSR capability bits (`0x0000_0007`).
+pub const CSR_VALID_CAPABILITIES: u32 =
+    CSR_CAPABILITY_UNLIMITED | CSR_CAPABILITY_CONFIG | CSR_CAPABILITY_APPLE_INTERNAL;
+
+/// Default CSR capabilities for `BaseSystem.dmg` boot (`CSR_CAPABILITY_APPLE_INTERNAL` cleared).
+pub const CSR_DEFAULT_CAPABILITIES: u32 = CSR_CAPABILITY_UNLIMITED | CSR_CAPABILITY_CONFIG;
+
+/// Extended RXNU bitmask including `CSR_ALLOW_EXEC_MAPPED_FILES` (`bits 0..=13`, `0x0000_3FFF`).
+pub const CSR_VALID_FLAGS_MASK: u32 = CSR_VALID_FLAGS | CSR_ALLOW_EXEC_MAPPED_FILES;
 
 /// Default active SIP configuration for macOS 15.2 `BaseSystem.dmg` boot (`0x0000_066F`, `CSR_ALLOW_APPLE_INTERNAL` cleared).
 pub const CSR_DEFAULT_BASESYSTEM_CONFIG: u32 = 0x0000_066F;
@@ -52,6 +94,9 @@ pub const CSR_SYSCALL_GET_ACTIVE_CONFIG: u32 = 1;
 
 /// `#483 csrctl` operation selector: copy out 32-bit pending NVRAM SIP config to `*useraddr` (`2`).
 pub const CSR_SYSCALL_GET_PENDING_CONFIG: u32 = 2;
+
+/// `#483 csrctl` RXNU operation selector: copy out 32-bit active CSR capabilities to `*useraddr` (`3`).
+pub const CSR_SYSCALL_GET_CAPABILITIES_RXNU: u32 = 3;
 
 /// `#483 csrctl` RXNU privileged operation selector: update active SIP config (`0x5258`, `'RX'`).
 pub const CSR_SYSCALL_SET_ACTIVE_CONFIG_RXNU: u32 = 0x5258;

@@ -22,7 +22,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -37,7 +37,7 @@ pub struct IvshmemPciController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<IvshmemTelemetry>,
-    state: IrqSpinLock<IvshmemHwState>,
+    state: IrqRwLock<IvshmemHwState>,
 }
 
 impl IvshmemPciController {
@@ -121,7 +121,7 @@ impl IvshmemPciController {
             bdf: dev.bdf,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(IvshmemHwState {
+            state: IrqRwLock::new(IvshmemHwState {
                 bar0: BarAperture::Mmio(bar0_mmio),
                 bar2: BarAperture::Mmio(bar2_mmio),
                 _scratch_dma: Some(scratch_dma),
@@ -162,7 +162,7 @@ impl IvshmemPciController {
             },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(IvshmemHwState {
+            state: IrqRwLock::new(IvshmemHwState {
                 bar0: BarAperture::Mmio(Revocable::new(bar0)),
                 bar2: BarAperture::Mmio(Revocable::new(bar2)),
                 _scratch_dma: None,
@@ -209,7 +209,7 @@ impl IvshmemPciController {
             },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(IvshmemHwState {
+            state: IrqRwLock::new(IvshmemHwState {
                 bar0: BarAperture::Simulated(bar0_buf),
                 bar2: BarAperture::Simulated(bar2_buf),
                 _scratch_dma: None,
@@ -243,37 +243,37 @@ impl IvshmemPciController {
 
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
 
     /// Reads BAR0 `IVSHMEM_REG_INTRMASK` (`offset 0x00`).
     pub fn read_intr_mask(&self) -> Result<u32, KernReturn> {
-        self.state.lock().bar0.read_u32_le(IVSHMEM_REG_INTRMASK)
+        self.state.read().bar0.read_u32_le(IVSHMEM_REG_INTRMASK)
     }
 
     /// Writes BAR0 `IVSHMEM_REG_INTRMASK` (`offset 0x00`).
     pub fn write_intr_mask(&self, mask: u32) -> Result<(), KernReturn> {
         self.state
-            .lock()
+            .write()
             .bar0
             .write_u32_le(IVSHMEM_REG_INTRMASK, mask)
     }
 
     /// Reads BAR0 `IVSHMEM_REG_INTRSTATUS` (`offset 0x04`).
     pub fn read_intr_status(&self) -> Result<u32, KernReturn> {
-        self.state.lock().bar0.read_u32_le(IVSHMEM_REG_INTRSTATUS)
+        self.state.read().bar0.read_u32_le(IVSHMEM_REG_INTRSTATUS)
     }
 
     /// Reads back the last 32-bit word latched at BAR0 `IVSHMEM_REG_DOORBELL` (`offset 0x0C`).
     pub fn read_doorbell_latch(&self) -> Result<u32, KernReturn> {
-        self.state.lock().bar0.read_u32_le(IVSHMEM_REG_DOORBELL)
+        self.state.read().bar0.read_u32_le(IVSHMEM_REG_DOORBELL)
     }
 
     /// Writes `encode_doorbell_reg(peer_id, vector)` (`((peer_id << 16) | vector)`) to BAR0
     /// `IVSHMEM_REG_DOORBELL` (`0x0C`), updates `SeqLock<IvshmemTelemetry>`, and returns the written `u32`.
     pub fn ring_doorbell(&self, peer_id: u16, vector: u16) -> Result<u32, KernReturn> {
         let reg_val = encode_doorbell_reg(peer_id, vector);
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.bar0.write_u32_le(IVSHMEM_REG_DOORBELL, reg_val)?;
         if let Some(ref vtd) = self.vtd {
             let fsts = kfail(vtd.fault_status())?;
@@ -295,7 +295,7 @@ impl IvshmemPciController {
     /// reads bytes from BAR2 shared memory via 64-bit/8-bit MMIO accesses, updates `shm_reads` and
     /// `bytes_transferred` in `SeqLock<IvshmemTelemetry>`, and returns `Ok(bytes_read)`.
     pub fn read_shm_at(&self, offset: usize, dst: &mut [u8]) -> Result<usize, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let bytes_read = st.bar2.read_bytes(offset, dst)?;
         if let Some(ref vtd) = self.vtd {
             let fsts = kfail(vtd.fault_status())?;
@@ -318,7 +318,7 @@ impl IvshmemPciController {
     /// writes `src` into BAR2 shared memory via 64-bit/8-bit MMIO accesses, updates `shm_writes` and
     /// `bytes_transferred` in `SeqLock<IvshmemTelemetry>`, and returns `Ok(src.len())`.
     pub fn write_shm_at(&self, offset: usize, src: &[u8]) -> Result<usize, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let bytes_written = st.bar2.write_bytes(offset, src)?;
         if let Some(ref vtd) = self.vtd {
             let fsts = kfail(vtd.fault_status())?;

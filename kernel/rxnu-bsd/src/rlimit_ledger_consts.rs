@@ -32,6 +32,13 @@ pub const RLIMIT_WAKEUPS_MONITOR: i32 = 0x1;
 pub const RLIMIT_CPU_USAGE_MONITOR: i32 = 0x2;
 pub const RLIMIT_THREAD_CPULIMITS: i32 = 0x3;
 pub const RLIMIT_FOOTPRINT_INTERVAL: i32 = 0x4;
+pub const FOOTPRINT_INTERVAL_RESET: u32 = 0x1;
+/// Source compatibility alias (`xnu-12377.121.6/bsd/sys/resource.h`).
+pub const RLIMIT_RSS: i32 = RLIMIT_AS as i32;
+
+/// Process scheduling priority bounds (`xnu-12377.121.6/bsd/sys/resource.h`).
+pub const PRIO_MIN: i32 = -20;
+pub const PRIO_MAX: i32 = 20;
 
 // `proc_pid_rusage` (`SYS_PROC_INFO = #336`, `PROC_INFO_CALL_PIDRUSAGE = 9`) flavors & exact `x86_64` wire sizes
 pub const RUSAGE_INFO_V0: i32 = 0;
@@ -41,6 +48,9 @@ pub const RUSAGE_INFO_V3: i32 = 3;
 pub const RUSAGE_INFO_V4: i32 = 4;
 pub const RUSAGE_INFO_V5: i32 = 5;
 pub const RUSAGE_INFO_V6: i32 = 6;
+pub const RUSAGE_INFO_CURRENT: i32 = RUSAGE_INFO_V6;
+/// `ri_proc_flags` bit indicating the process has reslid the shared cache (`resource.h`).
+pub const RU_PROC_RUNS_RESLIDE: u64 = 0x0000_0001;
 
 pub const SIZEOF_RUSAGE_INFO_V0: usize = 96;
 pub const SIZEOF_RUSAGE_INFO_V1: usize = 144;

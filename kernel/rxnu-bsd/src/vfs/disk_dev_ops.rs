@@ -6,6 +6,7 @@ use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::vfs::disk_consts::*;
 use alloc::{format, sync::Arc};
+use core::sync::atomic::Ordering;
 use rxnu_storage::BlockDevice;
 
 impl VirtualDiskDevice {
@@ -336,6 +337,14 @@ impl VirtualDiskDevice {
                 Ok(0)
             }
             DKIOCUNMAP => self.handle_unmap_ioctl(proc, arg_uptr),
+            DKIOCFORMAT => self.handle_format_ioctl(proc, arg_uptr),
+            DKIOCCORESTORAGE => write_bytes(&[0u8; DK_CORESTORAGE_INFO_SIZE]),
+            DKIOCGETPROVISIONSTATUS => self.handle_get_provision_status_ioctl(proc, arg_uptr),
+            DKIOCGETERRORDESCRIPTION => self.handle_get_error_description_ioctl(proc, arg_uptr),
+            DKIOCLOCKPHYSICALEXTENTS => self.handle_lock_physical_extents_ioctl(),
+            DKIOCUNLOCKPHYSICALEXTENTS => self.handle_unlock_physical_extents_ioctl(),
+            DKIOCGETPHYSICALEXTENT => self.handle_get_physical_extent_ioctl(proc, arg_uptr),
+            DKIOCSETTIER => self.handle_set_tier_ioctl(proc, arg_uptr),
             DKIOCEJECT => {
                 if crate::vfs::diskimages2_bridge::try_eject_diskimages2_unit(
                     &proc.vfs,
@@ -352,5 +361,232 @@ impl VirtualDiskDevice {
             DKIOCREQUESTIDLE | DKIOCQUIESCE_NOOP => Ok(0),
             _ => Err(Errno::Enotty),
         }
+    }
+
+    fn handle_format_ioctl(&self, proc: &BsdProcess, arg_uptr: u64) -> BsdResult<i64> {
+        if !self.writable {
+            return Err(Errno::Erofs);
+        }
+        if arg_uptr == 0 {
+            return Err(Errno::Efault);
+        }
+        let raw = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(arg_uptr, DK_FORMAT_CAPACITY_SIZE)
+            .map_err(Errno::from_kern_return)?;
+        let block_count = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let block_size = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if block_count == 0
+            || block_size < 512
+            || block_size > 65_536
+            || !block_size.is_power_of_two()
+        {
+            return Err(Errno::Einval);
+        }
+        let req_bytes = block_count
+            .checked_mul(block_size as u64)
+            .ok_or(Errno::Einval)?;
+        if req_bytes > self.total_bytes() {
+            return Err(Errno::Einval);
+        }
+        Ok(0)
+    }
+
+    fn handle_get_provision_status_ioctl(
+        &self,
+        proc: &BsdProcess,
+        arg_uptr: u64,
+    ) -> BsdResult<i64> {
+        if arg_uptr == 0 {
+            return Err(Errno::Efault);
+        }
+        let mut vm = proc.task.vm.lock();
+        let mut req = vm
+            .read_user_bytes(arg_uptr, DK_PROVISION_STATUS_SIZE)
+            .map_err(Errno::from_kern_return)?;
+        let offset = u64::from_le_bytes(req[0..8].try_into().unwrap());
+        let length = u64::from_le_bytes(req[8..16].try_into().unwrap());
+        let options = u64::from_le_bytes(req[16..24].try_into().unwrap());
+        let extents_cnt = u32::from_le_bytes(req[28..32].try_into().unwrap());
+        let extents_ptr = u64::from_le_bytes(req[32..40].try_into().unwrap());
+
+        if options != 0 {
+            return Err(Errno::Einval);
+        }
+        let cap = self.total_bytes();
+        if offset > cap || (offset == cap && length > 0) {
+            return Err(Errno::Einval);
+        }
+        let eff_len = if length == 0 {
+            cap.saturating_sub(offset)
+        } else {
+            let end = offset.checked_add(length).ok_or(Errno::Einval)?;
+            if end > cap {
+                return Err(Errno::Einval);
+            }
+            length
+        };
+
+        let out_cnt: u32 = if eff_len == 0 {
+            0
+        } else if extents_cnt == 0 {
+            // Probe mode: report that 1 mapped extent covers the range.
+            1
+        } else if extents_ptr == 0 {
+            return Err(Errno::Efault);
+        } else {
+            let mut ext = [0u8; DK_PROVISION_EXTENT_SIZE];
+            ext[0..8].copy_from_slice(&offset.to_le_bytes());
+            ext[8..16].copy_from_slice(&eff_len.to_le_bytes());
+            ext[16] = DK_PROVISION_TYPE_MAPPED;
+            vm.write_user_bytes(extents_ptr, &ext)
+                .map_err(Errno::from_kern_return)?;
+            1
+        };
+
+        req[28..32].copy_from_slice(&out_cnt.to_le_bytes());
+        vm.write_user_bytes(arg_uptr, &req)
+            .map_err(Errno::from_kern_return)?;
+        Ok(0)
+    }
+
+    fn handle_get_error_description_ioctl(
+        &self,
+        proc: &BsdProcess,
+        arg_uptr: u64,
+    ) -> BsdResult<i64> {
+        if arg_uptr == 0 {
+            return Err(Errno::Efault);
+        }
+        let mut vm = proc.task.vm.lock();
+        let mut req = vm
+            .read_user_bytes(arg_uptr, DK_ERROR_DESCRIPTION_SIZE)
+            .map_err(Errno::from_kern_return)?;
+        let desc_size = u64::from_le_bytes(req[16..24].try_into().unwrap());
+        let desc_ptr = u64::from_le_bytes(req[24..32].try_into().unwrap());
+        if desc_ptr != 0 && desc_size > 0 {
+            vm.write_user_bytes(desc_ptr, &[0u8])
+                .map_err(Errno::from_kern_return)?;
+        }
+        req[0..8].copy_from_slice(&0u64.to_le_bytes());
+        req[8..16].copy_from_slice(&0u64.to_le_bytes());
+        req[16..24].copy_from_slice(&0u64.to_le_bytes());
+        vm.write_user_bytes(arg_uptr, &req)
+            .map_err(Errno::from_kern_return)?;
+        Ok(0)
+    }
+
+    fn handle_lock_physical_extents_ioctl(&self) -> BsdResult<i64> {
+        let mut cur = self.physical_extents_lock_depth.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(1).ok_or(Errno::Einval)?;
+            match self.physical_extents_lock_depth.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(0),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn handle_unlock_physical_extents_ioctl(&self) -> BsdResult<i64> {
+        let mut cur = self.physical_extents_lock_depth.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return Err(Errno::Einval);
+            }
+            match self.physical_extents_lock_depth.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(0),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn handle_get_physical_extent_ioctl(
+        &self,
+        proc: &BsdProcess,
+        arg_uptr: u64,
+    ) -> BsdResult<i64> {
+        if arg_uptr == 0 {
+            return Err(Errno::Efault);
+        }
+        let mut vm = proc.task.vm.lock();
+        let raw = vm
+            .read_user_bytes(arg_uptr, DK_PHYSICAL_EXTENT_SIZE)
+            .map_err(Errno::from_kern_return)?;
+        let offset = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let length = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let bs = (self.block_size.max(512)) as u64;
+        let cap = self.total_bytes();
+        if length == 0 || (offset % bs) != 0 || (length % bs) != 0 {
+            return Err(Errno::Einval);
+        }
+        let end = offset.checked_add(length).ok_or(Errno::Einval)?;
+        if end > cap {
+            return Err(Errno::Einval);
+        }
+        let mut out = [0u8; DK_PHYSICAL_EXTENT_SIZE];
+        out[0..8].copy_from_slice(&offset.to_le_bytes());
+        out[8..16].copy_from_slice(&length.to_le_bytes());
+        out[28..32].copy_from_slice(&self.rdev().to_le_bytes());
+        vm.write_user_bytes(arg_uptr, &out)
+            .map_err(Errno::from_kern_return)?;
+        Ok(0)
+    }
+
+    fn handle_set_tier_ioctl(&self, proc: &BsdProcess, arg_uptr: u64) -> BsdResult<i64> {
+        if !self.writable {
+            return Err(Errno::Erofs);
+        }
+        if arg_uptr == 0 {
+            return Err(Errno::Efault);
+        }
+        let (extents_va, extents_cnt, tier) = {
+            let mut vm = proc.task.vm.lock();
+            let raw = vm
+                .read_user_bytes(arg_uptr, DK_SET_TIER_SIZE)
+                .map_err(Errno::from_kern_return)?;
+            let ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let cnt = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let t = raw[12];
+            (ptr, cnt, t)
+        };
+        if tier > DK_TIER_MAX || extents_cnt > 65_536 {
+            return Err(Errno::Einval);
+        }
+        if extents_cnt == 0 {
+            return Ok(0);
+        }
+        if extents_va == 0 {
+            return Err(Errno::Efault);
+        }
+        let capped_cnt = (extents_cnt as usize).min(4096);
+        let raw_extents = proc
+            .task
+            .vm
+            .lock()
+            .read_user_bytes(extents_va, capped_cnt * 16)
+            .map_err(Errno::from_kern_return)?;
+        let cap = self.total_bytes();
+        for i in 0..capped_cnt {
+            let base = i * 16;
+            let off = u64::from_le_bytes(raw_extents[base..base + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(raw_extents[base + 8..base + 16].try_into().unwrap());
+            let end = off.checked_add(len).ok_or(Errno::Einval)?;
+            if end > cap {
+                return Err(Errno::Einval);
+            }
+        }
+        Ok(0)
     }
 }

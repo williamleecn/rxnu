@@ -56,12 +56,12 @@ impl VirtioVsockController {
     }
 
     pub fn try_poll_event_queue(&self) -> Option<u32> {
-        let mut st = self.state.try_lock()?;
+        let mut st = self.state.try_write()?;
         self.poll_event_queue_locked(&mut st)
     }
 
     pub fn poll_event_queue(&self) -> Option<u32> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         self.poll_event_queue_locked(&mut st)
     }
 

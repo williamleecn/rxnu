@@ -9,7 +9,7 @@ use bus_pcie::{PciBus, PciDevice, PciMatchRule};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -380,7 +380,7 @@ impl Driver<PciBus> for IntelHdaDriver {
             pcm_writes: AtomicU64::new(0),
             dma_bytes_submitted: AtomicU64::new(0),
             last_hw_lpib: AtomicU32::new(0),
-            hw: IrqSpinLock::new(hw),
+            hw: IrqRwLock::new(hw),
         });
 
         // Submit an initial 4 KiB 48 kHz stereo PCM calibration burst to verify VT-d BDL DMA & LPIB!

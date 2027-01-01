@@ -7,10 +7,10 @@ use super::{
     raw_unmap_4k_in_pml4, PagePerms, PhysAddr, PhysFrame, VirtAddr, GLOBAL_COMMPAGE_PHYS,
     KERNEL_PMAP, PAGE_SIZE,
 };
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqRwLock;
 use crate::HalError;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rxnu_boot_proto::COMM_PAGE64_BASE_ADDR;
 
 #[path = "pmap_raw_batch.rs"]
@@ -52,7 +52,8 @@ struct UserPmapInner {
 /// Independent per-process 4-level `CR3` page table (`UserPmap`).
 pub struct UserPmap {
     cr3_phys_cached: u64,
-    inner: IrqSpinLock<UserPmapInner>,
+    mapped_page_count: AtomicUsize,
+    inner: IrqRwLock<UserPmapInner>,
 }
 
 impl UserPmap {
@@ -70,6 +71,7 @@ impl UserPmap {
         }
         let mut pt_frames = Vec::new();
         let cp_pa = GLOBAL_COMMPAGE_PHYS.load(Ordering::Acquire);
+        let mut initial_pages = 0usize;
         if cp_pa != 0 {
             unsafe {
                 let _ = raw_map_4k_in_pml4(
@@ -80,10 +82,12 @@ impl UserPmap {
                     Some(&mut pt_frames),
                 )?;
             }
+            initial_pages = 1;
         }
         Ok(Self {
             cr3_phys_cached: user_pml4_pa,
-            inner: IrqSpinLock::new(UserPmapInner {
+            mapped_page_count: AtomicUsize::new(initial_pages),
+            inner: IrqRwLock::new(UserPmapInner {
                 pml4_frame,
                 pt_frames,
                 #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
@@ -96,7 +100,8 @@ impl UserPmap {
     pub fn new_host_simulated() -> Self {
         Self {
             cr3_phys_cached: 0,
-            inner: IrqSpinLock::new(UserPmapInner {
+            mapped_page_count: AtomicUsize::new(0),
+            inner: IrqRwLock::new(UserPmapInner {
                 pml4_frame: PhysFrame { phys_addr: 0 },
                 pt_frames: Vec::new(),
                 sim: Some(SimPmap::new()),
@@ -110,8 +115,32 @@ impl UserPmap {
     }
 
     #[inline]
+    pub fn mapped_count(&self) -> usize {
+        self.mapped_page_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn pt_frame_count(&self) -> usize {
-        self.inner.lock().pt_frames.len()
+        self.inner.read().pt_frames.len()
+    }
+
+    #[inline]
+    fn sub_mapped_count(&self, delta: usize) {
+        if delta != 0 {
+            let mut cur = self.mapped_page_count.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(delta);
+                match self.mapped_page_count.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
     }
 
     pub fn map_4k(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
@@ -119,13 +148,21 @@ impl UserPmap {
             return Err(HalError::OutOfBounds);
         }
         let (pml4_pa, replaced) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             if let Some(ref sim) = g.sim {
-                return sim.map_4k(vaddr, phys_addr, perms);
+                let existed = sim.translate(vaddr).is_some();
+                let res = sim.map_4k(vaddr, phys_addr, perms);
+                if res.is_ok() && !existed {
+                    self.mapped_page_count.fetch_add(1, Ordering::Release);
+                }
+                return res;
             }
             let pa = g.pml4_frame.phys_addr();
             let rep = unsafe { raw_map_4k_in_pml4(pa, vaddr, phys_addr, perms, Some(&mut g.pt_frames))? };
+            if !rep {
+                self.mapped_page_count.fetch_add(1, Ordering::Release);
+            }
             (pa, rep)
         };
         if replaced {
@@ -139,13 +176,21 @@ impl UserPmap {
             return Err(HalError::OutOfBounds);
         }
         let (pml4_pa, replaced) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             if let Some(ref sim) = g.sim {
-                return sim.map_4k_user_jit(vaddr, paddr, perms);
+                let existed = sim.translate(vaddr).is_some();
+                let res = sim.map_4k_user_jit(vaddr, paddr, perms);
+                if res.is_ok() && !existed {
+                    self.mapped_page_count.fetch_add(1, Ordering::Release);
+                }
+                return res;
             }
             let pa = g.pml4_frame.phys_addr();
             let rep = unsafe { raw_map_4k_in_pml4_opts(pa, vaddr, paddr, perms, true, Some(&mut g.pt_frames))? };
+            if !rep {
+                self.mapped_page_count.fetch_add(1, Ordering::Release);
+            }
             (pa, rep)
         };
         if replaced {
@@ -160,13 +205,35 @@ impl UserPmap {
         }
         validate_user_slice(start_vaddr, phys_addrs)?;
         let (pml4_pa, any_replaced) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             if let Some(ref sim) = g.sim {
-                return sim.map_4k_slice(start_vaddr, phys_addrs, perms);
+                let mut newly = 0usize;
+                for i in 0..phys_addrs.len() {
+                    if sim.translate(start_vaddr + (i as u64) * PAGE_SIZE as u64).is_none() {
+                        newly += 1;
+                    }
+                }
+                let res = sim.map_4k_slice(start_vaddr, phys_addrs, perms);
+                if res.is_ok() && newly != 0 {
+                    self.mapped_page_count.fetch_add(newly, Ordering::Release);
+                }
+                return res;
             }
             let pa = g.pml4_frame.phys_addr();
-            let any_rep = unsafe { raw_map_4k_slice_in_pml4(pa, start_vaddr, phys_addrs, perms, Some(&mut g.pt_frames))? };
+            let (newly, any_rep) = unsafe {
+                let mut newly = 0usize;
+                for i in 0..phys_addrs.len() {
+                    if raw_translate_in_pml4(pa, start_vaddr + (i as u64) * PAGE_SIZE as u64).is_none() {
+                        newly += 1;
+                    }
+                }
+                let any_rep = raw_map_4k_slice_in_pml4(pa, start_vaddr, phys_addrs, perms, Some(&mut g.pt_frames))?;
+                (newly, any_rep)
+            };
+            if newly != 0 {
+                self.mapped_page_count.fetch_add(newly, Ordering::Release);
+            }
             (pa, any_rep)
         };
         if any_replaced {
@@ -181,15 +248,24 @@ impl UserPmap {
         }
         validate_user_slice(start_vaddr, phys_addrs)?;
         let (pml4_pa, newly_borrowed, any_replaced) = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             if let Some(ref sim) = g.sim {
-                return sim.map_4k_borrowed_ro_slice(start_vaddr, phys_addrs, perms);
+                let res = sim.map_4k_borrowed_ro_slice(start_vaddr, phys_addrs, perms);
+                if let Ok(newly) = res {
+                    if newly != 0 {
+                        self.mapped_page_count.fetch_add(newly, Ordering::Release);
+                    }
+                }
+                return res;
             }
             let pa = g.pml4_frame.phys_addr();
             let (newly, rep) = unsafe {
                 raw_map_4k_borrowed_ro_slice_in_pml4(pa, start_vaddr, phys_addrs, perms, Some(&mut g.pt_frames))?
             };
+            if newly != 0 {
+                self.mapped_page_count.fetch_add(newly, Ordering::Release);
+            }
             (pa, newly, rep)
         };
         if any_replaced {
@@ -208,7 +284,7 @@ impl UserPmap {
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             if let Some(ref sim) = g.sim {
                 return sim.translate_borrowed_ro_4k(vaddr);
             }
@@ -226,7 +302,7 @@ impl UserPmap {
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             if let Some(ref sim) = g.sim {
                 return sim.unmapped_prefix_len(start_vaddr, max_pages);
             }
@@ -238,12 +314,16 @@ impl UserPmap {
         if start_vaddr >= USER_CANONICAL_END || page_count == 0 {
             return (0, None);
         }
-        let g = self.inner.lock();
+        let g = self.inner.write();
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         if let Some(ref sim) = g.sim {
-            return sim.unmap_range_4k_no_shootdown(start_vaddr, page_count);
+            let out = sim.unmap_range_4k_no_shootdown(start_vaddr, page_count);
+            self.sub_mapped_count(out.0);
+            return out;
         }
-        unsafe { raw_unmap_range_4k_in_pml4(g.pml4_frame.phys_addr(), start_vaddr, page_count, false) }
+        let out = unsafe { raw_unmap_range_4k_in_pml4(g.pml4_frame.phys_addr(), start_vaddr, page_count, false) };
+        self.sub_mapped_count(out.0);
+        out
     }
 
     pub fn update_borrowed_ro_range_no_shootdown(
@@ -256,12 +336,24 @@ impl UserPmap {
         if start_vaddr >= USER_CANONICAL_END {
             return Err(HalError::OutOfBounds);
         }
-        let g = self.inner.lock();
+        let g = self.inner.write();
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         if let Some(ref sim) = g.sim {
-            return sim.update_borrowed_ro_range_no_shootdown(start_vaddr, page_count, unmap, ro_perms);
+            let res = sim.update_borrowed_ro_range_no_shootdown(start_vaddr, page_count, unmap, ro_perms);
+            if unmap {
+                if let Ok((count, _)) = res {
+                    self.sub_mapped_count(count);
+                }
+            }
+            return res;
         }
-        unsafe { raw_update_borrowed_ro_range_in_pml4(g.pml4_frame.phys_addr(), start_vaddr, page_count, unmap, ro_perms) }
+        let res = unsafe { raw_update_borrowed_ro_range_in_pml4(g.pml4_frame.phys_addr(), start_vaddr, page_count, unmap, ro_perms) };
+        if unmap {
+            if let Ok((count, _)) = res {
+                self.sub_mapped_count(count);
+            }
+        }
+        res
     }
 
     pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
@@ -269,7 +361,7 @@ impl UserPmap {
             return Err(HalError::OutOfBounds);
         }
         let pml4_pa = {
-            let g = self.inner.lock();
+            let g = self.inner.write();
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             if let Some(ref sim) = g.sim {
                 return sim.set_perms_4k(vaddr, perms);
@@ -286,7 +378,7 @@ impl UserPmap {
         if vaddr >= USER_CANONICAL_END {
             return Err(HalError::OutOfBounds);
         }
-        let g = self.inner.lock();
+        let g = self.inner.write();
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         if let Some(ref sim) = g.sim {
             return sim.set_perms_4k(vaddr, perms);
@@ -298,7 +390,7 @@ impl UserPmap {
         if vaddr >= USER_CANONICAL_END {
             return Err(HalError::OutOfBounds);
         }
-        let g = self.inner.lock();
+        let g = self.inner.write();
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         if let Some(ref sim) = g.sim {
             return sim.set_perms_4k_user_jit_no_shootdown(vaddr, perms);
@@ -311,13 +403,18 @@ impl UserPmap {
             return Err(HalError::OutOfBounds);
         }
         let (pml4_pa, old_pa) = {
-            let g = self.inner.lock();
+            let g = self.inner.write();
             #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
             if let Some(ref sim) = g.sim {
-                return sim.unmap_4k(vaddr);
+                let res = sim.unmap_4k(vaddr);
+                if res.is_ok() {
+                    self.sub_mapped_count(1);
+                }
+                return res;
             }
             let pa = g.pml4_frame.phys_addr();
             let old = unsafe { raw_unmap_4k_in_pml4(pa, vaddr, true)? };
+            self.sub_mapped_count(1);
             (pa, old)
         };
         let _ = crate::smp_tlb::shootdown_tlb_for_cr3(pml4_pa, vaddr, 1);
@@ -328,12 +425,20 @@ impl UserPmap {
         if vaddr >= USER_CANONICAL_END {
             return Err(HalError::OutOfBounds);
         }
-        let g = self.inner.lock();
+        let g = self.inner.write();
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         if let Some(ref sim) = g.sim {
-            return sim.unmap_4k(vaddr);
+            let res = sim.unmap_4k(vaddr);
+            if res.is_ok() {
+                self.sub_mapped_count(1);
+            }
+            return res;
         }
-        unsafe { raw_unmap_4k_in_pml4(g.pml4_frame.phys_addr(), vaddr, false) }
+        let res = unsafe { raw_unmap_4k_in_pml4(g.pml4_frame.phys_addr(), vaddr, false) };
+        if res.is_ok() {
+            self.sub_mapped_count(1);
+        }
+        res
     }
 
     pub fn shootdown_tlb_range(&self, start_vaddr: u64, page_count: usize) {
@@ -352,7 +457,7 @@ impl UserPmap {
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             if let Some(ref sim) = g.sim {
                 return sim.translate(vaddr);
             }
@@ -367,7 +472,7 @@ impl UserPmap {
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             unsafe { raw_copy_from_pml4(g.pml4_frame.phys_addr(), vaddr, dst) }
         }
     }
@@ -379,7 +484,7 @@ impl UserPmap {
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         {
-            let g = self.inner.lock();
+            let g = self.inner.read();
             unsafe { raw_copy_to_pml4(g.pml4_frame.phys_addr(), vaddr, src) }
         }
     }
@@ -387,7 +492,7 @@ impl UserPmap {
 
 impl Drop for UserPmap {
     fn drop(&mut self) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         dealloc_frames_batch(&mut g.pt_frames);
         let pml4 = core::mem::replace(&mut g.pml4_frame, PhysFrame { phys_addr: 0 });
         dealloc_frame(pml4);

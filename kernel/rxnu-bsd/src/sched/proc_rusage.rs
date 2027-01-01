@@ -6,11 +6,14 @@
 //!
 //! Fast path uses a cache-line-padded 256-slot direct-mapped lock-free atomic table so steady-state
 //! syscalls and context switches never acquire a global spinlock. Hash collisions fall back to a
-//! 16-shard `IrqSpinLock<BTreeMap<u32, ProcCpuAccounting>>`.
+//! 16-shard 64B-aligned `IrqRwLock<BTreeMap<u32, Arc<OverflowProcCpuAccounting>>>` with atomic
+//! per-PID counters and zero-lock empty overflow fast-paths (`OVERFLOW_RUSAGE_COUNT` + per-shard
+//! `count`).
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 const FAST_SLOTS: usize = 256;
 const OVERFLOW_SHARDS: usize = 16;
@@ -21,6 +24,47 @@ pub struct ProcCpuAccounting {
     pub sys_ns: u64,
     pub nvcsw: u64,
     pub nivcsw: u64,
+}
+
+struct OverflowProcCpuAccounting {
+    user_ns: AtomicU64,
+    sys_ns: AtomicU64,
+    nvcsw: AtomicU64,
+    nivcsw: AtomicU64,
+}
+
+impl OverflowProcCpuAccounting {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            user_ns: AtomicU64::new(0),
+            sys_ns: AtomicU64::new(0),
+            nvcsw: AtomicU64::new(0),
+            nivcsw: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> (u64, u64, u64, u64) {
+        (
+            self.user_ns.load(Ordering::Relaxed),
+            self.sys_ns.load(Ordering::Relaxed),
+            self.nvcsw.load(Ordering::Relaxed),
+            self.nivcsw.load(Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    fn add_saturating(counter: &AtomicU64, delta: u64) {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(delta);
+            match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 #[repr(C, align(64))]
@@ -62,13 +106,27 @@ impl ProcCpuSlot {
     }
 }
 
+#[repr(C, align(64))]
+struct AlignedOverflowRusageShard {
+    map: IrqRwLock<BTreeMap<u32, Arc<OverflowProcCpuAccounting>>>,
+    count: AtomicUsize,
+}
+
+impl AlignedOverflowRusageShard {
+    const fn new() -> Self {
+        Self {
+            map: IrqRwLock::new(BTreeMap::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
 const EMPTY_SLOT: ProcCpuSlot = ProcCpuSlot::new();
 static FAST_TABLE: [ProcCpuSlot; FAST_SLOTS] = [EMPTY_SLOT; FAST_SLOTS];
 
-const EMPTY_SHARD: IrqSpinLock<BTreeMap<u32, ProcCpuAccounting>> =
-    IrqSpinLock::new(BTreeMap::new());
-static OVERFLOW_SHARDS_TABLE: [IrqSpinLock<BTreeMap<u32, ProcCpuAccounting>>; OVERFLOW_SHARDS] =
-    [EMPTY_SHARD; OVERFLOW_SHARDS];
+static OVERFLOW_RUSAGE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static OVERFLOW_SHARDS_TABLE: [AlignedOverflowRusageShard; OVERFLOW_SHARDS] =
+    [const { AlignedOverflowRusageShard::new() }; OVERFLOW_SHARDS];
 
 #[inline]
 const fn slot_index(pid: u32) -> usize {
@@ -78,6 +136,50 @@ const fn slot_index(pid: u32) -> usize {
 #[inline]
 const fn shard_index(pid: u32) -> usize {
     (pid as usize) & (OVERFLOW_SHARDS - 1)
+}
+
+#[inline]
+fn with_overflow_entry(pid: u32, f: impl FnOnce(&OverflowProcCpuAccounting)) {
+    let shard = &OVERFLOW_SHARDS_TABLE[shard_index(pid)];
+    if shard.count.load(Ordering::Acquire) != 0 {
+        let g = shard.map.read();
+        if let Some(entry) = g.get(&pid) {
+            f(entry);
+            return;
+        }
+    }
+    let mut g = shard.map.write();
+    let entry = g.entry(pid).or_insert_with(|| {
+        shard.count.fetch_add(1, Ordering::Release);
+        OVERFLOW_RUSAGE_COUNT.fetch_add(1, Ordering::Release);
+        Arc::new(OverflowProcCpuAccounting::new())
+    });
+    f(entry);
+}
+
+/// Returns the total number of live PID entries stored across all overflow rusage shards.
+#[inline]
+pub fn overflow_rusage_count() -> usize {
+    OVERFLOW_RUSAGE_COUNT.load(Ordering::Acquire)
+}
+
+/// Returns the compile-time alignment (bytes) of each overflow rusage shard.
+#[inline]
+pub const fn overflow_rusage_shard_align() -> usize {
+    core::mem::align_of::<AlignedOverflowRusageShard>()
+}
+
+/// Returns the compile-time size (bytes) of each overflow rusage shard.
+#[inline]
+pub const fn overflow_rusage_shard_size() -> usize {
+    core::mem::size_of::<AlignedOverflowRusageShard>()
+}
+
+/// Returns the runtime address of overflow rusage shard `idx % OVERFLOW_SHARDS` (for alignment checks).
+#[inline]
+pub fn overflow_rusage_shard_addr(idx: usize) -> usize {
+    (&OVERFLOW_SHARDS_TABLE[idx & (OVERFLOW_SHARDS - 1)] as *const AlignedOverflowRusageShard)
+        as usize
 }
 
 /// Accumulates Ring-3 user execution time (`delta_ns`) for `pid`.
@@ -91,9 +193,9 @@ pub fn record_proc_user_slice(pid: u32, delta_ns: u64) {
         slot.user_ns.fetch_add(delta_ns, Ordering::Relaxed);
         return;
     }
-    let mut g = OVERFLOW_SHARDS_TABLE[shard_index(pid)].lock();
-    let e = g.entry(pid).or_default();
-    e.user_ns = e.user_ns.saturating_add(delta_ns);
+    with_overflow_entry(pid, |e| {
+        OverflowProcCpuAccounting::add_saturating(&e.user_ns, delta_ns);
+    });
 }
 
 /// Accumulates kernel syscall execution time (`delta_ns`) for `pid`.
@@ -107,9 +209,9 @@ pub fn record_proc_sys_slice(pid: u32, delta_ns: u64) {
         slot.sys_ns.fetch_add(delta_ns, Ordering::Relaxed);
         return;
     }
-    let mut g = OVERFLOW_SHARDS_TABLE[shard_index(pid)].lock();
-    let e = g.entry(pid).or_default();
-    e.sys_ns = e.sys_ns.saturating_add(delta_ns);
+    with_overflow_entry(pid, |e| {
+        OverflowProcCpuAccounting::add_saturating(&e.sys_ns, delta_ns);
+    });
 }
 
 /// Records a voluntary (`involuntary == false`) or involuntary (`involuntary == true`)
@@ -128,13 +230,13 @@ pub fn record_proc_ctx_switch(pid: u32, involuntary: bool) {
         }
         return;
     }
-    let mut g = OVERFLOW_SHARDS_TABLE[shard_index(pid)].lock();
-    let e = g.entry(pid).or_default();
-    if involuntary {
-        e.nivcsw = e.nivcsw.saturating_add(1);
-    } else {
-        e.nvcsw = e.nvcsw.saturating_add(1);
-    }
+    with_overflow_entry(pid, |e| {
+        if involuntary {
+            OverflowProcCpuAccounting::add_saturating(&e.nivcsw, 1);
+        } else {
+            OverflowProcCpuAccounting::add_saturating(&e.nvcsw, 1);
+        }
+    });
 }
 
 /// Returns `(user_ns, sys_ns, nvcsw, nivcsw)` for `pid` when real scheduler accounting exists.
@@ -154,12 +256,20 @@ pub fn get_proc_cpu_accounting(pid: u32) -> Option<(u64, u64, u64, u64)> {
         }
         return Some((user_ns, sys_ns, nvcsw, nivcsw));
     }
-    let g = OVERFLOW_SHARDS_TABLE[shard_index(pid)].lock();
-    let e = g.get(&pid)?;
-    if e.user_ns == 0 && e.sys_ns == 0 && e.nvcsw == 0 && e.nivcsw == 0 {
+    if OVERFLOW_RUSAGE_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    Some((e.user_ns, e.sys_ns, e.nvcsw, e.nivcsw))
+    let shard = &OVERFLOW_SHARDS_TABLE[shard_index(pid)];
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let g = shard.map.read();
+    let e = g.get(&pid)?;
+    let (user_ns, sys_ns, nvcsw, nivcsw) = e.load();
+    if user_ns == 0 && sys_ns == 0 && nvcsw == 0 && nivcsw == 0 {
+        return None;
+    }
+    Some((user_ns, sys_ns, nvcsw, nivcsw))
 }
 
 /// Clears CPU accounting state for `pid` upon process reap so its fast slot can be reused.
@@ -178,5 +288,15 @@ pub fn clear_proc_cpu_accounting(pid: u32) {
             .owner_pid
             .compare_exchange(pid, 0, Ordering::Release, Ordering::Relaxed);
     }
-    OVERFLOW_SHARDS_TABLE[shard_index(pid)].lock().remove(&pid);
+    if OVERFLOW_RUSAGE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let shard = &OVERFLOW_SHARDS_TABLE[shard_index(pid)];
+    if shard.count.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if shard.map.write().remove(&pid).is_some() {
+        shard.count.fetch_sub(1, Ordering::Release);
+        OVERFLOW_RUSAGE_COUNT.fetch_sub(1, Ordering::Release);
+    }
 }

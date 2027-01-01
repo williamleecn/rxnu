@@ -12,6 +12,7 @@ mod disk_dev_ops;
 use super::disk_consts::*;
 use crate::vfs::{RamFs, VfsEntry};
 use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rxnu_storage::BlockDevice;
 
 pub use super::disk_dev_apfs::{
@@ -131,6 +132,7 @@ pub struct VirtualDiskDevice {
     pub block_count: u64,
     pub base_bytes: u64,
     backing: Arc<DiskBackingKind>,
+    physical_extents_lock_depth: AtomicUsize,
 }
 
 struct DiskNodeSpec<'a> {
@@ -172,6 +174,7 @@ impl VirtualDiskDevice {
             block_count,
             base_bytes,
             backing,
+            physical_extents_lock_depth: AtomicUsize::new(0),
         })
     }
 
@@ -208,6 +211,11 @@ impl VirtualDiskDevice {
     #[inline]
     pub fn total_bytes(&self) -> u64 {
         self.block_count.saturating_mul(self.block_size as u64)
+    }
+
+    #[inline]
+    pub fn physical_extents_lock_depth(&self) -> usize {
+        self.physical_extents_lock_depth.load(Ordering::Acquire)
     }
 }
 

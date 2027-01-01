@@ -115,7 +115,7 @@ impl PtyPair {
     }
 
     pub fn winsize_bytes(&self) -> [u8; 8] {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let mut out = [0u8; 8];
         out[0..2].copy_from_slice(&g.rows.to_le_bytes());
         out[2..4].copy_from_slice(&g.cols.to_le_bytes());
@@ -129,7 +129,7 @@ impl PtyPair {
         if b.len() < 4 {
             return Err(Errno::Einval);
         }
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let new_rows = u16::from_le_bytes([b[0], b[1]]).max(1);
         let new_cols = u16::from_le_bytes([b[2], b[3]]).max(1);
         let new_xpix = if b.len() >= 6 {
@@ -158,7 +158,7 @@ impl PtyPair {
     }
 
     pub fn get_termios(&self) -> DarwinTermios {
-        self.inner.lock().termios
+        self.inner.read().termios
     }
 
     pub fn set_termios(&self, t: DarwinTermios, flush_input: bool) {
@@ -175,11 +175,11 @@ impl PtyPair {
     }
 
     pub fn foreground_pgid(&self) -> u32 {
-        self.inner.lock().fg_pgid
+        self.inner.read().fg_pgid
     }
 
     pub fn set_foreground_pgid(&self, pgid: u32) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         g.fg_pgid = pgid;
         if pgid > 1 {
             let mut ov = g.pid_overflow;
@@ -189,11 +189,11 @@ impl PtyPair {
     }
 
     pub fn controlling_session(&self) -> Option<u32> {
-        self.inner.lock().controlling_sid
+        self.inner.read().controlling_sid
     }
 
     pub fn set_controlling_session(&self, sid: u32, pgid: u32) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         g.controlling_sid = Some(sid);
         let mut ov = g.pid_overflow;
         if sid > 1 {
@@ -209,9 +209,39 @@ impl PtyPair {
     }
 
     pub fn clear_controlling_session(&self, caller_sid: u32) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         if g.controlling_sid == Some(caller_sid) {
             g.controlling_sid = None;
         }
+    }
+
+    #[inline]
+    pub fn modem_bits(&self) -> u32 {
+        self.modem_bits.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_modem_bits(&self, bits: u32) {
+        self.modem_bits.store(bits, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn bis_modem_bits(&self, mask: u32) -> u32 {
+        self.modem_bits.fetch_or(mask, Ordering::AcqRel) | mask
+    }
+
+    #[inline]
+    pub fn bic_modem_bits(&self, mask: u32) -> u32 {
+        self.modem_bits.fetch_and(!mask, Ordering::AcqRel) & !mask
+    }
+
+    #[inline]
+    pub fn is_exclusive(&self) -> bool {
+        self.exclusive.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_exclusive(&self, excl: bool) {
+        self.exclusive.store(excl, Ordering::Release);
     }
 }

@@ -26,7 +26,7 @@ use rxnu_hal::iommu::VtdDomain;
 use rxnu_hal::smp_tlb::{
     any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
 };
-use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -111,7 +111,7 @@ pub struct VirtioNetController {
     pub(crate) bdf: PciBdf,
     pub(crate) mac: [u8; 6],
     pub(crate) telemetry_seqlock: SeqLock<VirtioNetTelemetrySnapshot>,
-    pub(crate) state: IrqSpinLock<VirtioNetHwState>,
+    pub(crate) state: IrqRwLock<VirtioNetHwState>,
 }
 
 impl VirtioNetController {
@@ -147,7 +147,7 @@ impl VirtioNetController {
             .pci_dev
             .enable_msix_entry(0, apic_id, vector)
             .map_err(|_| KernReturn::Failure)?;
-        let st = self.state.lock();
+        let st = self.state.read();
         let mmio = st.common_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
         let c_off = self.common_cfg_off;
         for q in [0u16, 1u16] {
@@ -210,7 +210,7 @@ impl VirtioNetController {
         if eth_frame.is_empty() || VIRTIO_NET_HDR_V1_LEN + eth_frame.len() > SLOT_BUF_BYTES {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot_idx = select_tx_slot_index(st.tx_avail_idx);
         let page_idx = slot_idx / 2;
         let in_page_off = (slot_idx % 2) * SLOT_BUF_BYTES;
@@ -284,7 +284,7 @@ impl VirtioNetController {
     /// Polls the 4-slot pre-posted RX virtqueue without blocking on contended TX/config locks
     /// and without issuing a full `SeqCst` fence when no RX descriptor is ready.
     pub fn poll_receive_ethernet_frame(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.try_lock()?;
+        let mut st = self.state.try_write()?;
         let used_idx = st.rx_ring_io.read_u16(VRING_USED_IDX_OFF).ok()?;
         if used_idx == st.rx_last_used_idx {
             return None;
@@ -340,14 +340,14 @@ impl VirtioNetController {
         }
     }
 
-    /// Non-blocking batch drain of up to `max_frames` ready RX descriptors under one `try_lock()`
+    /// Non-blocking batch drain of up to `max_frames` ready RX descriptors under one `try_write()`
     /// acquisition and a single trailing `VRING_AVAIL_IDX` update + MMIO notify.
     pub fn poll_receive_ethernet_frames_batch(&self, max_frames: usize) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if max_frames == 0 {
             return out;
         }
-        let Some(mut st) = self.state.try_lock() else {
+        let Some(mut st) = self.state.try_write() else {
             return out;
         };
         let used_idx = match st.rx_ring_io.read_u16(VRING_USED_IDX_OFF) {

@@ -22,6 +22,15 @@ use super::ProcFdInfoExtSubsystem;
 mod fdinfo_ext_fileport;
 
 impl ProcFdInfoExtSubsystem {
+    /// Translates `FdEntry.guard_flags` (`GUARD_*`) into Darwin `proc_fileinfo`
+    /// `(fi_status_bits, fi_guardflags)` (`PROC_FP_GUARDED`, `PROC_FI_GUARD_*`).
+    #[inline]
+    pub const fn guard_flags_to_proc_fileinfo(guard_flags: u32) -> (u32, u32) {
+        let fi_guard = crate::syscall::proc_info_consts::guard_attrs_to_proc_fi_guardflags(guard_flags);
+        let fi_status = if fi_guard != 0 { PROC_FP_GUARDED } else { 0 };
+        (fi_status, fi_guard)
+    }
+
     fn resolve_target_fd_entry(
         proc: &BsdProcess,
         target_pid: u32,

@@ -24,7 +24,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -40,7 +40,7 @@ pub struct SdhciPciController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<SdhciTelemetry>,
-    state: IrqSpinLock<SdhciHwState>,
+    state: IrqRwLock<SdhciHwState>,
 }
 
 impl SdhciPciController {
@@ -51,7 +51,7 @@ impl SdhciPciController {
         Ok(Arc::new(Self {
             _pci_dev: None, vtd: None, bdf: PciBdf { bus: 0, device: 0, function: 0 },
             vtd_iova_active: false, telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(SdhciHwState {
+            state: IrqRwLock::new(SdhciHwState {
                 bar0, _dma_page: None, dma_io: None, _vtd_domain: None,
                 high_capacity, last_vtd_fsts: 0, snap,
             }),
@@ -91,7 +91,7 @@ impl SdhciPciController {
         Ok(Arc::new(Self {
             _pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf,
             vtd_iova_active, telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(SdhciHwState {
+            state: IrqRwLock::new(SdhciHwState {
                 bar0, _dma_page: Some(dma_page), dma_io: Some(dma_io),
                 _vtd_domain: Some(domain), high_capacity, last_vtd_fsts: post_fsts, snap,
             }),
@@ -118,7 +118,7 @@ impl SdhciPciController {
     #[inline]
     pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
     #[inline]
-    pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
+    pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
     #[inline]
     pub fn spec_version(&self) -> u16 { self.telemetry_seqlock.read().spec_version }
     #[inline]
@@ -126,12 +126,12 @@ impl SdhciPciController {
     #[inline]
     pub fn is_card_ready(&self) -> bool { self.telemetry_seqlock.read().card_ready }
     #[inline]
-    pub fn is_high_capacity(&self) -> bool { self.state.lock().high_capacity }
+    pub fn is_high_capacity(&self) -> bool { self.state.read().high_capacity }
     #[inline]
     pub fn rca(&self) -> u16 { self.telemetry_seqlock.read().rca }
 
     pub fn compute_card_arg(&self, lba: u32) -> Result<u32, KernReturn> {
-        if self.state.lock().high_capacity {
+        if self.state.read().high_capacity {
             Ok(lba)
         } else {
             lba.checked_mul(SDHCI_SECTOR_SIZE as u32).ok_or(KernReturn::InvalidArgument)
@@ -148,7 +148,7 @@ impl SdhciPciController {
     }
 
     pub fn read_sector_512(&self, lba: u32, dst: &mut [u8; 512]) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let card_arg = st.resolve_ready_arg(lba)?;
         pio_read_sector512(&mut st.bar0, card_arg, dst)?;
         if let Some(ref dma_io) = st.dma_io { stage_dma_adma2_and_bounce(dma_io, Some(dst))?; }
@@ -160,7 +160,7 @@ impl SdhciPciController {
     }
 
     pub fn write_sector_512(&self, lba: u32, src: &[u8; 512]) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let card_arg = st.resolve_ready_arg(lba)?;
         if let Some(ref dma_io) = st.dma_io { stage_dma_adma2_and_bounce(dma_io, Some(src))?; }
         pio_write_sector512(&mut st.bar0, card_arg, src)?;

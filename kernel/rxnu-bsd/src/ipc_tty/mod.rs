@@ -15,7 +15,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, IrqSpinGuard};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 
 const PTY_HANDLE_SHARDS: usize = 16;
 
@@ -223,6 +223,38 @@ impl DarwinTermios {
             c_ospeed: u64::from_le_bytes(b[64..72].try_into().unwrap()),
         })
     }
+
+    /// 44-byte Darwin ILP32 `struct termios32` wire size (`xnu/bsd/sys/termios.h`).
+    pub const SIZE_32: usize = 44;
+
+    pub fn encode_32(&self) -> [u8; Self::SIZE_32] {
+        let mut out = [0u8; Self::SIZE_32];
+        out[0..4].copy_from_slice(&(self.c_iflag as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.c_oflag as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.c_cflag as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.c_lflag as u32).to_le_bytes());
+        out[16..36].copy_from_slice(&self.c_cc);
+        out[36..40].copy_from_slice(&(self.c_ispeed as u32).to_le_bytes());
+        out[40..44].copy_from_slice(&(self.c_ospeed as u32).to_le_bytes());
+        out
+    }
+
+    pub fn decode_32(b: &[u8]) -> BsdResult<Self> {
+        if b.len() < Self::SIZE_32 {
+            return Err(Errno::Einval);
+        }
+        let mut cc = [0u8; NCCS];
+        cc.copy_from_slice(&b[16..36]);
+        Ok(Self {
+            c_iflag: u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64,
+            c_oflag: u32::from_le_bytes(b[4..8].try_into().unwrap()) as u64,
+            c_cflag: u32::from_le_bytes(b[8..12].try_into().unwrap()) as u64,
+            c_lflag: u32::from_le_bytes(b[12..16].try_into().unwrap()) as u64,
+            c_cc: cc,
+            c_ispeed: u32::from_le_bytes(b[36..40].try_into().unwrap()) as u64,
+            c_ospeed: u32::from_le_bytes(b[40..44].try_into().unwrap()) as u64,
+        })
+    }
 }
 
 struct PipeInner {
@@ -239,7 +271,7 @@ struct PipeInner {
 /// `Errno::Epipe` + `SIGPIPE` when `readers_open == 0`).
 pub struct PipeBuffer {
     handle_id: u64,
-    inner: IrqSpinLock<PipeInner>,
+    inner: IrqRwLock<PipeInner>,
     readable_bytes_atomic: AtomicUsize,
     open_writers_atomic: AtomicUsize,
     open_readers_atomic: AtomicUsize,
@@ -247,7 +279,7 @@ pub struct PipeBuffer {
 
 struct PipeInnerGuard<'a> {
     pipe: &'a PipeBuffer,
-    guard: IrqSpinGuard<'a, PipeInner>,
+    guard: IrqRwWriteGuard<'a, PipeInner>,
 }
 
 impl Deref for PipeInnerGuard<'_> {
@@ -287,7 +319,7 @@ impl PipeBuffer {
     fn lock_inner_mut(&self) -> PipeInnerGuard<'_> {
         PipeInnerGuard {
             pipe: self,
-            guard: self.inner.lock(),
+            guard: self.inner.write(),
         }
     }
 
@@ -299,7 +331,7 @@ impl PipeBuffer {
     pub fn new_unbound() -> Arc<Self> {
         Arc::new(Self {
             handle_id: NEXT_PIPE_HANDLE_ID.fetch_add(2, Ordering::Relaxed),
-            inner: IrqSpinLock::new(PipeInner {
+            inner: IrqRwLock::new(PipeInner {
                 buf: VecDeque::with_capacity(4096),
                 readers_open: 0,
                 writers_open: 0,
@@ -316,7 +348,7 @@ impl PipeBuffer {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             handle_id: NEXT_PIPE_HANDLE_ID.fetch_add(2, Ordering::Relaxed),
-            inner: IrqSpinLock::new(PipeInner {
+            inner: IrqRwLock::new(PipeInner {
                 buf: VecDeque::with_capacity(4096),
                 readers_open: 1,
                 writers_open: 1,
@@ -355,21 +387,21 @@ impl PipeBuffer {
     }
 
     pub fn record_reader_pid(&self, pid: u32) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let mut ov = g.pid_overflow;
         insert_holder_pid(&mut g.reader_pids, &mut ov, pid);
         g.pid_overflow = ov;
     }
 
     pub fn record_writer_pid(&self, pid: u32) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         let mut ov = g.pid_overflow;
         insert_holder_pid(&mut g.writer_pids, &mut ov, pid);
         g.pid_overflow = ov;
     }
 
     pub fn peer_reader_wake_pids(&self) -> Option<[u32; 4]> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         if g.readers_open == 0 {
             Some([0; 4])
         } else if g.pid_overflow || g.reader_pids == [0; 4] {
@@ -380,7 +412,7 @@ impl PipeBuffer {
     }
 
     pub fn peer_writer_wake_pids(&self) -> Option<[u32; 4]> {
-        let g = self.inner.lock();
+        let g = self.inner.read();
         if g.writers_open == 0 {
             Some([0; 4])
         } else if g.pid_overflow || g.writer_pids == [0; 4] {

@@ -4,7 +4,15 @@
 mod dev_dispatch;
 
 use super::*;
-use crate::tty_consts::{FIODTYPE, TIOCGSID, TIOCSTART, TIOCSTAT, TIOCSTOP};
+use crate::tty_consts::{
+    FIODTYPE, TIOCEXCL, TIOCGETA_32, TIOCGSID, TIOCMBIC, TIOCMBIS, TIOCMGET, TIOCMODG,
+    TIOCMODS, TIOCMSET, TIOCM_DEFAULT_ACTIVE, TIOCNXCL, TIOCSETAF_32, TIOCSETAW_32, TIOCSETA_32,
+    TIOCSTART, TIOCSTAT, TIOCSTOP,
+};
+use core::sync::atomic::{AtomicBool, AtomicU32};
+
+static CONSOLE_MODEM_BITS: AtomicU32 = AtomicU32::new(TIOCM_DEFAULT_ACTIVE);
+static CONSOLE_EXCLUSIVE: AtomicBool = AtomicBool::new(false);
 
 /// Darwin `<sys/filio.h>` (`xnu-12377.121.6/bsd/sys/filio.h`) generic descriptor ioctls.
 pub const FIOASYNC: u64 = 0x8004_667D;  // `_IOW('f', 125, int)`
@@ -336,6 +344,95 @@ pub(super) fn handle_sys_ioctl(
             }
             if let Some(pty) = pty_opt {
                 pty.set_foreground_pgid(pgid as u32);
+            }
+            Ok(0)
+        }
+        TIOCEXCL => {
+            match pty_opt {
+                Some(p) => p.set_exclusive(true),
+                None => CONSOLE_EXCLUSIVE.store(true, Ordering::Release),
+            }
+            Ok(0)
+        }
+        TIOCNXCL => {
+            match pty_opt {
+                Some(p) => p.set_exclusive(false),
+                None => CONSOLE_EXCLUSIVE.store(false, Ordering::Release),
+            }
+            Ok(0)
+        }
+        TIOCMODG | TIOCMGET => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let bits = match pty_opt {
+                Some(p) => p.modem_bits(),
+                None => CONSOLE_MODEM_BITS.load(Ordering::Acquire),
+            };
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &bits.to_le_bytes())
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
+        TIOCMODS | TIOCMSET | TIOCMBIS | TIOCMBIC => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, 4)
+                .map_err(Errno::from_kern_return)?;
+            let val = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            match (pty_opt, cmd) {
+                (Some(p), TIOCMODS | TIOCMSET) => p.set_modem_bits(val),
+                (Some(p), TIOCMBIS) => {
+                    let _ = p.bis_modem_bits(val);
+                }
+                (Some(p), TIOCMBIC) => {
+                    let _ = p.bic_modem_bits(val);
+                }
+                (None, TIOCMODS | TIOCMSET) => {
+                    CONSOLE_MODEM_BITS.store(val, Ordering::Release);
+                }
+                (None, TIOCMBIS) => {
+                    CONSOLE_MODEM_BITS.fetch_or(val, Ordering::AcqRel);
+                }
+                (None, TIOCMBIC) => {
+                    CONSOLE_MODEM_BITS.fetch_and(!val, Ordering::AcqRel);
+                }
+                _ => unreachable!(),
+            }
+            Ok(0)
+        }
+        TIOCGETA_32 => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let t = pty_opt.map(|p| p.get_termios()).unwrap_or_default();
+            proc.task
+                .vm
+                .lock()
+                .write_user_bytes(arg_uptr, &t.encode_32())
+                .map_err(Errno::from_kern_return)?;
+            Ok(0)
+        }
+        TIOCSETA_32 | TIOCSETAW_32 | TIOCSETAF_32 => {
+            if arg_uptr == 0 {
+                return Err(Errno::Efault);
+            }
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(arg_uptr, DarwinTermios::SIZE_32)
+                .map_err(Errno::from_kern_return)?;
+            let decoded = DarwinTermios::decode_32(&raw)?;
+            if let Some(pty) = pty_opt {
+                pty.set_termios(decoded, cmd == TIOCSETAF_32);
             }
             Ok(0)
         }

@@ -7,7 +7,7 @@
 
 pub use crate::graft_pgo_consts::*;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -430,5 +430,124 @@ impl GraftPgoSubsystem {
             self.special_nodes_created.load(Ordering::Relaxed),
             self.pgo_exports.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// Global registry of paths whose extents are frozen via `FSIOC_FREEZE_EXTENTS`.
+static GLOBAL_FROZEN_EXTENTS: IrqRwLock<BTreeSet<String>> = IrqRwLock::new(BTreeSet::new());
+
+/// Validates `FSIOC_SYNC_VOLUME` flags (`FSCTL_SYNC_FULLSYNC | FSCTL_SYNC_WAIT`).
+#[inline]
+pub fn validate_fsctl_sync_flags(flags: u32) -> BsdResult<()> {
+    if is_valid_fsctl_sync_flags(flags) {
+        Ok(())
+    } else {
+        Err(Errno::Einval)
+    }
+}
+
+/// Validates `FSCTL_GRAFT_*` flag mask (`0x3F`).
+#[inline]
+pub fn validate_fsctl_graft_flags(flags: u64) -> BsdResult<()> {
+    if is_valid_fsctl_graft_flags(flags) {
+        Ok(())
+    } else {
+        Err(Errno::Einval)
+    }
+}
+
+/// Validates `FSCTL_UNGRAFT_*` flag mask (`0x03`).
+#[inline]
+pub fn validate_fsctl_ungraft_flags(flags: u64) -> BsdResult<()> {
+    if is_valid_fsctl_ungraft_flags(flags) {
+        Ok(())
+    } else {
+        Err(Errno::Einval)
+    }
+}
+
+/// Marks `path`'s extents as frozen. Returns `true` if newly inserted.
+#[inline]
+pub fn freeze_path_extents(path: &str) -> bool {
+    GLOBAL_FROZEN_EXTENTS.write().insert(String::from(path))
+}
+
+/// Clears frozen status of `path`'s extents. Returns `true` if it was previously frozen.
+#[inline]
+pub fn thaw_path_extents(path: &str) -> bool {
+    GLOBAL_FROZEN_EXTENTS.write().remove(path)
+}
+
+/// Returns `true` if `path` currently has frozen extents.
+#[inline]
+pub fn is_path_extents_frozen(path: &str) -> bool {
+    GLOBAL_FROZEN_EXTENTS.read().contains(path)
+}
+
+/// Resolves the target path for `fsctl(path, ...)` or `ffsctl(fd, ...)`.
+fn resolve_fsctl_target_path(
+    proc: &BsdProcess,
+    frame: &SyscallFrame,
+    is_fd: bool,
+) -> BsdResult<String> {
+    if is_fd {
+        proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)
+    } else {
+        let raw_path = proc
+            .task
+            .vm
+            .lock()
+            .read_user_cstring(frame.arg0_rdi, GRAFT_PATH_MAX_LEN)
+            .map_err(Errno::from_kern_return)?;
+        let cwd = proc.cwd.lock().clone();
+        let norm = resolve_cwd_path(&cwd, &raw_path)?;
+        let follow = (frame.arg3_r10 as u32 & 0x0000_0001) == 0;
+        proc.vfs.resolve_path_with_symlinks(&norm, follow)
+    }
+}
+
+/// Handles Darwin 25 `fsctl.h` commands (`FSIOC_SYNC_VOLUME`, `FSIOC_FREEZE_EXTENTS`,
+/// `FSIOC_THAW_EXTENTS`) with strict flag and privilege validation.
+/// Returns `None` for commands delegated to `syscall::fsctl::handle_fsctl_or_ffsctl`.
+pub fn handle_darwin25_fsctl(
+    proc: &BsdProcess,
+    frame: &SyscallFrame,
+    is_fd: bool,
+) -> Option<BsdResult<i64>> {
+    let cmd = frame.arg1_rsi & 0xFFFF_FFFF;
+    let data_va = frame.arg2_rdx;
+
+    match cmd {
+        FSIOC_SYNC_VOLUME => Some((|| {
+            let target_path = resolve_fsctl_target_path(proc, frame, is_fd)?;
+            let _ = proc.vfs.stat_path_ex(&target_path, false)?;
+            if data_va == 0 {
+                return Err(Errno::Efault);
+            }
+            let mut raw = [0u8; 4];
+            proc.task
+                .vm
+                .lock()
+                .read_user_into(data_va, &mut raw)
+                .map_err(Errno::from_kern_return)?;
+            let flags = u32::from_le_bytes(raw);
+            validate_fsctl_sync_flags(flags)?;
+            proc.vfs.flush_mounted_volumes()?;
+            Ok(0)
+        })()),
+        FSIOC_FREEZE_EXTENTS | FSIOC_THAW_EXTENTS => Some((|| {
+            if proc.euid.load(Ordering::Acquire) != 0 {
+                return Err(Errno::Eperm);
+            }
+            let target_path = resolve_fsctl_target_path(proc, frame, is_fd)?;
+            let _ = proc.vfs.stat_path_ex(&target_path, false)?;
+            if cmd == FSIOC_FREEZE_EXTENTS {
+                let _ = freeze_path_extents(&target_path);
+            } else {
+                let _ = thaw_path_extents(&target_path);
+            }
+            Ok(0)
+        })()),
+        _ => None,
     }
 }

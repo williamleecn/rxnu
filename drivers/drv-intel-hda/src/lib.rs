@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use rio_kit::ServiceInstance;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -113,7 +113,7 @@ pub struct IntelHdaController {
     pub(crate) pcm_writes: AtomicU64,
     pub(crate) dma_bytes_submitted: AtomicU64,
     pub(crate) last_hw_lpib: AtomicU32,
-    pub(crate) hw: IrqSpinLock<IntelHdaHw>,
+    pub(crate) hw: IrqRwLock<IntelHdaHw>,
 }
 
 impl IntelHdaController {
@@ -160,7 +160,7 @@ impl IntelHdaController {
         if self.stream_format_reg.load(Ordering::Acquire) == fmt {
             return Ok(fmt);
         }
-        let mut hw = self.hw.lock();
+        let mut hw = self.hw.write();
         {
             let mmio = hw.bar0.try_access().ok_or(KernReturn::Failure)?;
             let ctl_cur = mmio
@@ -190,7 +190,7 @@ impl IntelHdaController {
         if pcm.is_empty() {
             return Ok(0);
         }
-        let mut hw = self.hw.lock();
+        let mut hw = self.hw.write();
         let mut offset = 0usize;
         while offset < pcm.len() {
             let chunk = (pcm.len() - offset).min(HDA_PCM_RING_BYTES);

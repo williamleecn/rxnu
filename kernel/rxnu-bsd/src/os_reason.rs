@@ -14,7 +14,7 @@ use rxnu_hal::mm::PAGE_SIZE;
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::TaskVmSpace;
 
-use crate::os_reason_consts::*;
+pub use crate::os_reason_consts::*;
 use crate::proc::BsdProcess;
 
 /// Classification of a recorded Darwin `os_reason` event.
@@ -221,7 +221,7 @@ impl OsReasonSubsystem {
         let mut effective_flags =
             (user_flags & !kernel_diag_mask) | OS_REASON_FLAG_FROM_USERSPACE | extra_flags;
 
-        if namespace == OS_REASON_INVALID || namespace > OS_REASON_MAX_VALID_NAMESPACE {
+        if !is_valid_os_reason_namespace(namespace) {
             effective_flags |= OS_REASON_FLAG_BAD_PARAMS;
         }
 

@@ -22,7 +22,7 @@ use bus_pcie::{PciBdf, PciMatchRule};
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_storage::StorageError;
 
 pub static VIRTIO_BLK_PCI_MATCH_RULES: [PciMatchRule; 2] = [
@@ -152,13 +152,13 @@ pub struct VirtioBlkDevice {
     pub(crate) max_seg_count: u32,
     pub(crate) read_only: bool,
     pub(crate) flush_supported: bool,
-    pub(crate) serial_id: IrqSpinLock<String>,
+    pub(crate) serial_id: IrqRwLock<String>,
     pub(crate) read_ops: AtomicU64,
     pub(crate) write_ops: AtomicU64,
     pub(crate) flush_ops: AtomicU64,
     pub(crate) sectors_read: AtomicU64,
     pub(crate) sectors_written: AtomicU64,
-    pub(crate) hw: IrqSpinLock<VirtioBlkHw>,
+    pub(crate) hw: IrqRwLock<VirtioBlkHw>,
 }
 
 impl VirtioBlkDevice {
@@ -167,7 +167,7 @@ impl VirtioBlkDevice {
     }
 
     pub fn serial_id(&self) -> String {
-        self.serial_id.lock().clone()
+        self.serial_id.read().clone()
     }
 
     pub fn telemetry(&self) -> VirtioBlkTelemetry {
@@ -180,7 +180,7 @@ impl VirtioBlkDevice {
             max_seg_count: self.max_seg_count,
             read_only: self.read_only,
             flush_supported: self.flush_supported,
-            serial_id: self.serial_id.lock().clone(),
+            serial_id: self.serial_id.read().clone(),
             read_ops: self.read_ops.load(Ordering::Acquire),
             write_ops: self.write_ops.load(Ordering::Acquire),
             flush_ops: self.flush_ops.load(Ordering::Acquire),

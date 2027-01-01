@@ -16,7 +16,7 @@ use crate::{parse_virtio_blk_serial_id, plan_sector_chunks, VirtioBlkDevice};
 impl VirtioBlkDevice {
     /// Queries the 20-byte VirtIO Block hardware serial string via `VIRTIO_BLK_T_GET_ID` (`type = 8`).
     pub fn query_device_serial_id(&self) -> Result<String, StorageError> {
-        let mut hw = self.hw.lock();
+        let mut hw = self.hw.write();
         for i in 0..VIRTIO_BLK_ID_BYTES {
             hw.ctrl_io
                 .write_u8(VIRTIO_BLK_CTRL_ID_OFF + i, 0)
@@ -36,7 +36,7 @@ impl VirtioBlkDevice {
         drop(hw);
         let parsed = parse_virtio_blk_serial_id(&raw);
         if !parsed.is_empty() {
-            *self.serial_id.lock() = parsed.clone();
+            *self.serial_id.write() = parsed.clone();
         }
         Ok(parsed)
     }
@@ -47,7 +47,7 @@ impl VirtioBlkDevice {
         buf: &mut [u8],
         is_write: bool,
     ) -> Result<(), StorageError> {
-        let mut hw = self.hw.lock();
+        let mut hw = self.hw.write();
         let page_cnt = (buf.len() + VIRTIO_BLK_PAGE_BYTES - 1) / VIRTIO_BLK_PAGE_BYTES;
         if page_cnt > hw.bounce_pages.len() {
             return Err(StorageError::InvalidArgument);
@@ -146,7 +146,7 @@ impl BlockDevice for VirtioBlkDevice {
         if !self.flush_supported || self.read_only {
             return Ok(());
         }
-        let mut hw = self.hw.lock();
+        let mut hw = self.hw.write();
         Self::submit_locked_chain(&mut hw, VIRTIO_BLK_T_FLUSH, 0, &[])?;
         self.flush_ops.fetch_add(1, Ordering::Relaxed);
         Ok(())

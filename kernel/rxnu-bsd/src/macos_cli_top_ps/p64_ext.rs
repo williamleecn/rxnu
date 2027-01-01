@@ -59,6 +59,9 @@ pub fn encode_proc_bsdinfo_from_row(
     if (row.extra_p_flags & P_TRACED) != 0 {
         pbi_flags |= PROC_FLAG_TRACED;
     }
+    pbi_flags |= crate::syscall::proc_info_consts::pcontrol_to_proc_flag_pc(
+        crate::posix_spawn_abi::lookup_spawn_pcontrol(row.pid),
+    );
     let status = if (row.extra_p_flags & P_ZOMBIE_ROW_FLAG) != 0 {
         BSD_SZOMB
     } else if row.is_suspended {
@@ -150,6 +153,9 @@ pub fn encode_proc_shortbsdinfo_from_row(
     if row.has_ctty {
         pbsf |= PROC_FLAG_CTTY | PROC_FLAG_CONTROLT;
     }
+    pbsf |= crate::syscall::proc_info_consts::pcontrol_to_proc_flag_pc(
+        crate::posix_spawn_abi::lookup_spawn_pcontrol(row.pid),
+    );
     put_u32(&mut sb, 0, row.pid);
     put_u32(&mut sb, 4, row.ppid);
     put_u32(&mut sb, 8, row.pgid);

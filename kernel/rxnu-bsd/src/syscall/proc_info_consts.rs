@@ -149,10 +149,29 @@ pub const PROX_FDTYPE_NETPOLICY: u32 = 9;
 pub const PROX_FDTYPE_CHANNEL: u32 = 10;
 pub const PROX_FDTYPE_NEXUS: u32 = 11;
 
-// `proc_fileinfo.fi_status` flags
+// `proc_fileinfo.fi_status` flags (`xnu-12377.121.6/bsd/sys/proc_info.h`)
 pub const PROC_FP_SHARED: u32 = 1;
 pub const PROC_FP_CLEXEC: u32 = 2;
 pub const PROC_FP_GUARDED: u32 = 4;
+pub const PROC_FP_CLFORK: u32 = 8;
+
+// `proc_fileinfo.fi_guardflags` flags (`xnu-12377.121.6/bsd/sys/proc_info.h`)
+pub const PROC_FI_GUARD_CLOSE: u32 = 1 << 0;
+pub const PROC_FI_GUARD_DUP: u32 = 1 << 1;
+pub const PROC_FI_GUARD_SOCKET_IPC: u32 = 1 << 2;
+pub const PROC_FI_GUARD_FILEPORT: u32 = 1 << 3;
+
+// `proc_regioninfo.pri_flags` / `pri_share_mode` region flags (`xnu-12377.121.6/bsd/sys/proc_info.h`)
+pub const PROC_REGION_SUBMAP: u32 = 1;
+
+// `kqueue_info.kq_state` flags (`xnu-12377.121.6/bsd/sys/proc_info.h` & `proc_info_private.h`)
+pub const PROC_KQUEUE_SELECT: u32 = 0x0001;
+pub const PROC_KQUEUE_SLEEP: u32 = 0x0002;
+pub const PROC_KQUEUE_32: u32 = 0x0008;
+pub const PROC_KQUEUE_64: u32 = 0x0010;
+pub const PROC_KQUEUE_QOS: u32 = 0x0020;
+pub const PROC_KQUEUE_WORKQ: u32 = 0x0040;
+pub const PROC_KQUEUE_WORKLOOP: u32 = 0x0080;
 
 // `vnode_info.vi_type` (`enum vtype` in `xnu/bsd/sys/vnode.h`)
 pub const VREG_DARWIN: i32 = 1;
@@ -249,3 +268,53 @@ pub const PROC_PIDDYNKQUEUE_EXTINFO: i32 = 1;
 pub const BSD_SRUN_PROCINFO: u32 = 2;
 pub const PROC_FLAG_LP64_PROCINFO: u32 = 0x10;
 pub const PROC_FLAG_SLEADER_PROCINFO: u32 = 0x20;
+
+// Darwin 25 (`xnu-12377.121.6/bsd/sys/proc_info.h`) `pbi_flags` / `pbsi_flags` bitmask constants
+pub const PROC_FLAG_SYSTEM: u32 = 0x0001;
+pub const PROC_FLAG_TRACED: u32 = 0x0002;
+pub const PROC_FLAG_INEXIT: u32 = 0x0004;
+pub const PROC_FLAG_PPWAIT: u32 = 0x0008;
+pub const PROC_FLAG_LP64: u32 = 0x0010;
+pub const PROC_FLAG_SLEADER: u32 = 0x0020;
+pub const PROC_FLAG_CTTY: u32 = 0x0040;
+pub const PROC_FLAG_CONTROLT: u32 = 0x0080;
+pub const PROC_FLAG_THCWD: u32 = 0x0100;
+pub const PROC_FLAG_PC_THROTTLE: u32 = 0x0200;
+pub const PROC_FLAG_PC_SUSP: u32 = 0x0400;
+pub const PROC_FLAG_PC_KILL: u32 = 0x0600;
+pub const PROC_FLAG_PC_MASK: u32 = 0x0600;
+pub const PROC_FLAG_PA_THROTTLE: u32 = 0x0800;
+pub const PROC_FLAG_PA_SUSP: u32 = 0x1000;
+pub const PROC_FLAG_PSUGID: u32 = 0x2000;
+pub const PROC_FLAG_EXEC: u32 = 0x4000;
+
+/// Maps `GuardedFd` / `FdEntry.guard_flags` (`GUARD_CLOSE`, `GUARD_DUP`, `GUARD_SOCKET_IPC`,
+/// `GUARD_FILEPORT`) to Darwin `proc_fileinfo.fi_guardflags` (`PROC_FI_GUARD_*`).
+#[inline]
+pub const fn guard_attrs_to_proc_fi_guardflags(guard_flags: u32) -> u32 {
+    let mut out = 0u32;
+    if (guard_flags & crate::guarded_fd_consts::GUARD_CLOSE) != 0 {
+        out |= PROC_FI_GUARD_CLOSE;
+    }
+    if (guard_flags & crate::guarded_fd_consts::GUARD_DUP) != 0 {
+        out |= PROC_FI_GUARD_DUP;
+    }
+    if (guard_flags & crate::guarded_fd_consts::GUARD_SOCKET_IPC) != 0 {
+        out |= PROC_FI_GUARD_SOCKET_IPC;
+    }
+    if (guard_flags & crate::guarded_fd_consts::GUARD_FILEPORT) != 0 {
+        out |= PROC_FI_GUARD_FILEPORT;
+    }
+    out
+}
+
+/// Maps `POSIX_SPAWN_PCONTROL_*` (from `lookup_spawn_pcontrol`) to `PROC_FLAG_PC_*` bits.
+#[inline]
+pub const fn pcontrol_to_proc_flag_pc(pcontrol: i32) -> u32 {
+    match pcontrol {
+        1 => PROC_FLAG_PC_THROTTLE,
+        2 => PROC_FLAG_PC_SUSP,
+        3 => PROC_FLAG_PC_KILL,
+        _ => 0,
+    }
+}

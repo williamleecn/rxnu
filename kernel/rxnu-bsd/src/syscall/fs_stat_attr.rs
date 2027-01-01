@@ -327,7 +327,12 @@ impl XnuSyscallRouter {
                 if num == SYS_FSGETPATH_EXT { frame.arg4_r8 } else { 0 },
             ),
             SYS_FSCTL | SYS_FFSCTL => {
-                super::super::fsctl::handle_fsctl_or_ffsctl(proc, frame, num == SYS_FFSCTL)
+                let is_fd = num == SYS_FFSCTL;
+                if let Some(res) = crate::graft_pgo::handle_darwin25_fsctl(proc, frame, is_fd) {
+                    res
+                } else {
+                    super::super::fsctl::handle_fsctl_or_ffsctl(proc, frame, is_fd)
+                }
             }
             SYS_DUP => super::super::fs_link_flock_pipe_p69::handle_sys_dup_p69(proc, frame),
             SYS_DUP2 => super::super::fs_link_flock_pipe_p69::handle_sys_dup2_p69(proc, frame),

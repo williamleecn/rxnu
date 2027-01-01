@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -355,7 +355,7 @@ impl Driver<PciBus> for VirtioNetDriver {
             bdf: dev.bdf,
             mac,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(VirtioNetHwState {
+            state: IrqRwLock::new(VirtioNetHwState {
                 common_bar_mmio,
                 notify_bar_mmio,
                 notify_base_off: notify_cap.offset as usize,

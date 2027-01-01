@@ -181,8 +181,9 @@ impl CsrMaplinkSubsystem {
     /// Formats `sysctl kern.csr_maplink_summary` (`[1, 171]`) telemetry summary string.
     pub fn telemetry_summary(&self) -> String {
         format!(
-            "csr_cfg=0x{:x} csr_checks={} csr_denials={} maplink_calls={} linked_regions={} fixups_applied={} coal_pol_sets={} coal_pol_gets={}",
+            "csr_cfg=0x{:x} csr_caps=0x{:x} csr_checks={} csr_denials={} maplink_calls={} linked_regions={} fixups_applied={} coal_pol_sets={} coal_pol_gets={}",
             self.active_csr_config(),
+            self.active_csr_capabilities(),
             self.csr_checks.load(Ordering::Relaxed),
             self.csr_denials.load(Ordering::Relaxed),
             self.maplink_calls.load(Ordering::Relaxed),
