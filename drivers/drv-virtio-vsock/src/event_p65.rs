@@ -3,8 +3,7 @@
 use super::*;
 
 impl VirtioVsockController {
-    pub fn poll_event_queue(&self) -> Option<u32> {
-        let mut st = self.state.lock();
+    fn poll_event_queue_locked(&self, st: &mut VirtioVsockHwState) -> Option<u32> {
         fence(Ordering::SeqCst);
         let used_idx = st.event_ring_io.read_u16(VRING_USED_IDX_OFF).ok()?;
         if used_idx == st.event_last_used_idx {
@@ -54,6 +53,16 @@ impl VirtioVsockController {
             let _ = mmio.write_u16(notify_off, VSOCK_VQ_EVENT);
         }
         parsed_event
+    }
+
+    pub fn try_poll_event_queue(&self) -> Option<u32> {
+        let mut st = self.state.try_lock()?;
+        self.poll_event_queue_locked(&mut st)
+    }
+
+    pub fn poll_event_queue(&self) -> Option<u32> {
+        let mut st = self.state.lock();
+        self.poll_event_queue_locked(&mut st)
     }
 
     pub fn format_summary(&self) -> String {

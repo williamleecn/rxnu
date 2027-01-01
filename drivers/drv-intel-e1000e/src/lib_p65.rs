@@ -224,7 +224,11 @@ impl Driver<PciBus> for E1000eDriver {
                 rx_packets: 0,
             }),
         });
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        {
+            let mut guard = self.bound_ctrl.write();
+            *guard = Some(Arc::clone(&ctrl));
+            self.bound_count.store(1, Ordering::Release);
+        }
         Ok(ctrl)
     }
 }

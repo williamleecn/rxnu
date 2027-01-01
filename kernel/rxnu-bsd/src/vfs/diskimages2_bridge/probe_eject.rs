@@ -3,8 +3,9 @@
 //! DiskImages2 GPT/APM/Raw Partition Prober, APFS Container Synthesizer & `DKIOCEJECT` Lifecycle.
 
 use super::{
-    build_iomedia_icon_dict, format_guid_mixed_endian, format_uuid_be,
+    build_iomedia_icon_dict, di2_unit_shard_index, format_guid_mixed_endian, format_uuid_be,
     gpt_type_guid_to_darwin_content, insert_disk_dev_pair, ActiveDi2Unit, ACTIVE_DI2_UNITS,
+    ACTIVE_DI2_UNIT_COUNT,
 };
 use crate::errno::{BsdResult, Errno};
 use crate::vfs::disk_consts::{
@@ -200,8 +201,12 @@ pub fn probe_diskimages2_partitions(
     unit: u32,
     _session: &Arc<DiskImages2Session>,
 ) -> Result<(), KernReturn> {
+    if ACTIVE_DI2_UNIT_COUNT.load(Ordering::Acquire) == 0 {
+        return Err(KernReturn::IoNotFound);
+    }
+    let shard_idx = di2_unit_shard_index(unit);
     let (whole_iomedia, blk_dev, block_size, read_only) = {
-        let g = ACTIVE_DI2_UNITS.lock();
+        let g = ACTIVE_DI2_UNITS[shard_idx].read();
         let Some(u) = g.get(&unit) else {
             return Err(KernReturn::IoNotFound);
         };
@@ -212,7 +217,7 @@ pub fn probe_diskimages2_partitions(
         let virt_bytes = blk_dev.total_sectors().saturating_mul(SECTOR_SIZE as u64);
         whole_iomedia.set_property("Size", OsValue::u64(virt_bytes));
         whole_iomedia.set_property("Writable", OsValue::Bool(false));
-        if let Some(u) = ACTIVE_DI2_UNITS.lock().get_mut(&unit) {
+        if let Some(u) = ACTIVE_DI2_UNITS[shard_idx].write().get_mut(&unit) {
             u.blk_dev = Arc::clone(&blk_dev);
             u.read_only = true;
         }
@@ -325,7 +330,7 @@ pub fn probe_diskimages2_partitions(
         }
     }
 
-    if let Some(u) = ACTIVE_DI2_UNITS.lock().get_mut(&unit) {
+    if let Some(u) = ACTIVE_DI2_UNITS[shard_idx].write().get_mut(&unit) {
         u.slice_count = max_slice;
         u.slice_iomedia = created_slices.clone();
         u.synth_units = synth_units;
@@ -393,8 +398,14 @@ pub fn close_diskimages2_device(
     _dev_entry: &Arc<RegistryEntry>,
     unit: u32,
 ) {
-    let removed = ACTIVE_DI2_UNITS.lock().remove(&unit);
+    if ACTIVE_DI2_UNIT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let removed = ACTIVE_DI2_UNITS[di2_unit_shard_index(unit)]
+        .write()
+        .remove(&unit);
     if let Some(active) = removed {
+        ACTIVE_DI2_UNIT_COUNT.fetch_sub(1, Ordering::Release);
         teardown_active_di2_unit(vfs, Some(registry), unit, active);
     }
 }
@@ -406,24 +417,47 @@ pub fn try_eject_diskimages2_unit(
     registry_opt: Option<&Arc<IoRegistry>>,
     unit: u32,
 ) -> BsdResult<bool> {
-    let (target_unit, check_units) = {
-        let g = ACTIVE_DI2_UNITS.lock();
-        if let Some(u) = g.get(&unit) {
+    if ACTIVE_DI2_UNIT_COUNT.load(Ordering::Acquire) == 0 {
+        return Ok(false);
+    }
+    let direct_shard = di2_unit_shard_index(unit);
+    let found = {
+        let g = ACTIVE_DI2_UNITS[direct_shard].read();
+        g.get(&unit).map(|u| {
             let mut all = vec![unit];
             all.extend_from_slice(&u.synth_units);
             (unit, all)
-        } else if let Some((&parent_u, u)) = g.iter().find(|(_, u)| u.synth_units.contains(&unit)) {
-            let mut all = vec![parent_u];
-            all.extend_from_slice(&u.synth_units);
-            (parent_u, all)
-        } else {
-            return Ok(false);
+        })
+    };
+    let (target_unit, check_units) = match found {
+        Some(pair) => pair,
+        None => {
+            let mut synth_match = None;
+            for shard in &ACTIVE_DI2_UNITS {
+                let g = shard.read();
+                if let Some((&parent_u, u)) = g.iter().find(|(_, u)| u.synth_units.contains(&unit)) {
+                    let mut all = vec![parent_u];
+                    all.extend_from_slice(&u.synth_units);
+                    synth_match = Some((parent_u, all));
+                    break;
+                }
+            }
+            let Some(pair) = synth_match else {
+                return Ok(false);
+            };
+            pair
         }
     };
     if check_units.iter().any(|&u| vfs.is_bsd_disk_unit_mounted(u)) {
         return Err(Errno::Ebusy);
     }
-    let Some(active) = ACTIVE_DI2_UNITS.lock().remove(&target_unit) else { return Ok(false); };
+    let Some(active) = ACTIVE_DI2_UNITS[di2_unit_shard_index(target_unit)]
+        .write()
+        .remove(&target_unit)
+    else {
+        return Ok(false);
+    };
+    ACTIVE_DI2_UNIT_COUNT.fetch_sub(1, Ordering::Release);
     teardown_active_di2_unit(vfs, registry_opt, target_unit, active);
     Ok(true)
 }

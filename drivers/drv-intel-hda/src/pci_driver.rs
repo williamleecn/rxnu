@@ -3,13 +3,13 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use bus_pcie::{PciBus, PciDevice, PciMatchRule};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -20,19 +20,30 @@ use crate::{
 
 pub struct IntelHdaDriver {
     vtd: Arc<IntelVtdEngine>,
-    controller: IrqSpinLock<Option<Arc<IntelHdaController>>>,
+    bound_count: AtomicUsize,
+    controller: IrqRwLock<Option<Arc<IntelHdaController>>>,
 }
 
 impl IntelHdaDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            controller: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            controller: IrqRwLock::new(None),
         })
     }
 
+    #[inline]
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn controller(&self) -> Option<Arc<IntelHdaController>> {
-        self.controller.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.controller.read().clone()
     }
 }
 
@@ -377,7 +388,11 @@ impl Driver<PciBus> for IntelHdaDriver {
         synthesize_stereo_s16le_test_tone(&mut boot_pcm, 108, 12_000);
         let _ = ctrl.write_pcm_samples(&boot_pcm);
 
-        *self.controller.lock() = Some(Arc::clone(&ctrl));
+        {
+            let mut guard = self.controller.write();
+            *guard = Some(Arc::clone(&ctrl));
+            self.bound_count.store(1, Ordering::Release);
+        }
         Ok(ctrl)
     }
 }

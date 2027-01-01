@@ -13,9 +13,10 @@ mod vfs_quota_p62;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::vfs::{normalize_vfs_path, RamFs, VfsEntry};
@@ -28,6 +29,123 @@ struct WhiteoutStashEntry {
     bytes: Vec<u8>,
 }
 
+struct SyncedQuotaMap {
+    inner: IrqRwLock<BTreeMap<(i32, u32), DqBlk64Wire>>,
+    active_entries: AtomicUsize,
+}
+
+struct SyncedQuotaWriteGuard<'a> {
+    guard: Option<IrqRwWriteGuard<'a, BTreeMap<(i32, u32), DqBlk64Wire>>>,
+    active_entries: &'a AtomicUsize,
+}
+
+impl Deref for SyncedQuotaWriteGuard<'_> {
+    type Target = BTreeMap<(i32, u32), DqBlk64Wire>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for SyncedQuotaWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for SyncedQuotaWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            self.active_entries.store(g.len(), Ordering::Release);
+            drop(g);
+        }
+    }
+}
+
+impl SyncedQuotaMap {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(BTreeMap::new()),
+            active_entries: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn len_fast(&self) -> usize {
+        self.active_entries.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<(i32, u32), DqBlk64Wire>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedQuotaWriteGuard<'_> {
+        SyncedQuotaWriteGuard {
+            guard: Some(self.inner.write()),
+            active_entries: &self.active_entries,
+        }
+    }
+}
+
+struct SyncedWhiteoutVec {
+    inner: IrqRwLock<Vec<WhiteoutStashEntry>>,
+    active_whiteouts: AtomicUsize,
+}
+
+struct SyncedWhiteoutWriteGuard<'a> {
+    guard: Option<IrqRwWriteGuard<'a, Vec<WhiteoutStashEntry>>>,
+    active_whiteouts: &'a AtomicUsize,
+}
+
+impl Deref for SyncedWhiteoutWriteGuard<'_> {
+    type Target = Vec<WhiteoutStashEntry>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for SyncedWhiteoutWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for SyncedWhiteoutWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            self.active_whiteouts.store(g.len(), Ordering::Release);
+            drop(g);
+        }
+    }
+}
+
+impl SyncedWhiteoutVec {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(Vec::new()),
+            active_whiteouts: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn len_fast(&self) -> usize {
+        self.active_whiteouts.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedWhiteoutWriteGuard<'_> {
+        SyncedWhiteoutWriteGuard {
+            guard: Some(self.inner.write()),
+            active_whiteouts: &self.active_whiteouts,
+        }
+    }
+}
+
 #[inline]
 const fn is_valid_quota_type(qtype: i32) -> bool {
     qtype == USRQUOTA || qtype == GRPQUOTA
@@ -37,9 +155,9 @@ const fn is_valid_quota_type(qtype: i32) -> bool {
 /// `#196 getdirentries` / `#222 getdirentriesattr`, `#226 delete` / `#205 undelete` Whiteout
 /// Recovery, & `sysctl kern.vfs_quota_summary` (`[1, 193]`) Subsystem.
 pub struct VfsQuotaSubsystem {
-    quota_enabled: [AtomicBool; MAXQUOTAS],
-    quotas: IrqRwLock<BTreeMap<(i32, u32), DqBlk64Wire>>,
-    whiteouts: IrqRwLock<Vec<WhiteoutStashEntry>>,
+    quotas_enabled_mask: AtomicU32,
+    quotas: SyncedQuotaMap,
+    whiteouts: SyncedWhiteoutVec,
     quotactl_calls: AtomicU64,
     quota_denials: AtomicU64,
     direntries_calls: AtomicU64,
@@ -57,15 +175,21 @@ impl VfsQuotaSubsystem {
     /// Constructs an empty `VfsQuotaSubsystem` with disabled user/group quotas and zeroed counters.
     pub const fn new() -> Self {
         Self {
-            quota_enabled: [AtomicBool::new(false), AtomicBool::new(false)],
-            quotas: IrqRwLock::new(BTreeMap::new()),
-            whiteouts: IrqRwLock::new(Vec::new()),
+            quotas_enabled_mask: AtomicU32::new(0),
+            quotas: SyncedQuotaMap::new(),
+            whiteouts: SyncedWhiteoutVec::new(),
             quotactl_calls: AtomicU64::new(0),
             quota_denials: AtomicU64::new(0),
             direntries_calls: AtomicU64::new(0),
             whiteout_deletes: AtomicU64::new(0),
             undeletes: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the bitmask of enabled quota types (bit 0 = `USRQUOTA`, bit 1 = `GRPQUOTA`).
+    #[inline]
+    pub fn quotas_enabled_mask(&self) -> u32 {
+        self.quotas_enabled_mask.load(Ordering::Acquire)
     }
 
     /// Enables quota enforcement for `qtype` (`USRQUOTA = 0` or `GRPQUOTA = 1`).
@@ -76,7 +200,7 @@ impl VfsQuotaSubsystem {
         if !is_valid_quota_type(qtype) {
             return Err(Errno::Einval);
         }
-        self.quota_enabled[qtype as usize].store(true, Ordering::Release);
+        self.quotas_enabled_mask.fetch_or(1u32 << qtype, Ordering::Release);
         self.quotactl_calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -89,7 +213,7 @@ impl VfsQuotaSubsystem {
         if !is_valid_quota_type(qtype) {
             return Err(Errno::Einval);
         }
-        self.quota_enabled[qtype as usize].store(false, Ordering::Release);
+        self.quotas_enabled_mask.fetch_and(!(1u32 << qtype), Ordering::Release);
         self.quotactl_calls.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -98,8 +222,7 @@ impl VfsQuotaSubsystem {
     #[inline]
     pub fn is_quota_enabled(&self, qtype: i32) -> bool {
         match qtype {
-            USRQUOTA => self.quota_enabled[0].load(Ordering::Acquire),
-            GRPQUOTA => self.quota_enabled[1].load(Ordering::Acquire),
+            USRQUOTA | GRPQUOTA => (self.quotas_enabled_mask.load(Ordering::Acquire) & (1u32 << qtype)) != 0,
             _ => false,
         }
     }
@@ -169,6 +292,9 @@ impl VfsQuotaSubsystem {
         if !allowed {
             return Err(Errno::Eperm);
         }
+        if self.quotas.len_fast() == 0 {
+            return Err(Errno::Esrch);
+        }
         let record = self
             .quotas
             .read()
@@ -191,7 +317,7 @@ impl VfsQuotaSubsystem {
         if !is_valid_quota_type(qtype) {
             return Err(Errno::Einval);
         }
-        if !self.is_quota_enabled(qtype) {
+        if !self.is_quota_enabled(qtype) || self.quotas.len_fast() == 0 {
             return Ok(());
         }
         let mut map = self.quotas.write();
@@ -255,6 +381,9 @@ impl VfsQuotaSubsystem {
         if vfs.lookup_ex(&canonical, false).is_ok() {
             return Err(Errno::Eexist);
         }
+        if self.whiteouts.len_fast() == 0 {
+            return Err(Errno::Enoent);
+        }
         let entry = {
             let mut stash = self.whiteouts.write();
             let pos = stash
@@ -274,7 +403,12 @@ impl VfsQuotaSubsystem {
 
     #[inline]
     pub fn active_quotas_count(&self) -> usize {
-        self.quotas.read().len()
+        self.quotas.len_fast()
+    }
+
+    #[inline]
+    pub fn active_whiteouts_count(&self) -> usize {
+        self.whiteouts.len_fast()
     }
 
     #[inline]

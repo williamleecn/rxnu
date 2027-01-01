@@ -11,7 +11,7 @@ use drv_iographics::SharedPageBuffer;
 use rxnu_hal::boot_proto::FramebufferInfo;
 use rxnu_hal::io::IoMem;
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_mach::KernReturn;
 
 use crate::iographics_consts::*;
@@ -93,13 +93,16 @@ pub struct GopFramebufferBackend {
     bytes_per_row: u32,
     vram_pages: usize,
     vram_bytes: u64,
+    pub(crate) fallback_vram_bytes: u64,
     pub(crate) vram_mmio: Option<Revocable<IoMem>>,
-    fallback_vram: Option<IrqSpinLock<SharedPageBuffer>>,
-    cursor: IrqSpinLock<GopCursorState>,
+    fallback_vram: Option<IrqRwLock<SharedPageBuffer>>,
+    cursor: IrqRwLock<GopCursorState>,
+    pub(crate) has_cursor_work: AtomicBool,
     pub(crate) vram_mapped: AtomicBool,
     pub(crate) vbl_tick_seq: AtomicU64,
     pub(crate) cursor_dirty_seq: AtomicU64,
-    pub(crate) scanout_mirror: IrqSpinLock<Option<Arc<dyn GopScanoutMirror>>>,
+    pub(crate) has_scanout_mirror: AtomicBool,
+    pub(crate) scanout_mirror: IrqRwLock<Option<Arc<dyn GopScanoutMirror>>>,
 }
 
 impl GopFramebufferBackend {
@@ -137,20 +140,17 @@ impl GopFramebufferBackend {
             .clamp(1, GOP_MAX_VRAM_PAGES as u64) as usize;
         let vram_bytes = (vram_pages as u64).saturating_mul(PAGE_SIZE as u64);
 
-        let (vram_mmio, fallback_vram) = if let Some(sim_rev) = explicit_vram {
-            (Some(sim_rev), None)
+        let (vram_mmio, fallback_vram, fallback_vram_bytes) = if let Some(sim_rev) = explicit_vram {
+            (Some(sim_rev), None, 0)
         } else if fb_info.phys_addr != 0 {
             let mmio = IoMem::map_framebuffer_wb(fb_info.phys_addr, vram_bytes as usize)
                 .ok()
                 .map(Revocable::new);
-            (mmio, None)
+            (mmio, None, 0)
         } else {
-            (
-                None,
-                Some(IrqSpinLock::new(SharedPageBuffer::new(
-                    GOP_FALLBACK_VRAM_PAGES,
-                ))),
-            )
+            let buf = SharedPageBuffer::new(GOP_FALLBACK_VRAM_PAGES);
+            let len = buf.len() as u64;
+            (None, Some(IrqRwLock::new(buf)), len)
         };
 
         Arc::new(Self {
@@ -161,14 +161,25 @@ impl GopFramebufferBackend {
             bytes_per_row,
             vram_pages,
             vram_bytes,
+            fallback_vram_bytes,
             vram_mmio,
             fallback_vram,
-            cursor: IrqSpinLock::new(GopCursorState::default()),
+            cursor: IrqRwLock::new(GopCursorState::default()),
+            has_cursor_work: AtomicBool::new(false),
             vram_mapped: AtomicBool::new(false),
             vbl_tick_seq: AtomicU64::new(0),
             cursor_dirty_seq: AtomicU64::new(0),
-            scanout_mirror: IrqSpinLock::new(None),
+            has_scanout_mirror: AtomicBool::new(false),
+            scanout_mirror: IrqRwLock::new(None),
         })
+    }
+
+    #[inline]
+    fn sync_cursor_work_flag(&self, g: &GopCursorState) {
+        self.has_cursor_work.store(
+            g.image_dirty || (g.visible && !g.saved_pixels.is_empty()),
+            Ordering::Release,
+        );
     }
 
     #[inline]
@@ -188,7 +199,7 @@ impl GopFramebufferBackend {
 
     /// Returns a snapshot of the tracked cursor image, hotspot, position, and visibility.
     pub fn cursor_snapshot(&self) -> GopCursorSnapshot {
-        let g = self.cursor.lock();
+        let g = self.cursor.read();
         GopCursorSnapshot {
             frame: g.frame,
             width: g.width,
@@ -238,7 +249,7 @@ impl GopFramebufferBackend {
         }
 
         if let Some(ref fb_lock) = self.fallback_vram {
-            let mut buf = fb_lock.lock();
+            let mut buf = fb_lock.write();
             let mut painted = 0u64;
             for py in y0..y1 {
                 for px in x0..x1 {
@@ -265,7 +276,7 @@ impl GopFramebufferBackend {
             return rev.try_access()?.read_u32(off).ok();
         }
         if let Some(ref fb_lock) = self.fallback_vram {
-            return fb_lock.lock().read_u32(off);
+            return fb_lock.read().read_u32(off);
         }
         None
     }
@@ -284,6 +295,7 @@ impl GopFramebufferBackend {
         if let Some(ref rev) = self.vram_mmio {
             let Some(guard) = rev.try_access() else {
                 g.saved_pixels.clear();
+                self.sync_cursor_work_flag(g);
                 return;
             };
             let restored = restore_saved_pixels_mmio(&guard, &g.saved_pixels);
@@ -307,11 +319,12 @@ impl GopFramebufferBackend {
             if restored || blitted {
                 self.cursor_dirty_seq.fetch_add(1, Ordering::AcqRel);
             }
+            self.sync_cursor_work_flag(g);
             return;
         }
 
         if let Some(ref fb_lock) = self.fallback_vram {
-            let mut buf = fb_lock.lock();
+            let mut buf = fb_lock.write();
             let mut touched = false;
             for sp in g.saved_pixels.drain(..) {
                 if sp.byte_off + 4 <= buf.len() && buf.read_u32(sp.byte_off) == Some(sp.drawn_u32) {
@@ -323,6 +336,7 @@ impl GopFramebufferBackend {
                 if touched {
                     self.cursor_dirty_seq.fetch_add(1, Ordering::AcqRel);
                 }
+                self.sync_cursor_work_flag(g);
                 return;
             }
             for &(cx, cy, src_bgra) in &g.opaque_pixels {
@@ -349,9 +363,11 @@ impl GopFramebufferBackend {
             if touched {
                 self.cursor_dirty_seq.fetch_add(1, Ordering::AcqRel);
             }
+            self.sync_cursor_work_flag(g);
             return;
         }
 
         g.saved_pixels.clear();
+        self.sync_cursor_work_flag(g);
     }
 }

@@ -21,9 +21,9 @@ use consts::*;
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::smp_tlb::{any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending};
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -320,19 +320,30 @@ impl ServiceInstance for E1000eController {
 
 pub struct E1000eDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<E1000eController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<E1000eController>>>,
 }
 
 impl E1000eDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    #[inline]
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn controller(&self) -> Option<Arc<E1000eController>> {
-        self.bound_ctrl.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 

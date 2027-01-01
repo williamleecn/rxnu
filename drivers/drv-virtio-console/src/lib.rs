@@ -25,10 +25,10 @@ use bus_pcie::{
     PciBdf, PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -167,8 +167,7 @@ impl VirtioConsoleController {
     }
 
     /// Polls `VQ_CTRL_RX` (`2`) and Port 0 `receiveq0` (`VQ_PORT0_RX = 0`), reposting any consumed RX slot.
-    pub fn poll_read_port0(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock();
+    fn poll_read_port0_locked(&self, st: &mut VirtioConsoleHwState) -> Option<Vec<u8>> {
         if st.drain_ctrl_rx() > 0 {
             self.telemetry_seqlock.write(st.snap);
         }
@@ -203,6 +202,18 @@ impl VirtioConsoleController {
         let _ = st.ring_doorbell(st.port0_rx.notify_off, VQ_PORT0_RX);
 
         if payload.is_empty() { None } else { Some(payload) }
+    }
+
+    /// Non-blocking poll of `VQ_CTRL_RX` (`2`) and Port 0 `receiveq0` (`VQ_PORT0_RX = 0`) using `try_lock`.
+    pub fn try_poll_read_port0(&self) -> Option<Vec<u8>> {
+        let mut st = self.state.try_lock()?;
+        self.poll_read_port0_locked(&mut st)
+    }
+
+    /// Polls `VQ_CTRL_RX` (`2`) and Port 0 `receiveq0` (`VQ_PORT0_RX = 0`), reposting any consumed RX slot.
+    pub fn poll_read_port0(&self) -> Option<Vec<u8>> {
+        let mut st = self.state.lock();
+        self.poll_read_port0_locked(&mut st)
     }
 
     pub fn format_summary(&self) -> String {

@@ -112,7 +112,7 @@ impl KauthAclExtSubsystem {
             self.filesec_sets.fetch_add(1, Ordering::Relaxed);
             Some(parsed)
         };
-        let mut map = self.proc_umasks.write();
+        let mut map = self.write_umask_shard(proc.pid);
         let old = map.get(&proc.pid).map(|u| u.umask).unwrap_or(KAUTH_DEFAULT_UMASK);
         map.insert(proc.pid, ProcessUmaskExt { umask: newmask, default_filesec });
         Ok(old as i64)

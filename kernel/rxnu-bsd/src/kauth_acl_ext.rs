@@ -15,9 +15,10 @@ pub use crate::kauth_acl_ext_consts::*;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 
 use crate::errno::Errno;
 use crate::vfs::{normalize_vfs_path, resolve_cwd_path};
@@ -172,10 +173,153 @@ fn canonical_sec_key(path: &str) -> String {
     }
 }
 
+/// Number of 64-byte cache-line-aligned shards for `KauthAclExtSubsystem`.
+pub const KAUTH_ACL_EXT_SHARDS: usize = 16;
+
+#[inline]
+const fn splitmix64(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h
+}
+
+/// Deterministic FNV-1a + splitmix64 shard index (`0..16`) for a canonical path key.
+#[inline]
+pub fn kauth_acl_ext_shard_index(key: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (splitmix64(h) as usize) & (KAUTH_ACL_EXT_SHARDS - 1)
+}
+
+/// Deterministic shard index (`0..16`) for a process ID's extended umask entry.
+#[inline]
+pub const fn kauth_acl_ext_umask_shard_index(pid: u32) -> usize {
+    (splitmix64(pid as u64) as usize) & (KAUTH_ACL_EXT_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct AlignedAclShard(IrqRwLock<BTreeMap<String, ExtendedSecurityAttr>>);
+
+impl AlignedAclShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+struct AlignedUmaskShard(IrqRwLock<BTreeMap<u32, ProcessUmaskExt>>);
+
+impl AlignedUmaskShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+/// Alignment in bytes of a single `KauthAclExtSubsystem` path-ACL shard (guaranteed `>= 64`).
+#[inline]
+pub const fn kauth_acl_ext_shard_align() -> usize {
+    core::mem::align_of::<AlignedAclShard>()
+}
+
+/// Alignment in bytes of a single `KauthAclExtSubsystem` umask shard (guaranteed `>= 64`).
+#[inline]
+pub const fn kauth_acl_ext_umask_shard_align() -> usize {
+    core::mem::align_of::<AlignedUmaskShard>()
+}
+
+struct AclShardWriteGuard<'a> {
+    guard: Option<IrqRwWriteGuard<'a, BTreeMap<String, ExtendedSecurityAttr>>>,
+    prev_len: usize,
+    prev_acls: u64,
+    active_entries: &'a AtomicUsize,
+    acl_nodes: &'a AtomicU64,
+}
+
+impl Deref for AclShardWriteGuard<'_> {
+    type Target = BTreeMap<String, ExtendedSecurityAttr>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for AclShardWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for AclShardWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            let new_len = g.len();
+            let new_acls = g.values().filter(|a| a.filesec.is_some()).count() as u64;
+            if new_len >= self.prev_len {
+                let d = new_len - self.prev_len;
+                if d != 0 { self.active_entries.fetch_add(d, Ordering::Release); }
+            } else {
+                self.active_entries.fetch_sub(self.prev_len - new_len, Ordering::Release);
+            }
+            if new_acls >= self.prev_acls {
+                let d = new_acls - self.prev_acls;
+                if d != 0 { self.acl_nodes.fetch_add(d, Ordering::Release); }
+            } else {
+                self.acl_nodes.fetch_sub(self.prev_acls - new_acls, Ordering::Release);
+            }
+            drop(g);
+        }
+    }
+}
+
+struct UmaskShardWriteGuard<'a> {
+    guard: Option<IrqRwWriteGuard<'a, BTreeMap<u32, ProcessUmaskExt>>>,
+    prev_len: usize,
+    active_umasks: &'a AtomicUsize,
+}
+
+impl Deref for UmaskShardWriteGuard<'_> {
+    type Target = BTreeMap<u32, ProcessUmaskExt>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for UmaskShardWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for UmaskShardWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            let new_len = g.len();
+            if new_len >= self.prev_len {
+                let d = new_len - self.prev_len;
+                if d != 0 { self.active_umasks.fetch_add(d, Ordering::Release); }
+            } else {
+                self.active_umasks.fetch_sub(self.prev_len - new_len, Ordering::Release);
+            }
+            drop(g);
+        }
+    }
+}
+
 /// Kernel-wide Darwin Kauth Extended ACL / `xsecurity` Subsystem (`#277..#284`, `#291`, `#292`).
 pub struct KauthAclExtSubsystem {
-    entries: IrqRwLock<BTreeMap<String, ExtendedSecurityAttr>>,
-    proc_umasks: IrqRwLock<BTreeMap<u32, ProcessUmaskExt>>,
+    entries: [AlignedAclShard; KAUTH_ACL_EXT_SHARDS],
+    proc_umasks: [AlignedUmaskShard; KAUTH_ACL_EXT_SHARDS],
+    active_entries: AtomicUsize,
+    active_umasks: AtomicUsize,
     acl_nodes: AtomicU64,
     filesec_sets: AtomicU64,
     filesec_gets: AtomicU64,
@@ -191,8 +335,20 @@ impl Default for KauthAclExtSubsystem {
 impl KauthAclExtSubsystem {
     pub const fn new() -> Self {
         Self {
-            entries: IrqRwLock::new(BTreeMap::new()),
-            proc_umasks: IrqRwLock::new(BTreeMap::new()),
+            entries: [
+                AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(),
+                AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(),
+                AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(),
+                AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(), AlignedAclShard::new(),
+            ],
+            proc_umasks: [
+                AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(),
+                AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(),
+                AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(),
+                AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(), AlignedUmaskShard::new(),
+            ],
+            active_entries: AtomicUsize::new(0),
+            active_umasks: AtomicUsize::new(0),
             acl_nodes: AtomicU64::new(0),
             filesec_sets: AtomicU64::new(0),
             filesec_gets: AtomicU64::new(0),
@@ -202,6 +358,39 @@ impl KauthAclExtSubsystem {
         }
     }
 
+    #[inline]
+    fn write_entry_shard_idx(&self, idx: usize) -> AclShardWriteGuard<'_> {
+        let g = self.entries[idx].0.write();
+        let prev_len = g.len();
+        let prev_acls = g.values().filter(|a| a.filesec.is_some()).count() as u64;
+        AclShardWriteGuard {
+            guard: Some(g),
+            prev_len,
+            prev_acls,
+            active_entries: &self.active_entries,
+            acl_nodes: &self.acl_nodes,
+        }
+    }
+
+    #[inline]
+    fn write_entry_shard(&self, key: &str) -> AclShardWriteGuard<'_> {
+        self.write_entry_shard_idx(kauth_acl_ext_shard_index(key))
+    }
+
+    #[inline]
+    fn write_umask_shard(&self, pid: u32) -> UmaskShardWriteGuard<'_> {
+        let idx = kauth_acl_ext_umask_shard_index(pid);
+        let g = self.proc_umasks[idx].0.write();
+        let prev_len = g.len();
+        UmaskShardWriteGuard {
+            guard: Some(g),
+            prev_len,
+            active_umasks: &self.active_umasks,
+        }
+    }
+
+    #[inline] pub fn active_entries_count(&self) -> usize { self.active_entries.load(Ordering::Acquire) }
+    #[inline] pub fn active_umasks_count(&self) -> usize { self.active_umasks.load(Ordering::Acquire) }
     #[inline] pub fn acl_nodes_count(&self) -> u64 { self.acl_nodes.load(Ordering::Acquire) }
     #[inline] pub fn filesec_sets_count(&self) -> u64 { self.filesec_sets.load(Ordering::Relaxed) }
     #[inline] pub fn filesec_gets_count(&self) -> u64 { self.filesec_gets.load(Ordering::Relaxed) }
@@ -211,23 +400,30 @@ impl KauthAclExtSubsystem {
 
     #[inline]
     pub fn process_umask(&self, pid: u32) -> u16 {
-        self.proc_umasks.read().get(&pid).map(|u| u.umask).unwrap_or(KAUTH_DEFAULT_UMASK)
+        if self.active_umasks.load(Ordering::Acquire) == 0 {
+            return KAUTH_DEFAULT_UMASK;
+        }
+        let idx = kauth_acl_ext_umask_shard_index(pid);
+        self.proc_umasks[idx].0.read().get(&pid).map(|u| u.umask).unwrap_or(KAUTH_DEFAULT_UMASK)
     }
 
     #[inline]
     pub fn process_default_filesec(&self, pid: u32) -> Option<KauthFileSec> {
-        self.proc_umasks.read().get(&pid).and_then(|u| u.default_filesec.clone())
+        if self.active_umasks.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let idx = kauth_acl_ext_umask_shard_index(pid);
+        self.proc_umasks[idx].0.read().get(&pid).and_then(|u| u.default_filesec.clone())
     }
 
     #[inline]
     pub fn get_path_security(&self, path: &str) -> Option<ExtendedSecurityAttr> {
-        self.entries.read().get(&canonical_sec_key(path)).cloned()
-    }
-
-    #[inline]
-    fn refresh_acl_node_count(&self, map: &BTreeMap<String, ExtendedSecurityAttr>) {
-        let count = map.values().filter(|a| a.filesec.is_some()).count() as u64;
-        self.acl_nodes.store(count, Ordering::Release);
+        if self.active_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let key = canonical_sec_key(path);
+        let idx = kauth_acl_ext_shard_index(&key);
+        self.entries[idx].0.read().get(&key).cloned()
     }
 
     /// Stores `(uid, gid, mode, filesec)` for normalized `path`, updating `acl_nodes` and `filesec_sets`.
@@ -236,9 +432,8 @@ impl KauthAclExtSubsystem {
         if key.is_empty() { return; }
         let has_fsec = filesec.is_some();
         {
-            let mut map = self.entries.write();
+            let mut map = self.write_entry_shard(&key);
             map.insert(key, ExtendedSecurityAttr { uid, gid, mode: mode & KAUTH_POSIX_PERMS_MASK, filesec });
-            self.refresh_acl_node_count(&map);
         }
         if has_fsec { self.filesec_sets.fetch_add(1, Ordering::Relaxed); }
     }
@@ -246,31 +441,35 @@ impl KauthAclExtSubsystem {
     fn update_posix_attrs_preserving_acl(&self, path: &str, uid: u32, gid: u32, mode: u16) {
         let key = canonical_sec_key(path);
         if key.is_empty() { return; }
-        let mut map = self.entries.write();
+        let mut map = self.write_entry_shard(&key);
         let existing_fsec = map.get(&key).and_then(|a| a.filesec.clone());
         map.insert(key, ExtendedSecurityAttr { uid, gid, mode: mode & KAUTH_POSIX_PERMS_MASK, filesec: existing_fsec });
-        self.refresh_acl_node_count(&map);
     }
 
     /// Serializes the `KauthFileSec` attached to `path`, incrementing `filesec_gets` when present.
     pub fn get_path_filesec_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        if self.acl_nodes.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let key = canonical_sec_key(path);
         if key.is_empty() { return None; }
-        let bytes = self.entries.read().get(&key).and_then(|a| a.filesec.as_ref().map(KauthFileSec::encode_to_bytes))?;
+        let idx = kauth_acl_ext_shard_index(&key);
+        let bytes = self.entries[idx].0.read().get(&key).and_then(|a| a.filesec.as_ref().map(KauthFileSec::encode_to_bytes))?;
         self.filesec_gets.fetch_add(1, Ordering::Relaxed);
         Some(bytes)
     }
 
     /// Removes any `KauthFileSec` ACL attached to `path`, returning `true` if an ACL was removed.
     pub fn remove_path_acl(&self, path: &str) -> bool {
+        if self.acl_nodes.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let key = canonical_sec_key(path);
         if key.is_empty() { return false; }
-        let mut map = self.entries.write();
-        let removed = match map.get_mut(&key) {
+        let mut map = self.write_entry_shard(&key);
+        match map.get_mut(&key) {
             Some(attr) if attr.filesec.is_some() => { attr.filesec = None; true }
             _ => false,
-        };
-        if removed { self.refresh_acl_node_count(&map); }
-        removed
+        }
     }
 }

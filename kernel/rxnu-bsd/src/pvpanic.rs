@@ -11,8 +11,9 @@ mod pvpanic_p63;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard, SeqLock};
 use rxnu_mach::vm::TaskVmSpace;
 
 use crate::errno::Errno;
@@ -25,20 +26,30 @@ pub type TrapFrame = rxnu_hal::arch::SyscallFrame;
 /// `cmd: 1 = arm_crash_loaded() -> Some(written_mask), 2 = read_host_caps() -> Some(host_caps)`.
 pub type PvPanicHwHookFn = fn(u32, u32) -> Option<u32>;
 
-static GLOBAL_PVPANIC_HW_HOOK: IrqSpinLock<Option<PvPanicHwHookFn>> = IrqSpinLock::new(None);
+static GLOBAL_PVPANIC_HW_HOOK: IrqRwLock<Option<PvPanicHwHookFn>> = IrqRwLock::new(None);
+static HAS_PVPANIC_HW_HOOK: AtomicBool = AtomicBool::new(false);
 
 /// Global static `/dev/pvpanic0` & `#185 sys_panic_with_data` subsystem instance.
 pub static GLOBAL_PVPANIC: PvPanicSubsystem = PvPanicSubsystem::new();
 
 /// Registers the live PCIe `1b36:0011` `PvPanicPciController` hardware execution bridge hook.
 pub fn register_pvpanic_hw_hook(hook: Option<PvPanicHwHookFn>) {
-    *GLOBAL_PVPANIC_HW_HOOK.lock() = hook;
+    *GLOBAL_PVPANIC_HW_HOOK.write() = hook;
+    HAS_PVPANIC_HW_HOOK.store(hook.is_some(), Ordering::Release);
 }
 
 /// Returns `true` when a live PCIe `PvPanicPciController` bridge hook is registered.
 #[inline]
 pub fn has_hw_pvpanic_pci() -> bool {
-    GLOBAL_PVPANIC_HW_HOOK.lock().is_some()
+    HAS_PVPANIC_HW_HOOK.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn load_pvpanic_hw_hook() -> Option<PvPanicHwHookFn> {
+    if !HAS_PVPANIC_HW_HOOK.load(Ordering::Acquire) {
+        return None;
+    }
+    *GLOBAL_PVPANIC_HW_HOOK.read()
 }
 
 /// Diagnostic panic crumb retained in the 16-entry circular kernel ring (`PANIC_CRUMB_RING_CAPACITY`).
@@ -217,10 +228,44 @@ fn copyin_bounded_msg(vm: &mut TaskVmSpace, msg_va: u64) -> Result<Vec<u8>, Errn
 }
 
 /// Kernel-wide `/dev/pvpanic0` character device & Darwin `#185 sys_panic_with_data` diagnostic
-/// crumb capture subsystem backed by `IrqSpinLock` writer serialization and lock-free `SeqLock`.
+/// crumb capture subsystem backed by `IrqRwLock` reader/writer serialization and lock-free `SeqLock`.
 pub struct PvPanicSubsystem {
     telemetry_seqlock: SeqLock<PvPanicBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PvPanicMeta>,
+    ring_len: AtomicUsize,
+    events_mask: AtomicU32,
+    meta: IrqRwLock<PvPanicMeta>,
+}
+
+struct PvPanicWriteGuard<'a> {
+    subsys: &'a PvPanicSubsystem,
+    guard: IrqRwWriteGuard<'a, PvPanicMeta>,
+}
+
+impl core::ops::Deref for PvPanicWriteGuard<'_> {
+    type Target = PvPanicMeta;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for PvPanicWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for PvPanicWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.subsys
+            .ring_len
+            .store(self.guard.ring.len(), Ordering::Release);
+        self.subsys
+            .events_mask
+            .store(u32::from(self.guard.snap.host_caps), Ordering::Release);
+    }
 }
 
 impl Default for PvPanicSubsystem {
@@ -234,14 +279,29 @@ impl PvPanicSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PvPanicBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PvPanicMeta::new()),
+            ring_len: AtomicUsize::new(0),
+            events_mask: AtomicU32::new(0),
+            meta: IrqRwLock::new(PvPanicMeta::new()),
         }
+    }
+
+    #[inline]
+    fn meta_write(&self) -> PvPanicWriteGuard<'_> {
+        PvPanicWriteGuard {
+            subsys: self,
+            guard: self.meta.write(),
+        }
+    }
+
+    #[inline]
+    pub fn events_mask(&self) -> u32 {
+        self.events_mask.load(Ordering::Acquire)
     }
 
     /// Synchronizes PCIe `1b36:0011` (`PvPanicPciController`) presence, BAR0 `host_caps`, and VT-d domain (`21`).
     pub fn attach_pci_presence(&self, online: bool, host_caps: u8, vtd_domain: u16) {
         let hw_hook_present = has_hw_pvpanic_pci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         m.hw_attached = online;
         m.snap.host_caps = host_caps;
         m.snap.vtd_domain = if vtd_domain == 0 {
@@ -256,12 +316,12 @@ impl PvPanicSubsystem {
     /// Emits a non-fatal `PVPANIC_EVENT_CRASH_LOADED (0x02)` handshake (strictly masking out
     /// `PVPANIC_EVENT_PANICKED (0x01)` so QEMU never pauses) and returns the written event mask (`0x02` or `0x00`).
     pub fn arm_crash_loaded(&self) -> u8 {
-        let hw_hook = *GLOBAL_PVPANIC_HW_HOOK.lock();
+        let hw_hook = load_pvpanic_hw_hook();
         let hw_written = hw_hook
             .and_then(|hook| hook(PVPANIC_HW_CMD_ARM_CRASH_LOADED, 0))
             .map(|w| mask_nonfatal_pvpanic_bits(w as u8));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         let effective_mask = if let Some(w) = hw_written {
             w
         } else if m.hw_attached {
@@ -288,7 +348,7 @@ impl PvPanicSubsystem {
         msg: &[u8],
     ) -> usize {
         let hw_hook_present = has_hw_pvpanic_pci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         let ring_count = m.record_crumb_locked(pid, uuid, flags, msg);
         let snap = m.sync_snapshot(hw_hook_present);
         self.telemetry_seqlock.write(snap);
@@ -298,17 +358,23 @@ impl PvPanicSubsystem {
     /// Returns the most recently staged `PanicCrumbRecord`, or `None` when the ring is empty.
     #[inline]
     pub fn latest_crumb(&self) -> Option<PanicCrumbRecord> {
-        self.meta.lock().ring.latest()
+        if self.ring_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.meta.read().ring.latest()
     }
 
     /// Returns a chronological snapshot of all retained crumbs (`<= 16`) in the circular ring.
     pub fn crumbs_snapshot(&self) -> Vec<PanicCrumbRecord> {
-        self.meta.lock().ring.snapshot()
+        if self.ring_len.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.meta.read().ring.snapshot()
     }
 
     /// Returns the current number of crumbs stored in the circular ring (`0..=16`).
     #[inline]
     pub fn ring_len(&self) -> usize {
-        self.meta.lock().ring.len()
+        self.ring_len.load(Ordering::Acquire)
     }
 }

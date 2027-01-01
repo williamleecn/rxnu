@@ -166,7 +166,6 @@ pub(crate) struct VirtioBalloonHwState {
     pub(crate) deflate_vq: SplitVirtqueueDma,
     pub(crate) stats_vq: SplitVirtqueueDma,
     pub(crate) _vtd_domain: VtdDomain,
-    pub(crate) must_tell_host: bool,
     pub(crate) stats_vq_active: bool,
     pub(crate) snap: VirtioBalloonTelemetry,
 }

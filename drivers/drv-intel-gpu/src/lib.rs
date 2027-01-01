@@ -26,6 +26,8 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
 use drv_iographics::{
     publish_framebuffer_tree, AcceleratorBackend, FramebufferBackend, IoAcceleratorService,
@@ -33,7 +35,7 @@ use drv_iographics::{
 };
 use rio_kit::{Driver, IoRegistry, RegistryEntry, ServiceInstance};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -308,7 +310,8 @@ impl IntelGpuController {
 /// Experimental Intel Gen9.5 & Gen12 `Driver<PciBus>` binding supported `0x8086` class `0x03` GPUs.
 pub struct IntelGpuDriver {
     mmio_override: Option<Arc<dyn IntelMmioBus>>,
-    bound_controllers: IrqSpinLock<Vec<Arc<IntelGpuController>>>,
+    bound_count: AtomicUsize,
+    bound_controllers: IrqRwLock<Vec<Arc<IntelGpuController>>>,
 }
 
 impl IntelGpuDriver {
@@ -316,7 +319,8 @@ impl IntelGpuDriver {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             mmio_override: None,
-            bound_controllers: IrqSpinLock::new(Vec::new()),
+            bound_count: AtomicUsize::new(0),
+            bound_controllers: IrqRwLock::new(Vec::new()),
         })
     }
 
@@ -324,13 +328,23 @@ impl IntelGpuDriver {
     pub fn with_mmio(mmio: Arc<dyn IntelMmioBus>) -> Arc<Self> {
         Arc::new(Self {
             mmio_override: Some(mmio),
-            bound_controllers: IrqSpinLock::new(Vec::new()),
+            bound_count: AtomicUsize::new(0),
+            bound_controllers: IrqRwLock::new(Vec::new()),
         })
     }
 
-    /// Returns all successfully probed `IntelGpuController` instances.
+    /// Lock-free count of successfully probed `IntelGpuController` instances.
+    #[inline]
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    /// Returns all successfully probed `IntelGpuController` instances (0 locks when unbound).
     pub fn controllers(&self) -> Vec<Arc<IntelGpuController>> {
-        self.bound_controllers.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.bound_controllers.read().clone()
     }
 }
 
@@ -359,7 +373,9 @@ impl Driver<PciBus> for IntelGpuDriver {
 
         let ctrl = IntelGpuController::from_mmio_and_pci(dev.as_ref(), mmio)?;
         let svc = ctrl.controller_service();
-        self.bound_controllers.lock().push(ctrl);
+        let mut guard = self.bound_controllers.write();
+        guard.push(ctrl);
+        self.bound_count.store(guard.len(), Ordering::Release);
         Ok(svc)
     }
 }

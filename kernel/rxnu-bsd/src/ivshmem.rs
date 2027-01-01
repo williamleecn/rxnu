@@ -7,7 +7,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::ivshmem_consts::*;
@@ -44,8 +45,9 @@ impl IvshmemHwHooks {
     }
 }
 
-static GLOBAL_IVSHMEM_HW_HOOKS: IrqSpinLock<IvshmemHwHooks> =
-    IrqSpinLock::new(IvshmemHwHooks::empty());
+static GLOBAL_IVSHMEM_HW_HOOKS: IrqRwLock<IvshmemHwHooks> =
+    IrqRwLock::new(IvshmemHwHooks::empty());
+static HAS_IVSHMEM_HW_HOOK: AtomicBool = AtomicBool::new(false);
 
 /// Global static `/dev/ivshmem0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_IVSHMEM: IvshmemSubsystem = IvshmemSubsystem::new();
@@ -57,17 +59,28 @@ pub fn register_ivshmem_hw_hooks(
     read_shm: Option<IvshmemHwReadFn>,
     write_shm: Option<IvshmemHwWriteFn>,
 ) {
-    *GLOBAL_IVSHMEM_HW_HOOKS.lock() = IvshmemHwHooks {
+    let hooks = IvshmemHwHooks {
         doorbell,
         read_shm,
         write_shm,
     };
+    let present = hooks.is_present();
+    *GLOBAL_IVSHMEM_HW_HOOKS.write() = hooks;
+    HAS_IVSHMEM_HW_HOOK.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `ivshmem` hardware callbacks are registered.
 #[inline]
 pub fn has_hw_ivshmem_pci() -> bool {
-    GLOBAL_IVSHMEM_HW_HOOKS.lock().is_present()
+    HAS_IVSHMEM_HW_HOOK.load(Ordering::Acquire)
+}
+
+#[inline]
+fn load_ivshmem_hw_hooks() -> IvshmemHwHooks {
+    if !HAS_IVSHMEM_HW_HOOK.load(Ordering::Acquire) {
+        return IvshmemHwHooks::empty();
+    }
+    *GLOBAL_IVSHMEM_HW_HOOKS.read()
 }
 
 struct IvshmemMeta {
@@ -92,12 +105,46 @@ impl IvshmemMeta {
     }
 }
 
-/// Kernel-wide `/dev/ivshmem0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/ivshmem0` character device subsystem backed by `IrqRwLock` reader/writer
 /// serialization, live BAR0/BAR2 hardware bridge hooks (with lazy `64 KiB` fallback storage),
 /// and lock-free `SeqLock<IvshmemBsdTelemetrySnapshot>` reader telemetry (`+2` per mutation).
 pub struct IvshmemSubsystem {
     telemetry_seqlock: SeqLock<IvshmemBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<IvshmemMeta>,
+    hw_attached_mirror: AtomicBool,
+    doorbell_count: AtomicUsize,
+    meta: IrqRwLock<IvshmemMeta>,
+}
+
+struct IvshmemWriteGuard<'a> {
+    subsys: &'a IvshmemSubsystem,
+    guard: IrqRwWriteGuard<'a, IvshmemMeta>,
+}
+
+impl core::ops::Deref for IvshmemWriteGuard<'_> {
+    type Target = IvshmemMeta;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for IvshmemWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for IvshmemWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.subsys
+            .hw_attached_mirror
+            .store(self.guard.hw_attached, Ordering::Release);
+        self.subsys
+            .doorbell_count
+            .store(self.guard.snap.doorbells.min(usize::MAX as u64) as usize, Ordering::Release);
+    }
 }
 
 impl Default for IvshmemSubsystem {
@@ -111,15 +158,30 @@ impl IvshmemSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(IvshmemBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(IvshmemMeta::new()),
+            hw_attached_mirror: AtomicBool::new(false),
+            doorbell_count: AtomicUsize::new(0),
+            meta: IrqRwLock::new(IvshmemMeta::new()),
         }
+    }
+
+    #[inline]
+    fn meta_write(&self) -> IvshmemWriteGuard<'_> {
+        IvshmemWriteGuard {
+            subsys: self,
+            guard: self.meta.write(),
+        }
+    }
+
+    #[inline]
+    pub fn doorbell_count(&self) -> usize {
+        self.doorbell_count.load(Ordering::Acquire)
     }
 
     /// Synchronizes PCIe `1af4:1110` presence, BAR0 `IVPosition`, BAR2 `shm_bytes` (`1 MiB` on QEMU
     /// `ivshmem-plain`), and Intel VT-d IOMMU domain (`22`).
     pub fn attach_pci_presence(&self, online: bool, ivpos: u32, shm_bytes: u64, vtd_domain: u16) {
         let hw_hook_present = has_hw_ivshmem_pci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         m.hw_attached = online;
         m.snap.ivpos = ivpos;
         m.snap.shm_bytes = if shm_bytes == 0 {
@@ -139,7 +201,7 @@ impl IvshmemSubsystem {
     /// Returns `true` when PCIe `ivshmem` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_ivshmem_pci()
+        self.hw_attached_mirror.load(Ordering::Acquire) || has_hw_ivshmem_pci()
     }
 
     /// Returns the active shared-memory byte capacity (`1 MiB` BAR2 when online, `64 KiB` fallback otherwise).
@@ -171,11 +233,11 @@ impl IvshmemSubsystem {
     /// to `IvshmemHwDoorbellFn` when registered and publishing incremented `doorbells` telemetry.
     pub fn ring_doorbell_raw(&self, peer_id: u16, vector: u16) -> BsdResult<u32> {
         let packed = pack_ivshmem_doorbell(peer_id, vector);
-        let hooks = *GLOBAL_IVSHMEM_HW_HOOKS.lock();
+        let hooks = load_ivshmem_hw_hooks();
         if let Some(doorbell_fn) = hooks.doorbell {
             let _ = doorbell_fn(peer_id, vector);
         }
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         m.snap.doorbells = m.snap.doorbells.saturating_add(1);
         let snap = m.sync_snapshot(hooks.is_present());
         self.telemetry_seqlock.write(snap);
@@ -185,12 +247,12 @@ impl IvshmemSubsystem {
     /// Reads shared-memory bytes starting at `offset` into `dst`, delegating to `IvshmemHwReadFn`
     /// when registered or reading the internal `64 KiB` fallback buffer (`Ok(0)` at/after EOF).
     pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> BsdResult<usize> {
-        let hooks = *GLOBAL_IVSHMEM_HW_HOOKS.lock();
+        let hooks = load_ivshmem_hw_hooks();
         let hw_present = hooks.is_present();
 
         if let Some(read_fn) = hooks.read_shm {
             if let Some(n) = read_fn(offset, dst) {
-                let mut m = self.meta.lock();
+                let mut m = self.meta_write();
                 m.snap.shm_reads = m.snap.shm_reads.saturating_add(1);
                 let snap = m.sync_snapshot(hw_present);
                 self.telemetry_seqlock.write(snap);
@@ -198,7 +260,7 @@ impl IvshmemSubsystem {
             }
         }
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         if m.hw_attached && hooks.read_shm.is_some() && offset >= (m.snap.shm_bytes as usize) {
             m.snap.shm_reads = m.snap.shm_reads.saturating_add(1);
             let snap = m.sync_snapshot(hw_present);
@@ -232,7 +294,7 @@ impl IvshmemSubsystem {
             return Err(Errno::Einval);
         };
 
-        let hooks = *GLOBAL_IVSHMEM_HW_HOOKS.lock();
+        let hooks = load_ivshmem_hw_hooks();
         let hw_present = hooks.is_present();
 
         if let Some(write_fn) = hooks.write_shm {
@@ -240,7 +302,7 @@ impl IvshmemSubsystem {
                 if !src.is_empty() && written == 0 {
                     return Err(Errno::Enospc);
                 }
-                let mut m = self.meta.lock();
+                let mut m = self.meta_write();
                 m.snap.shm_writes = m.snap.shm_writes.saturating_add(1);
                 let snap = m.sync_snapshot(hw_present);
                 self.telemetry_seqlock.write(snap);
@@ -248,7 +310,7 @@ impl IvshmemSubsystem {
             }
         }
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         if m.hw_attached && hooks.write_shm.is_some() {
             return Err(Errno::Enospc);
         }

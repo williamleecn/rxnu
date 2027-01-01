@@ -5,8 +5,10 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use bus_pcie::PciDevice;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -250,7 +252,8 @@ struct GgttState {
 pub struct GgttManager {
     gen: IntelGpuGen,
     mmio: Arc<dyn IntelMmioBus>,
-    state: IrqSpinLock<GgttState>,
+    active_mappings: AtomicUsize,
+    state: IrqRwLock<GgttState>,
 }
 
 impl GgttManager {
@@ -264,7 +267,8 @@ impl GgttManager {
         Arc::new(Self {
             gen,
             mmio,
-            state: IrqSpinLock::new(GgttState {
+            active_mappings: AtomicUsize::new(0),
+            state: IrqRwLock::new(GgttState {
                 next_page: GGTT_ALLOC_BASE / GGTT_PAGE_SIZE,
                 max_pages,
                 allocations: BTreeMap::new(),
@@ -282,7 +286,7 @@ impl GgttManager {
         if num_pages == 0 {
             return Err(KernReturn::IoBadArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let end = st
             .next_page
             .checked_add(num_pages as u64)
@@ -293,6 +297,8 @@ impl GgttManager {
         let start_page = st.next_page;
         st.next_page = end;
         st.allocations.insert(start_page, num_pages);
+        self.active_mappings
+            .store(st.allocations.len(), Ordering::Release);
         Ok(start_page * GGTT_PAGE_SIZE)
     }
 
@@ -344,12 +350,16 @@ impl GgttManager {
     /// Clears PTEs for a previously allocated GGTT mapping and issues a posting readback.
     pub fn unmap(&self, ggtt_addr: u64) -> Result<(), KernReturn> {
         let start_page = ggtt_addr / GGTT_PAGE_SIZE;
-        let num_pages = self
-            .state
-            .lock()
-            .allocations
-            .remove(&start_page)
-            .ok_or(KernReturn::IoNotFound)?;
+        let num_pages = {
+            let mut st = self.state.write();
+            let pages = st
+                .allocations
+                .remove(&start_page)
+                .ok_or(KernReturn::IoNotFound)?;
+            self.active_mappings
+                .store(st.allocations.len(), Ordering::Release);
+            pages
+        };
         let base_off = BAR0_GGTT_OFFSET + (start_page as usize) * GGTT_PTE_BYTES;
         let mut last_off = base_off;
         for i in 0..num_pages {
@@ -369,8 +379,9 @@ impl GgttManager {
         self.mmio.read64(off)
     }
 
-    /// Returns the number of currently tracked GGTT allocations.
+    /// Returns the number of currently tracked GGTT allocations (0 locks).
+    #[inline]
     pub fn active_mapping_count(&self) -> usize {
-        self.state.lock().allocations.len()
+        self.active_mappings.load(Ordering::Acquire)
     }
 }

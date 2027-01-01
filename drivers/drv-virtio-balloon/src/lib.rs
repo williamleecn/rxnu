@@ -24,9 +24,10 @@ use bus_pcie::{
     PciBdf, PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -40,6 +41,8 @@ pub struct VirtioBalloonController {
     common_cfg_off: usize,
     bdf: PciBdf,
     vtd_iova_active: bool,
+    must_tell_host: bool,
+    stats_vq_active: bool,
     telemetry_seqlock: SeqLock<VirtioBalloonTelemetry>,
     state: IrqSpinLock<VirtioBalloonHwState>,
 }
@@ -62,12 +65,12 @@ impl VirtioBalloonController {
 
     #[inline]
     pub fn must_tell_host(&self) -> bool {
-        self.state.lock().must_tell_host
+        self.must_tell_host
     }
 
     #[inline]
     pub fn stats_vq_active(&self) -> bool {
-        self.state.lock().stats_vq_active
+        self.stats_vq_active
     }
 
     /// Lock-free `SeqLock` snapshot of all VirtIO-Balloon counters, page targets, and VT-d metadata.

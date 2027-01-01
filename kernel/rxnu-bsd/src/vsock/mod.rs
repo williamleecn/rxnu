@@ -10,8 +10,8 @@ mod stream_io;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::vsock_consts::*;
@@ -20,9 +20,12 @@ pub type HwVsockTxPacketFn = fn(&[u8]) -> bool;
 pub type HwVsockRxPacketFn = fn() -> Option<Vec<u8>>;
 pub type HwVsockGuestCidFn = fn() -> u64;
 
-static GLOBAL_HW_VSOCK_TX_HOOK: IrqSpinLock<Option<HwVsockTxPacketFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_VSOCK_RX_HOOK: IrqSpinLock<Option<HwVsockRxPacketFn>> = IrqSpinLock::new(None);
-static GLOBAL_HW_VSOCK_CID_HOOK: IrqSpinLock<Option<HwVsockGuestCidFn>> = IrqSpinLock::new(None);
+static GLOBAL_HW_VSOCK_TX_HOOK: IrqRwLock<Option<HwVsockTxPacketFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_VSOCK_RX_HOOK: IrqRwLock<Option<HwVsockRxPacketFn>> = IrqRwLock::new(None);
+static GLOBAL_HW_VSOCK_CID_HOOK: IrqRwLock<Option<HwVsockGuestCidFn>> = IrqRwLock::new(None);
+static HAS_HW_VSOCK_TX_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_VSOCK_RX_HOOK: AtomicBool = AtomicBool::new(false);
+static HAS_HW_VSOCK_CID_HOOK: AtomicBool = AtomicBool::new(false);
 
 /// Registers live PCIe `1af4:1053` / `1af4:1012` `VirtioVsockController` TX, RX, and `guest_cid` hooks.
 pub fn register_hw_vsock_hooks(
@@ -30,14 +33,41 @@ pub fn register_hw_vsock_hooks(
     rx_fn: Option<HwVsockRxPacketFn>,
     cid_fn: Option<HwVsockGuestCidFn>,
 ) {
-    *GLOBAL_HW_VSOCK_TX_HOOK.lock() = tx_fn;
-    *GLOBAL_HW_VSOCK_RX_HOOK.lock() = rx_fn;
-    *GLOBAL_HW_VSOCK_CID_HOOK.lock() = cid_fn;
+    *GLOBAL_HW_VSOCK_TX_HOOK.write() = tx_fn;
+    HAS_HW_VSOCK_TX_HOOK.store(tx_fn.is_some(), Ordering::Release);
+    *GLOBAL_HW_VSOCK_RX_HOOK.write() = rx_fn;
+    HAS_HW_VSOCK_RX_HOOK.store(rx_fn.is_some(), Ordering::Release);
+    *GLOBAL_HW_VSOCK_CID_HOOK.write() = cid_fn;
+    HAS_HW_VSOCK_CID_HOOK.store(cid_fn.is_some(), Ordering::Release);
 }
 
 #[inline]
 pub fn has_hw_vsock_pci() -> bool {
-    GLOBAL_HW_VSOCK_TX_HOOK.lock().is_some()
+    HAS_HW_VSOCK_TX_HOOK.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn load_hw_tx_hook() -> Option<HwVsockTxPacketFn> {
+    if !HAS_HW_VSOCK_TX_HOOK.load(Ordering::Acquire) {
+        return None;
+    }
+    *GLOBAL_HW_VSOCK_TX_HOOK.read()
+}
+
+#[inline]
+pub(crate) fn load_hw_rx_hook() -> Option<HwVsockRxPacketFn> {
+    if !HAS_HW_VSOCK_RX_HOOK.load(Ordering::Acquire) {
+        return None;
+    }
+    *GLOBAL_HW_VSOCK_RX_HOOK.read()
+}
+
+#[inline]
+pub(crate) fn load_hw_cid_hook() -> Option<HwVsockGuestCidFn> {
+    if !HAS_HW_VSOCK_CID_HOOK.load(Ordering::Acquire) {
+        return None;
+    }
+    *GLOBAL_HW_VSOCK_CID_HOOK.read()
 }
 
 fn flush_hw_tx(tx_opt: Option<HwVsockTxPacketFn>, pkts: &[Vec<u8>], strict: bool) -> BsdResult<()> {

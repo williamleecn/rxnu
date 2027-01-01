@@ -9,44 +9,49 @@ use alloc::format;
 impl KauthAclExtSubsystem {
     /// Relocates extended security attributes for `old_norm` and all `old_norm/...` descendants to `new_norm`.
     pub fn relocate_path_prefix(&self, old_norm: &str, new_norm: &str) {
+        if self.active_entries.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let (old_key, new_key) = (canonical_sec_key(old_norm), canonical_sec_key(new_norm));
         if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
             return;
         }
         let old_prefix = format!("{}/", old_key);
         let new_prefix = format!("{}/", new_key);
-        let mut map = self.entries.write();
-        if map.is_empty() {
-            return;
-        }
-        let stale: Vec<String> = map
-            .keys()
-            .filter(|k| *k == &new_key || k.starts_with(&new_prefix))
-            .cloned()
-            .collect();
-        for k in stale {
-            map.remove(&k);
-        }
-        let moved: Vec<String> = map
-            .keys()
-            .filter(|k| *k == &old_key || k.starts_with(&old_prefix))
-            .cloned()
-            .collect();
-        if moved.is_empty() {
-            self.refresh_acl_node_count(&map);
-            return;
-        }
-        for k in moved {
-            if let Some(val) = map.remove(&k) {
-                let dst = if k == old_key {
-                    new_key.clone()
-                } else {
-                    format!("{}{}", new_prefix, &k[old_prefix.len()..])
-                };
-                map.insert(dst, val);
+        let mut relocated: Vec<(String, ExtendedSecurityAttr)> = Vec::new();
+        for idx in 0..KAUTH_ACL_EXT_SHARDS {
+            let mut map = self.write_entry_shard_idx(idx);
+            if map.is_empty() {
+                continue;
+            }
+            let stale: Vec<String> = map
+                .keys()
+                .filter(|k| *k == &new_key || k.starts_with(&new_prefix))
+                .cloned()
+                .collect();
+            for k in stale {
+                map.remove(&k);
+            }
+            let moved: Vec<String> = map
+                .keys()
+                .filter(|k| *k == &old_key || k.starts_with(&old_prefix))
+                .cloned()
+                .collect();
+            for k in moved {
+                if let Some(val) = map.remove(&k) {
+                    let dst = if k == old_key {
+                        new_key.clone()
+                    } else {
+                        format!("{}{}", new_prefix, &k[old_prefix.len()..])
+                    };
+                    relocated.push((dst, val));
+                }
             }
         }
-        self.refresh_acl_node_count(&map);
+        for (dst, val) in relocated {
+            let mut map = self.write_entry_shard(&dst);
+            map.insert(dst, val);
+        }
     }
 
     /// Strictly evaluates Darwin XNU Kauth + POSIX file access authorization on `path`.
@@ -58,7 +63,13 @@ impl KauthAclExtSubsystem {
         requested_rights: u32,
         fallback_mode: Option<(u32, u32, u16)>,
     ) -> Result<(), Errno> {
-        let stored = self.entries.read().get(&canonical_sec_key(path)).cloned();
+        let stored = if self.active_entries.load(Ordering::Acquire) == 0 {
+            None
+        } else {
+            let key = canonical_sec_key(path);
+            let idx = kauth_acl_ext_shard_index(&key);
+            self.entries[idx].0.read().get(&key).cloned()
+        };
         let (owner_uid, owner_gid, mode, filesec_opt) = match stored {
             Some(attr) => (attr.uid, attr.gid, attr.mode, attr.filesec),
             None => match fallback_mode {
@@ -129,7 +140,12 @@ impl KauthAclExtSubsystem {
 
     /// Computes inherited child `KauthFileSec` from parent directory `FILE_INHERIT`/`DIRECTORY_INHERIT` ACEs.
     pub fn inherit_parent_acl_for_child(&self, parent_path: &str, is_dir: bool) -> Option<KauthFileSec> {
-        let parent_fsec = self.entries.read().get(&canonical_sec_key(parent_path))?.filesec.clone()?;
+        if self.acl_nodes.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let key = canonical_sec_key(parent_path);
+        let idx = kauth_acl_ext_shard_index(&key);
+        let parent_fsec = self.entries[idx].0.read().get(&key)?.filesec.clone()?;
         if parent_fsec.acl_entrycount == KAUTH_FILESEC_NOACL || (parent_fsec.acl_flags & KAUTH_ACL_DEFER_INHERIT) != 0 {
             return None;
         }

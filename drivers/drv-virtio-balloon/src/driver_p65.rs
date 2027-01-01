@@ -30,19 +30,28 @@ impl ServiceInstance for VirtioBalloonController {
 
 pub struct VirtioBalloonDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_balloon: IrqSpinLock<Option<Arc<VirtioBalloonController>>>,
+    bound_count: AtomicUsize,
+    bound_balloon: IrqRwLock<Option<Arc<VirtioBalloonController>>>,
 }
 
 impl VirtioBalloonDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_balloon: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_balloon: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<VirtioBalloonController>> {
-        self.bound_balloon.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_balloon.read().clone()
     }
 }
 
@@ -171,7 +180,6 @@ impl Driver<PciBus> for VirtioBalloonDriver {
             deflate_vq,
             stats_vq,
             _vtd_domain: domain,
-            must_tell_host,
             stats_vq_active,
             snap: snap_init,
         };
@@ -181,10 +189,13 @@ impl Driver<PciBus> for VirtioBalloonDriver {
             common_cfg_off: c_off,
             bdf: dev.bdf,
             vtd_iova_active: iova_active,
+            must_tell_host,
+            stats_vq_active,
             telemetry_seqlock: SeqLock::new(snap_init),
             state: IrqSpinLock::new(hw_state),
         });
-        *self.bound_balloon.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_balloon.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

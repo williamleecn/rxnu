@@ -50,7 +50,7 @@ impl PvPanicSubsystem {
                 if arg_va == 0 {
                     return Err(Errno::Efault);
                 }
-                let hw_caps = (*GLOBAL_PVPANIC_HW_HOOK.lock())
+                let hw_caps = load_pvpanic_hw_hook()
                     .and_then(|hook| hook(PVPANIC_HW_CMD_GET_CAPS, 0))
                     .map(|c| c as u8);
                 let caps_u32 = hw_caps.unwrap_or_else(|| self.telemetry_seqlock.read().host_caps) as u32;
@@ -174,7 +174,7 @@ impl PvPanicSubsystem {
         };
 
         let hw_hook_present = has_hw_pvpanic_pci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         let _ = m.record_crumb_locked(proc.pid, uuid, flags, &msg_bytes);
         m.snap.panic_data_calls = m.snap.panic_data_calls.saturating_add(1);
         let snap = m.sync_snapshot(hw_hook_present);

@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use bus_pcie::PciDevice;
 use rxnu_hal::io::IoMem;
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -143,63 +143,61 @@ struct SimMmioState {
     write_log: Vec<(usize, u32)>,
     ggtt_write_log: Vec<(usize, u64)>,
     ggtt_read_log: Vec<usize>,
-    total_len: usize,
 }
 
 /// Deterministic sparse simulated BAR0 MMIO + GGTT register bank for host verification.
 /// Automatically reflects Forcewake masked requests into ACK registers, mirrors `PIPECONF`
 /// enable (bit 31) into active status (bit 30), and models W1C semantics on `DE_PIPE_IIR`.
 pub struct SimulatedMmioBus {
-    state: IrqSpinLock<SimMmioState>,
+    state: IrqRwLock<SimMmioState>,
 }
 
 impl SimulatedMmioBus {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: IrqSpinLock::new(SimMmioState {
+            state: IrqRwLock::new(SimMmioState {
                 regs: BTreeMap::new(),
                 ggtt: BTreeMap::new(),
                 write_log: Vec::new(),
                 ggtt_write_log: Vec::new(),
                 ggtt_read_log: Vec::new(),
-                total_len: BAR0_TOTAL_LEN,
             }),
         })
     }
 
     /// Directly injects a 32-bit hardware register state (e.g., IRQ status) without logging a write.
     pub fn set_raw_reg(&self, off: usize, val: u32) {
-        self.state.lock().regs.insert(off, val);
+        self.state.write().regs.insert(off, val);
     }
 
     /// Reads a 32-bit register directly without erroring on default-zero entries.
     pub fn read_raw_reg(&self, off: usize) -> u32 {
-        self.state.lock().regs.get(&off).copied().unwrap_or(0)
+        self.state.read().regs.get(&off).copied().unwrap_or(0)
     }
 
     /// Reads a 64-bit GGTT PTE directly by BAR0 byte offset.
     pub fn read_raw_ggtt(&self, off: usize) -> u64 {
-        self.state.lock().ggtt.get(&off).copied().unwrap_or(0)
+        self.state.read().ggtt.get(&off).copied().unwrap_or(0)
     }
 
     /// Returns a snapshot of every 32-bit MMIO write `(offset, value)` in exact chronological order.
     pub fn write_log(&self) -> Vec<(usize, u32)> {
-        self.state.lock().write_log.clone()
+        self.state.read().write_log.clone()
     }
 
     /// Returns a snapshot of every 64-bit GGTT PTE write `(bar0_offset, pte)`.
     pub fn ggtt_write_log(&self) -> Vec<(usize, u64)> {
-        self.state.lock().ggtt_write_log.clone()
+        self.state.read().ggtt_write_log.clone()
     }
 
     /// Returns a snapshot of every 64-bit GGTT posting readback offset.
     pub fn ggtt_read_log(&self) -> Vec<usize> {
-        self.state.lock().ggtt_read_log.clone()
+        self.state.read().ggtt_read_log.clone()
     }
 
     /// Clears recorded write/read trace logs while retaining register & GGTT contents.
     pub fn clear_logs(&self) {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.write_log.clear();
         st.ggtt_write_log.clear();
         st.ggtt_read_log.clear();
@@ -242,7 +240,7 @@ impl IntelMmioBus for SimulatedMmioBus {
         if (off & 3) != 0 || off.checked_add(4).is_none_or(|e| e > BAR0_TOTAL_LEN) {
             return Err(KernReturn::InvalidAddress);
         }
-        let st = self.state.lock();
+        let st = self.state.read();
         if off >= BAR0_GGTT_OFFSET {
             let aligned = off & !7usize;
             let val64 = st.ggtt.get(&aligned).copied().unwrap_or(0);
@@ -259,7 +257,7 @@ impl IntelMmioBus for SimulatedMmioBus {
         if (off & 3) != 0 || off.checked_add(4).is_none_or(|e| e > BAR0_TOTAL_LEN) {
             return Err(KernReturn::InvalidAddress);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if off >= BAR0_GGTT_OFFSET {
             let aligned = off & !7usize;
             let cur = st.ggtt.get(&aligned).copied().unwrap_or(0);
@@ -308,7 +306,7 @@ impl IntelMmioBus for SimulatedMmioBus {
         if (off & 7) != 0 || off.checked_add(8).is_none_or(|e| e > BAR0_TOTAL_LEN) {
             return Err(KernReturn::InvalidAddress);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if off >= BAR0_GGTT_OFFSET {
             st.ggtt_read_log.push(off);
             return Ok(st.ggtt.get(&off).copied().unwrap_or(0));
@@ -323,7 +321,7 @@ impl IntelMmioBus for SimulatedMmioBus {
             return Err(KernReturn::InvalidAddress);
         }
         if off >= BAR0_GGTT_OFFSET {
-            let mut st = self.state.lock();
+            let mut st = self.state.write();
             st.ggtt.insert(off, val);
             st.ggtt_write_log.push((off, val));
             return Ok(());
@@ -333,6 +331,6 @@ impl IntelMmioBus for SimulatedMmioBus {
     }
 
     fn len(&self) -> usize {
-        self.state.lock().total_len
+        BAR0_TOTAL_LEN
     }
 }

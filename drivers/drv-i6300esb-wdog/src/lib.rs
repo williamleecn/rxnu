@@ -16,10 +16,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -92,6 +93,7 @@ pub struct I6300EsbWatchdogController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     config_reg: u16,
+    armed_atomic: AtomicBool,
     telemetry_seqlock: SeqLock<I6300EsbWdogTelemetry>,
     state: IrqSpinLock<I6300EsbWdogHwState>,
 }
@@ -110,6 +112,11 @@ impl I6300EsbWatchdogController {
     #[inline]
     pub fn pci_config_word(&self) -> u16 {
         self.config_reg
+    }
+
+    #[inline]
+    pub fn is_armed(&self) -> bool {
+        self.armed_atomic.load(Ordering::Acquire)
     }
 
     /// Programs Stage-1 (`ESB_TIMER1_REG`) and Stage-2 (`ESB_TIMER2_REG`) 20-bit preload registers
@@ -163,6 +170,7 @@ impl I6300EsbWatchdogController {
             st.snap.lock_reg = lr;
         }
         st.snap.armed = u8::from(armed);
+        self.armed_atomic.store(armed, Ordering::Release);
         let _ = write_supervisor_heartbeat_page(&st.heartbeat_io, st.snap);
         self.telemetry_seqlock.write(st.snap);
         Ok(())
@@ -243,19 +251,30 @@ impl ServiceInstance for I6300EsbWatchdogController {
 
 pub struct I6300EsbWatchdogDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_wdog: IrqSpinLock<Option<Arc<I6300EsbWatchdogController>>>,
+    bound_count: AtomicUsize,
+    bound_wdog: IrqRwLock<Option<Arc<I6300EsbWatchdogController>>>,
 }
 
 impl I6300EsbWatchdogDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_wdog: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_wdog: IrqRwLock::new(None),
         })
     }
 
+    #[inline]
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn controller(&self) -> Option<Arc<I6300EsbWatchdogController>> {
-        self.bound_wdog.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_wdog.read().clone()
     }
 }
 
@@ -336,10 +355,15 @@ impl Driver<PciBus> for I6300EsbWatchdogDriver {
             bdf: dev.bdf,
             vtd_iova_active,
             config_reg,
+            armed_atomic: AtomicBool::new(snap_init.armed != 0),
             telemetry_seqlock: SeqLock::new(snap_init),
             state: IrqSpinLock::new(hw_state),
         });
-        *self.bound_wdog.lock() = Some(Arc::clone(&ctrl));
+        {
+            let mut guard = self.bound_wdog.write();
+            *guard = Some(Arc::clone(&ctrl));
+            self.bound_count.store(1, Ordering::Release);
+        }
         Ok(ctrl)
     }
 }

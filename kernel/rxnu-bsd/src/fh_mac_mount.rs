@@ -12,14 +12,147 @@ pub use crate::fh_mac_mount_consts::*;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 
 use crate::errno::{BsdResult, Errno};
 use crate::vfs::normalize_vfs_path;
 
 static NEXT_FH_SECRET_NONCE: AtomicU64 = AtomicU64::new(FH_BOOT_SECRET_SEED);
+
+/// Number of 64-byte cache-line-aligned shards for `FhMacMountSubsystem`.
+pub const FH_MAC_SHARDS: usize = 16;
+
+#[inline]
+const fn splitmix64(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h
+}
+
+/// Deterministic shard index (`0..16`) for a file-handle object ID.
+#[inline]
+pub const fn fh_mac_handle_shard_index(obj_id: u64) -> usize {
+    (obj_id as usize) & (FH_MAC_SHARDS - 1)
+}
+
+/// Deterministic FNV-1a + splitmix64 shard index (`0..16`) for a mountpoint path.
+#[inline]
+pub fn fh_mac_mount_label_shard_index(norm_dir: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in norm_dir.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (splitmix64(h) as usize) & (FH_MAC_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct AlignedFhShard(IrqRwLock<BTreeMap<u64, (String, u64)>>);
+
+impl AlignedFhShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+struct AlignedMountLabelShard(IrqRwLock<BTreeMap<String, String>>);
+
+impl AlignedMountLabelShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+/// Alignment in bytes of a single `FhMacMountSubsystem` file-handle shard (guaranteed `>= 64`).
+#[inline]
+pub const fn fh_mac_shard_align() -> usize {
+    core::mem::align_of::<AlignedFhShard>()
+}
+
+/// Alignment in bytes of a single `FhMacMountSubsystem` mount-label shard (guaranteed `>= 64`).
+#[inline]
+pub const fn fh_mac_mount_label_shard_align() -> usize {
+    core::mem::align_of::<AlignedMountLabelShard>()
+}
+
+struct FhShardWriteGuard<'a> {
+    guard: Option<IrqRwWriteGuard<'a, BTreeMap<u64, (String, u64)>>>,
+    prev_len: usize,
+    active_handles: &'a AtomicUsize,
+}
+
+impl Deref for FhShardWriteGuard<'_> {
+    type Target = BTreeMap<u64, (String, u64)>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for FhShardWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for FhShardWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            let new_len = g.len();
+            if new_len >= self.prev_len {
+                let d = new_len - self.prev_len;
+                if d != 0 { self.active_handles.fetch_add(d, Ordering::Release); }
+            } else {
+                self.active_handles.fetch_sub(self.prev_len - new_len, Ordering::Release);
+            }
+            drop(g);
+        }
+    }
+}
+
+struct MountLabelShardWriteGuard<'a> {
+    guard: Option<IrqRwWriteGuard<'a, BTreeMap<String, String>>>,
+    prev_len: usize,
+    active_mount_labels: &'a AtomicUsize,
+}
+
+impl Deref for MountLabelShardWriteGuard<'_> {
+    type Target = BTreeMap<String, String>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for MountLabelShardWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for MountLabelShardWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            let new_len = g.len();
+            if new_len >= self.prev_len {
+                let d = new_len - self.prev_len;
+                if d != 0 { self.active_mount_labels.fetch_add(d, Ordering::Release); }
+            } else {
+                self.active_mount_labels.fetch_sub(self.prev_len - new_len, Ordering::Release);
+            }
+            drop(g);
+        }
+    }
+}
 
 #[inline]
 fn read_u64_le(buf: &[u8], off: usize) -> u64 {
@@ -41,8 +174,10 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
 pub struct FhMacMountSubsystem {
     boot_secret: u64,
     next_fh_gen: AtomicU64,
-    fh_table: IrqRwLock<BTreeMap<u64, (String, u64)>>,
-    mount_labels: IrqRwLock<BTreeMap<String, String>>,
+    fh_table: [AlignedFhShard; FH_MAC_SHARDS],
+    mount_labels: [AlignedMountLabelShard; FH_MAC_SHARDS],
+    active_handles: AtomicUsize,
+    active_mount_labels: AtomicUsize,
     getfh_calls: AtomicU64,
     fhopen_calls: AtomicU64,
     stale_rejects: AtomicU64,
@@ -66,8 +201,20 @@ impl FhMacMountSubsystem {
         Self {
             boot_secret,
             next_fh_gen: AtomicU64::new(1),
-            fh_table: IrqRwLock::new(BTreeMap::new()),
-            mount_labels: IrqRwLock::new(BTreeMap::new()),
+            fh_table: [
+                AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(),
+                AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(),
+                AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(),
+                AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(), AlignedFhShard::new(),
+            ],
+            mount_labels: [
+                AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(),
+                AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(),
+                AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(),
+                AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(), AlignedMountLabelShard::new(),
+            ],
+            active_handles: AtomicUsize::new(0),
+            active_mount_labels: AtomicUsize::new(0),
             getfh_calls: AtomicU64::new(0),
             fhopen_calls: AtomicU64::new(0),
             stale_rejects: AtomicU64::new(0),
@@ -75,6 +222,39 @@ impl FhMacMountSubsystem {
             mac_mount_queries: AtomicU64::new(0),
             vfork_calls: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn write_fh_shard(&self, idx: usize) -> FhShardWriteGuard<'_> {
+        let g = self.fh_table[idx].0.write();
+        let prev_len = g.len();
+        FhShardWriteGuard {
+            guard: Some(g),
+            prev_len,
+            active_handles: &self.active_handles,
+        }
+    }
+
+    #[inline]
+    fn write_mount_label_shard(&self, norm_dir: &str) -> MountLabelShardWriteGuard<'_> {
+        let idx = fh_mac_mount_label_shard_index(norm_dir);
+        let g = self.mount_labels[idx].0.write();
+        let prev_len = g.len();
+        MountLabelShardWriteGuard {
+            guard: Some(g),
+            prev_len,
+            active_mount_labels: &self.active_mount_labels,
+        }
+    }
+
+    #[inline]
+    pub fn active_handles_count(&self) -> usize {
+        self.active_handles.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_mount_labels_count(&self) -> usize {
+        self.active_mount_labels.load(Ordering::Acquire)
     }
 
     /// Mints a cryptographically tagged 132-byte `FhandleWire` (`fh_len = 32`) for `norm_path`
@@ -93,18 +273,22 @@ impl FhMacMountSubsystem {
         }
         let canonical = normalize_vfs_path(norm_path)?;
 
+        let mut cand = fnv1a_path_obj_id(&canonical);
+        if cand == 0 {
+            cand = FH_MAC_SHARDS as u64;
+        }
+        let shard_idx = fh_mac_handle_shard_index(cand);
         let (obj_id, gen) = {
-            let mut table = self.fh_table.write();
-            let mut cand = fnv1a_path_obj_id(&canonical);
+            let mut table = self.write_fh_shard(shard_idx);
             loop {
                 match table.get(&cand) {
                     Some((existing_path, existing_gen)) if existing_path == &canonical => {
                         break (cand, *existing_gen);
                     }
                     Some(_) => {
-                        cand = cand.wrapping_add(1);
+                        cand = cand.wrapping_add(FH_MAC_SHARDS as u64);
                         if cand == 0 {
-                            cand = 1;
+                            cand = if shard_idx == 0 { FH_MAC_SHARDS as u64 } else { shard_idx as u64 };
                         }
                     }
                     None => {
@@ -152,12 +336,13 @@ impl FhMacMountSubsystem {
         let auth_tag = read_u64_le(&fh.fh_data, 24);
 
         let expected_tag = compute_fh_tag(self.boot_secret, fsid, obj_id, gen);
-        if auth_tag != expected_tag {
+        if auth_tag != expected_tag || self.active_handles.load(Ordering::Acquire) == 0 {
             self.stale_rejects.fetch_add(1, Ordering::Relaxed);
             return Err(Errno::Estale);
         }
 
-        let entry_opt = self.fh_table.read().get(&obj_id).cloned();
+        let shard_idx = fh_mac_handle_shard_index(obj_id);
+        let entry_opt = self.fh_table[shard_idx].0.read().get(&obj_id).cloned();
         let Some((saved_path, saved_gen)) = entry_opt else {
             self.stale_rejects.fetch_add(1, Ordering::Relaxed);
             return Err(Errno::Estale);
@@ -192,8 +377,7 @@ impl FhMacMountSubsystem {
             return Err(Errno::Einval);
         }
         let norm_dir = normalize_vfs_path(mount_dir)?;
-        self.mount_labels
-            .write()
+        self.write_mount_label_shard(&norm_dir)
             .insert(norm_dir, String::from(label));
         self.mac_mounts.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -208,8 +392,11 @@ impl FhMacMountSubsystem {
         } else {
             String::from(mount_dir)
         };
-        if let Some(custom) = self.mount_labels.read().get(&norm) {
-            return custom.clone();
+        if self.active_mount_labels.load(Ordering::Acquire) != 0 {
+            let shard_idx = fh_mac_mount_label_shard_index(&norm);
+            if let Some(custom) = self.mount_labels[shard_idx].0.read().get(&norm) {
+                return custom.clone();
+            }
         }
         if norm == "/" || norm.is_empty() {
             String::from(DEFAULT_ROOT_MOUNT_MAC_LABEL)

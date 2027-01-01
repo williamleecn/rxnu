@@ -237,9 +237,10 @@ impl VirtioVsockController {
 
     /// Polls the 4-slot pre-posted RX virtqueue (`VSOCK_VQ_RX = 0`), decodes `(VirtioVsockHdr, payload)`,
     /// reposts the descriptor slot, and updates `SeqLock<VirtioVsockTelemetrySnapshot>`.
-    pub fn poll_receive_frame(&self) -> Option<(VirtioVsockHdr, Vec<u8>)> {
-        let _ = self.poll_event_queue();
-        let mut st = self.state.lock();
+    fn poll_receive_frame_locked(
+        &self,
+        st: &mut VirtioVsockHwState,
+    ) -> Option<(VirtioVsockHdr, Vec<u8>)> {
         fence(Ordering::SeqCst);
         let used_idx = st.rx_ring_io.read_u16(VRING_USED_IDX_OFF).ok()?;
         if used_idx == st.rx_last_used_idx {
@@ -297,6 +298,21 @@ impl VirtioVsockController {
             let _ = mmio.write_u16(notify_off, VSOCK_VQ_RX);
         }
         decoded_frame
+    }
+
+    /// Non-blocking poll of `VSOCK_VQ_RX` and `VSOCK_VQ_EVENT` using `try_lock`.
+    pub fn try_poll_receive_frame(&self) -> Option<(VirtioVsockHdr, Vec<u8>)> {
+        let _ = self.try_poll_event_queue();
+        let mut st = self.state.try_lock()?;
+        self.poll_receive_frame_locked(&mut st)
+    }
+
+    /// Polls the 4-slot pre-posted RX virtqueue (`VSOCK_VQ_RX = 0`), decodes `(VirtioVsockHdr, payload)`,
+    /// reposts the descriptor slot, and updates `SeqLock<VirtioVsockTelemetrySnapshot>`.
+    pub fn poll_receive_frame(&self) -> Option<(VirtioVsockHdr, Vec<u8>)> {
+        let _ = self.poll_event_queue();
+        let mut st = self.state.lock();
+        self.poll_receive_frame_locked(&mut st)
     }
 
     /// Polls `VSOCK_VQ_RX` and returns a serialized `[44B VirtioVsockHdr | payload]` packet buffer.

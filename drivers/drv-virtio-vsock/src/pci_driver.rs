@@ -5,10 +5,11 @@ use bus_pcie::{
     PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -53,19 +54,28 @@ fn enable_split_virtqueue(
 
 pub struct VirtioVsockDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_vsock: IrqSpinLock<Option<Arc<VirtioVsockController>>>,
+    bound_count: AtomicUsize,
+    bound_vsock: IrqRwLock<Option<Arc<VirtioVsockController>>>,
 }
 
 impl VirtioVsockDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_vsock: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_vsock: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<VirtioVsockController>> {
-        self.bound_vsock.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_vsock.read().clone()
     }
 }
 
@@ -351,7 +361,8 @@ impl Driver<PciBus> for VirtioVsockDriver {
                 snap: snap_init,
             }),
         });
-        *self.bound_vsock.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_vsock.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

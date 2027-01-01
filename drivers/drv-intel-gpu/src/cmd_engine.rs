@@ -13,14 +13,14 @@ use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use drv_iographics::{
     AccelCommandSubmission, AccelDeviceCaps, AccelDisplayPipeFlip, AccelResourceDesc,
     AccelResourceKind, AcceleratorBackend, SharedPageBuffer,
 };
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -60,7 +60,9 @@ pub struct IntelCommandEngine {
     next_fence: AtomicU64,
     completed_fence: AtomicU64,
     next_ctx_id: AtomicU32,
-    state: IrqSpinLock<CmdEngineState>,
+    submitted_batches: AtomicU64,
+    resource_count: AtomicUsize,
+    state: IrqRwLock<CmdEngineState>,
 }
 
 impl IntelCommandEngine {
@@ -103,7 +105,9 @@ impl IntelCommandEngine {
             next_fence: AtomicU64::new(1),
             completed_fence: AtomicU64::new(0),
             next_ctx_id: AtomicU32::new(1),
-            state: IrqSpinLock::new(CmdEngineState {
+            submitted_batches: AtomicU64::new(0),
+            resource_count: AtomicUsize::new(0),
+            state: IrqRwLock::new(CmdEngineState {
                 last_ring_dwords: Vec::new(),
                 last_lrc_page1: init_lrc,
                 submitted_descriptors: Vec::new(),
@@ -143,16 +147,31 @@ impl IntelCommandEngine {
         self.completed_fence.load(Ordering::Acquire)
     }
 
+    /// Lock-free count of execlist batches submitted since creation.
+    #[inline]
+    pub fn submitted_batch_count(&self) -> u64 {
+        self.submitted_batches.load(Ordering::Acquire)
+    }
+
+    /// Lock-free count of currently tracked accelerator resources.
+    #[inline]
+    pub fn active_resource_count(&self) -> usize {
+        self.resource_count.load(Ordering::Acquire)
+    }
+
     pub fn last_ring_dwords(&self) -> Vec<u32> {
-        self.state.lock().last_ring_dwords.clone()
+        self.state.read().last_ring_dwords.clone()
     }
 
     pub fn last_lrc_page1(&self) -> Vec<u32> {
-        self.state.lock().last_lrc_page1.clone()
+        self.state.read().last_lrc_page1.clone()
     }
 
     pub fn submitted_descriptors(&self) -> Vec<(IntelEngineId, u64)> {
-        self.state.lock().submitted_descriptors.clone()
+        if self.submitted_batches.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.state.read().submitted_descriptors.clone()
     }
 
     /// Submits an Execlist descriptor to `engine` under the engine's Forcewake domain:
@@ -184,10 +203,11 @@ impl IntelCommandEngine {
             Ok(())
         })?;
 
-        self.state
-            .lock()
-            .submitted_descriptors
-            .push((engine, desc));
+        {
+            let mut st = self.state.write();
+            st.submitted_descriptors.push((engine, desc));
+        }
+        self.submitted_batches.fetch_add(1, Ordering::AcqRel);
         Ok(desc)
     }
 
@@ -213,7 +233,7 @@ impl IntelCommandEngine {
             DEFAULT_RING_BYTES,
         );
         {
-            let mut st = self.state.lock();
+            let mut st = self.state.write();
             st.last_ring_dwords = ring.into_dwords();
             st.last_lrc_page1 = lrc_page1;
         }
@@ -266,7 +286,7 @@ impl AcceleratorBackend for IntelCommandEngine {
         };
 
         {
-            let mut st = self.state.lock();
+            let mut st = self.state.write();
             if let Some(sid) = iosurface_id {
                 st.surface_to_ggtt.insert(sid, mapping.ggtt_addr);
             }
@@ -278,6 +298,8 @@ impl AcceleratorBackend for IntelCommandEngine {
                     _backing: backing,
                 },
             );
+            self.resource_count
+                .store(st.resources.len(), Ordering::Release);
         }
 
         Ok(AccelResourceDesc {
@@ -295,15 +317,19 @@ impl AcceleratorBackend for IntelCommandEngine {
     }
 
     fn free_resource(&self, resource_id: u32) -> Result<(), KernReturn> {
-        let tracked = self
-            .state
-            .lock()
-            .resources
-            .remove(&resource_id)
-            .ok_or(KernReturn::IoNotFound)?;
-        if let Some(sid) = tracked.iosurface_id {
-            self.state.lock().surface_to_ggtt.remove(&sid);
-        }
+        let tracked = {
+            let mut st = self.state.write();
+            let t = st
+                .resources
+                .remove(&resource_id)
+                .ok_or(KernReturn::IoNotFound)?;
+            if let Some(sid) = t.iosurface_id {
+                st.surface_to_ggtt.remove(&sid);
+            }
+            self.resource_count
+                .store(st.resources.len(), Ordering::Release);
+            t
+        };
         self.ggtt.unmap(tracked.ggtt_addr)
     }
 
@@ -324,13 +350,16 @@ impl AcceleratorBackend for IntelCommandEngine {
     }
 
     fn display_pipe_flip(&self, flip: &AccelDisplayPipeFlip) -> Result<u64, KernReturn> {
-        let ggtt_addr = self
-            .state
-            .lock()
-            .surface_to_ggtt
-            .get(&flip.surface_id)
-            .copied()
-            .unwrap_or_else(|| self.display.primary_surface_ggtt(flip.pipe_index));
+        let ggtt_addr = if self.resource_count.load(Ordering::Acquire) == 0 {
+            self.display.primary_surface_ggtt(flip.pipe_index)
+        } else {
+            self.state
+                .read()
+                .surface_to_ggtt
+                .get(&flip.surface_id)
+                .copied()
+                .unwrap_or_else(|| self.display.primary_surface_ggtt(flip.pipe_index))
+        };
         self.display.flip_primary_surface(flip.pipe_index, ggtt_addr)
     }
 

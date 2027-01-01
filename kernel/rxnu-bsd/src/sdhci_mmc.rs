@@ -8,7 +8,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
@@ -40,8 +41,9 @@ impl SdhciHwHooks {
     }
 }
 
-static GLOBAL_SDHCI_HW_HOOKS: IrqSpinLock<SdhciHwHooks> =
-    IrqSpinLock::new(SdhciHwHooks::empty());
+static GLOBAL_SDHCI_HW_HOOKS: IrqRwLock<SdhciHwHooks> =
+    IrqRwLock::new(SdhciHwHooks::empty());
+static HAS_SDHCI_HW_HOOK: AtomicBool = AtomicBool::new(false);
 
 /// Global static `/dev/mmcblk0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_SDHCI_MMC: SdhciMmcSubsystem = SdhciMmcSubsystem::new();
@@ -51,16 +53,27 @@ pub fn register_sdhci_hw_hooks(
     read_sec: Option<SdhciHwReadSectorFn>,
     write_sec: Option<SdhciHwWriteSectorFn>,
 ) {
-    *GLOBAL_SDHCI_HW_HOOKS.lock() = SdhciHwHooks {
+    let hooks = SdhciHwHooks {
         read_sec,
         write_sec,
     };
+    let present = hooks.is_present();
+    *GLOBAL_SDHCI_HW_HOOKS.write() = hooks;
+    HAS_SDHCI_HW_HOOK.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `sdhci-pci` hardware sector callbacks are registered.
 #[inline]
 pub fn has_hw_sdhci_pci() -> bool {
-    GLOBAL_SDHCI_HW_HOOKS.lock().is_present()
+    HAS_SDHCI_HW_HOOK.load(Ordering::Acquire)
+}
+
+#[inline]
+fn load_sdhci_hw_hooks() -> SdhciHwHooks {
+    if !HAS_SDHCI_HW_HOOK.load(Ordering::Acquire) {
+        return SdhciHwHooks::empty();
+    }
+    *GLOBAL_SDHCI_HW_HOOKS.read()
 }
 
 struct SdhciMeta {
@@ -85,12 +98,46 @@ impl SdhciMeta {
     }
 }
 
-/// Kernel-wide `/dev/mmcblk0` SD/MMC block/character device subsystem backed by `IrqSpinLock`
-/// writer serialization, live SDHCI DMA sector bridge hooks, synchronized `64 KiB` (`128`-sector)
+/// Kernel-wide `/dev/mmcblk0` SD/MMC block/character device subsystem backed by `IrqRwLock`
+/// reader/writer serialization, live SDHCI DMA sector bridge hooks, synchronized `64 KiB` (`128`-sector)
 /// fallback RAM mirror, and lock-free `SeqLock<SdhciBsdTelemetrySnapshot>` telemetry (`+2` per I/O).
 pub struct SdhciMmcSubsystem {
     telemetry_seqlock: SeqLock<SdhciBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<SdhciMeta>,
+    card_present: AtomicBool,
+    allocated_sectors: AtomicUsize,
+    meta: IrqRwLock<SdhciMeta>,
+}
+
+struct SdhciWriteGuard<'a> {
+    subsys: &'a SdhciMmcSubsystem,
+    guard: IrqRwWriteGuard<'a, SdhciMeta>,
+}
+
+impl core::ops::Deref for SdhciWriteGuard<'_> {
+    type Target = SdhciMeta;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for SdhciWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SdhciWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.subsys
+            .card_present
+            .store(self.guard.hw_attached, Ordering::Release);
+        self.subsys
+            .allocated_sectors
+            .store(self.guard.snap.total_sectors.min(usize::MAX as u64) as usize, Ordering::Release);
+    }
 }
 
 impl Default for SdhciMmcSubsystem {
@@ -104,8 +151,23 @@ impl SdhciMmcSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(SdhciBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(SdhciMeta::new()),
+            card_present: AtomicBool::new(false),
+            allocated_sectors: AtomicUsize::new(SDHCI_FALLBACK_SECTORS),
+            meta: IrqRwLock::new(SdhciMeta::new()),
         }
+    }
+
+    #[inline]
+    fn meta_write(&self) -> SdhciWriteGuard<'_> {
+        SdhciWriteGuard {
+            subsys: self,
+            guard: self.meta.write(),
+        }
+    }
+
+    #[inline]
+    pub fn allocated_sectors(&self) -> usize {
+        self.allocated_sectors.load(Ordering::Acquire)
     }
 
     /// Synchronizes PCIe `sdhci-pci` controller presence, SDHCI specification version, 64-bit
@@ -119,7 +181,7 @@ impl SdhciMmcSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_sdhci_pci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         m.hw_attached = online;
         m.snap.spec_ver = spec_ver;
         m.snap.caps = caps;
@@ -140,7 +202,7 @@ impl SdhciMmcSubsystem {
     /// Returns `true` when PCIe `sdhci-pci` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_sdhci_pci()
+        self.card_present.load(Ordering::Acquire) || has_hw_sdhci_pci()
     }
 
     /// Returns the active logical `512`-byte sector count (`128` fallback sectors when offline).
@@ -187,7 +249,7 @@ impl SdhciMmcSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_SDHCI_HW_HOOKS.lock();
+        let hooks = load_sdhci_hw_hooks();
         let hw_present = hooks.is_present();
         let hw_ok = if let Some(read_fn) = hooks.read_sec {
             read_fn(lba, dst)
@@ -195,7 +257,7 @@ impl SdhciMmcSubsystem {
             false
         };
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         if (lba as u64) >= m.snap.total_sectors {
             return Err(Errno::Einval);
         }
@@ -223,13 +285,13 @@ impl SdhciMmcSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_SDHCI_HW_HOOKS.lock();
+        let hooks = load_sdhci_hw_hooks();
         let hw_present = hooks.is_present();
         if let Some(write_fn) = hooks.write_sec {
             let _ = write_fn(lba, src);
         }
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta_write();
         if (lba as u64) >= m.snap.total_sectors {
             return Err(Errno::Einval);
         }

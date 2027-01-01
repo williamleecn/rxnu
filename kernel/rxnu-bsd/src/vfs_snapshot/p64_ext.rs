@@ -28,6 +28,9 @@ impl VfsSnapshotSubsystem {
             return Err(Errno::Eperm);
         }
         let norm_dir = normalize_vfs_path(dir_path)?;
+        if self.active_snapshots_count() == 0 {
+            return Err(Errno::Enoent);
+        }
         if self
             .snapshots
             .write()
@@ -54,6 +57,9 @@ impl VfsSnapshotSubsystem {
         validate_snapshot_name(old_name)?;
         validate_snapshot_name(new_name)?;
         let norm_dir = normalize_vfs_path(dir_path)?;
+        if self.active_snapshots_count() == 0 {
+            return Err(Errno::Enoent);
+        }
 
         let mut map = self.snapshots.write();
         let old_key = (norm_dir.clone(), String::from(old_name));
@@ -71,6 +77,9 @@ impl VfsSnapshotSubsystem {
 
     /// Lists all active snapshot names attached to `dir_path` in deterministic lexical order.
     pub fn list_snapshots_raw(&self, dir_path: &str) -> Vec<String> {
+        if self.active_snapshots_count() == 0 {
+            return Vec::new();
+        }
         let Ok(norm_dir) = normalize_vfs_path(dir_path) else {
             return Vec::new();
         };
@@ -124,7 +133,9 @@ impl VfsSnapshotSubsystem {
                 let name1 = read_user_cstr(proc, name1_va, VFS_SNAP_PATH_MAX)?;
                 validate_snapshot_name(&name1)?;
                 let norm_dir = normalize_vfs_path(&dir_path)?;
-                if !self.snapshots.read().contains_key(&(norm_dir, name1)) {
+                if self.active_snapshots_count() == 0
+                    || !self.snapshots.read().contains_key(&(norm_dir, name1))
+                {
                     return Err(Errno::Enoent);
                 }
                 Ok(0)

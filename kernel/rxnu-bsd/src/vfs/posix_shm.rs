@@ -11,13 +11,80 @@ use rxnu_mach::vm::SharedCowFrame;
 
 pub const MAX_POSIX_SHM_BYTES: usize = 64 * 1024 * 1024;
 
+/// `IrqRwLock`-guarded page vector with a `Drop`-synced `AtomicUsize` length tracker.
+/// `backed_len` is updated strictly inside `TrackedPagesWriteGuard::drop` *before* releasing
+/// the `IrqRwWriteGuard`, enabling 0-lock fast-path checks in `ensure_backed_pages` and
+/// write-existing/zero-tail bounds checks.
+struct TrackedPages<T> {
+    pages: IrqRwLock<Vec<T>>,
+    backed_len: AtomicUsize,
+}
+
+impl<T> TrackedPages<T> {
+    const fn new() -> Self {
+        Self {
+            pages: IrqRwLock::new(Vec::new()),
+            backed_len: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn backed_len(&self) -> usize {
+        self.backed_len.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Vec<T>> {
+        self.pages.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedPagesWriteGuard<'_, T> {
+        TrackedPagesWriteGuard {
+            guard: Some(self.pages.write()),
+            backed_len: &self.backed_len,
+        }
+    }
+}
+
+struct TrackedPagesWriteGuard<'a, T> {
+    guard: Option<rxnu_hal::sync::IrqRwWriteGuard<'a, Vec<T>>>,
+    backed_len: &'a AtomicUsize,
+}
+
+impl<T> core::ops::Deref for TrackedPagesWriteGuard<'_, T> {
+    type Target = Vec<T>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl<T> core::ops::DerefMut for TrackedPagesWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl<T> Drop for TrackedPagesWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            self.backed_len.store(g.len(), Ordering::Release);
+            drop(g);
+        }
+    }
+}
+
 pub struct PosixShmObject {
     name: String,
     ino: u64,
     mode: AtomicU32,
     size_bytes: AtomicU64,
-    hw_frames: IrqSpinLock<Vec<Arc<SharedCowFrame>>>,
-    sim_pages: IrqSpinLock<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>,
+    hw_frames: TrackedPages<Arc<SharedCowFrame>>,
+    sim_pages: TrackedPages<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>,
 }
 
 impl PosixShmObject {
@@ -28,9 +95,19 @@ impl PosixShmObject {
             ino,
             mode: AtomicU32::new(0o100000 | ((mode & 0o777) as u32)),
             size_bytes: AtomicU64::new(0),
-            hw_frames: IrqSpinLock::new(Vec::new()),
-            sim_pages: IrqSpinLock::new(Vec::new()),
+            hw_frames: TrackedPages::new(),
+            sim_pages: TrackedPages::new(),
         })
+    }
+
+    #[inline]
+    pub fn backed_hw_pages(&self) -> usize {
+        self.hw_frames.backed_len()
+    }
+
+    #[inline]
+    pub fn backed_sim_pages(&self) -> usize {
+        self.sim_pages.backed_len()
     }
 
     #[inline]
@@ -53,17 +130,20 @@ impl PosixShmObject {
         self.size_bytes.load(Ordering::Acquire)
     }
 
-    /// Ensures at least `needed_pages` 4 KiB pages are backed without ever holding
-    /// `self.hw_frames` or `self.sim_pages` (`IrqSpinLock`) during frame/page allocation,
-    /// freeing any raced surplus outside the `IrqSpinLock`.
+    /// Ensures at least `needed_pages` 4 KiB pages are backed with a 0-lock fast-path when
+    /// `backed_len >= needed_pages`. Never holds `self.hw_frames` or `self.sim_pages` write
+    /// locks during frame/page allocation, freeing any raced surplus outside the lock.
     pub fn ensure_backed_pages(&self, needed_pages: usize, use_hw: bool) -> BsdResult<()> {
         if needed_pages > MAX_POSIX_SHM_BYTES / PAGE_SIZE {
             return Err(Errno::Efbig);
         }
         if use_hw {
+            if self.hw_frames.backed_len() >= needed_pages {
+                return Ok(());
+            }
             let zero_page = [0u8; PAGE_SIZE];
             loop {
-                let cur_len = self.hw_frames.lock().len();
+                let cur_len = self.hw_frames.backed_len();
                 if cur_len >= needed_pages {
                     break;
                 }
@@ -75,7 +155,7 @@ impl PosixShmObject {
                     staged.push(frame);
                 }
                 {
-                    let mut hw = self.hw_frames.lock();
+                    let mut hw = self.hw_frames.write();
                     if hw.len() < needed_pages {
                         let take = (needed_pages - hw.len()).min(staged.len());
                         hw.extend(staged.drain(..take));
@@ -84,8 +164,11 @@ impl PosixShmObject {
                 drop(staged);
             }
         } else {
+            if self.sim_pages.backed_len() >= needed_pages {
+                return Ok(());
+            }
             loop {
-                let cur_len = self.sim_pages.lock().len();
+                let cur_len = self.sim_pages.backed_len();
                 if cur_len >= needed_pages {
                     break;
                 }
@@ -95,7 +178,7 @@ impl PosixShmObject {
                     staged.push(Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE])));
                 }
                 {
-                    let mut sp = self.sim_pages.lock();
+                    let mut sp = self.sim_pages.write();
                     if sp.len() < needed_pages {
                         let take = (needed_pages - sp.len()).min(staged.len());
                         sp.extend(staged.drain(..take));
@@ -124,7 +207,7 @@ impl PosixShmObject {
             let mut excess_hw: Vec<Arc<SharedCowFrame>> = Vec::new();
             let mut tail_frame: Option<Arc<SharedCowFrame>> = None;
             {
-                let mut hw = self.hw_frames.lock();
+                let mut hw = self.hw_frames.write();
                 if needed_pages < hw.len() {
                     excess_hw = hw.split_off(needed_pages);
                 }
@@ -146,7 +229,7 @@ impl PosixShmObject {
             let mut excess_sim: Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>> = Vec::new();
             let mut tail_pg: Option<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>> = None;
             {
-                let mut sp = self.sim_pages.lock();
+                let mut sp = self.sim_pages.write();
                 if needed_pages < sp.len() {
                     excess_sim = sp.split_off(needed_pages);
                 }
@@ -184,11 +267,11 @@ impl PosixShmObject {
         self.ensure_backed_pages(needed_pages, use_hw)?;
 
         if use_hw {
-            let hw_clone = self.hw_frames.lock().clone();
+            let hw_clone = self.hw_frames.read().clone();
             let phys: Vec<u64> = hw_clone.iter().map(|f| f.phys_addr()).collect();
             Ok((Arc::new(phys), Some(Arc::new(hw_clone)), None))
         } else {
-            let sim_clone = self.sim_pages.lock().clone();
+            let sim_clone = self.sim_pages.read().clone();
             let dummy_phys = vec![0u64; sim_clone.len()];
             Ok((Arc::new(dummy_phys), None, Some(Arc::new(sim_clone))))
         }
@@ -207,7 +290,7 @@ impl PosixShmObject {
             let poff = pos % PAGE_SIZE;
             let chunk = (take - done).min(PAGE_SIZE - poff);
             if use_hw {
-                let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                let frame_opt = self.hw_frames.read().get(pidx).cloned();
                 if let Some(frame) = frame_opt {
                     rxnu_hal::mm::KERNEL_PMAP
                         .copy_from_mapped_vaddr(
@@ -221,7 +304,7 @@ impl PosixShmObject {
                     dst[done..done + chunk].fill(0);
                 }
             } else {
-                let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                let pg_opt = self.sim_pages.read().get(pidx).cloned();
                 if let Some(pg) = pg_opt {
                     dst[done..done + chunk].copy_from_slice(&pg.lock()[poff..poff + chunk]);
                 } else {
@@ -252,7 +335,7 @@ impl PosixShmObject {
             let poff = pos % PAGE_SIZE;
             let chunk = (src.len() - done).min(PAGE_SIZE - poff);
             if use_hw {
-                let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                let frame_opt = self.hw_frames.read().get(pidx).cloned();
                 if let Some(frame) = frame_opt {
                     rxnu_hal::mm::KERNEL_PMAP
                         .copy_to_mapped_vaddr(
@@ -264,7 +347,7 @@ impl PosixShmObject {
                         .map_err(|_| Errno::Eio)?;
                 }
             } else {
-                let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                let pg_opt = self.sim_pages.read().get(pidx).cloned();
                 if let Some(pg) = pg_opt {
                     pg.lock()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
                 }
@@ -282,9 +365,9 @@ impl PosixShmObject {
             return;
         }
         let backed_bytes = if use_hw {
-            self.hw_frames.lock().len().saturating_mul(PAGE_SIZE)
+            self.hw_frames.backed_len().saturating_mul(PAGE_SIZE)
         } else {
-            self.sim_pages.lock().len().saturating_mul(PAGE_SIZE)
+            self.sim_pages.backed_len().saturating_mul(PAGE_SIZE)
         };
         if offset >= backed_bytes {
             return;
@@ -297,7 +380,7 @@ impl PosixShmObject {
             let poff = pos % PAGE_SIZE;
             let chunk = (take - done).min(PAGE_SIZE - poff);
             if use_hw {
-                let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                let frame_opt = self.hw_frames.read().get(pidx).cloned();
                 if let Some(frame) = frame_opt {
                     let _ = rxnu_hal::mm::KERNEL_PMAP.copy_to_mapped_vaddr(
                         rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE
@@ -307,7 +390,7 @@ impl PosixShmObject {
                     );
                 }
             } else {
-                let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                let pg_opt = self.sim_pages.read().get(pidx).cloned();
                 if let Some(pg) = pg_opt {
                     pg.lock()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
                 }
@@ -329,9 +412,9 @@ impl PosixShmObject {
             return;
         }
         let backed_bytes = if use_hw {
-            self.hw_frames.lock().len().saturating_mul(PAGE_SIZE)
+            self.hw_frames.backed_len().saturating_mul(PAGE_SIZE)
         } else {
-            self.sim_pages.lock().len().saturating_mul(PAGE_SIZE)
+            self.sim_pages.backed_len().saturating_mul(PAGE_SIZE)
         };
         let end = cur_sz.min(backed_bytes);
         if new_len < end {
@@ -342,7 +425,7 @@ impl PosixShmObject {
                 let poff = pos % PAGE_SIZE;
                 let chunk = (end - pos).min(PAGE_SIZE - poff);
                 if use_hw {
-                    let frame_opt = self.hw_frames.lock().get(pidx).cloned();
+                    let frame_opt = self.hw_frames.read().get(pidx).cloned();
                     if let Some(frame) = frame_opt {
                         let _ = rxnu_hal::mm::KERNEL_PMAP.copy_to_mapped_vaddr(
                             rxnu_hal::boot_proto::PHYS_DIRECT_MAP_BASE
@@ -352,7 +435,7 @@ impl PosixShmObject {
                         );
                     }
                 } else {
-                    let pg_opt = self.sim_pages.lock().get(pidx).cloned();
+                    let pg_opt = self.sim_pages.read().get(pidx).cloned();
                     if let Some(pg) = pg_opt {
                         pg.lock()[poff..poff + chunk].fill(0);
                     }
@@ -407,6 +490,7 @@ pub const fn posix_shm_shard_align() -> usize {
 /// 16-shard 64B-aligned `IrqRwLock` POSIX shared memory namespace table.
 pub(super) struct ShardedPosixShm {
     shards: [AlignedPosixShmShard; POSIX_SHM_SHARDS],
+    active_objects: AtomicUsize,
 }
 
 impl ShardedPosixShm {
@@ -430,6 +514,7 @@ impl ShardedPosixShm {
                 AlignedPosixShmShard::new(),
                 AlignedPosixShmShard::new(),
             ],
+            active_objects: AtomicUsize::new(0),
         }
     }
 
@@ -446,8 +531,9 @@ impl ShardedPosixShm {
         out
     }
 
+    #[inline]
     fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.0.read().len()).sum()
+        self.active_objects.load(Ordering::Acquire)
     }
 }
 
@@ -460,18 +546,23 @@ impl RamFs {
         use_hw: bool,
     ) -> BsdResult<Arc<PosixShmObject>> {
         let key = normalize_posix_shm_name(raw_name)?;
+        if self.posix_shm.len() == 0 && (oflags & O_CREAT) == 0 {
+            return Err(Errno::Enoent);
+        }
         let shard = self.posix_shm.shard_for(&key);
         let trunc = (oflags & O_TRUNC) != 0 && (oflags & 0x3) != O_RDONLY;
         // Read-lock fast-path for existing shm segments (`notifyd`, `WindowServer`, `SecurityServer`).
-        if let Some(existing) = shard.read().get(&key).cloned() {
-            if (oflags & O_CREAT) != 0 && (oflags & O_EXCL) != 0 {
-                return Err(Errno::Eexist);
+        if self.posix_shm.len() != 0 {
+            if let Some(existing) = shard.read().get(&key).cloned() {
+                if (oflags & O_CREAT) != 0 && (oflags & O_EXCL) != 0 {
+                    return Err(Errno::Eexist);
+                }
+                if trunc {
+                    existing.resize(0, use_hw)?;
+                }
+                self.posix_sem.note_shm_open();
+                return Ok(existing);
             }
-            if trunc {
-                existing.resize(0, use_hw)?;
-            }
-            self.posix_sem.note_shm_open();
-            return Ok(existing);
         }
         if (oflags & O_CREAT) == 0 {
             return Err(Errno::Enoent);
@@ -486,6 +577,7 @@ impl RamFs {
             } else {
                 let created = PosixShmObject::new(key.clone(), mode);
                 g.insert(key, Arc::clone(&created));
+                self.posix_shm.active_objects.fetch_add(1, Ordering::Release);
                 self.posix_sem.note_shm_open();
                 return Ok(created);
             }
@@ -500,7 +592,17 @@ impl RamFs {
 
     pub fn shm_unlink(&self, raw_name: &str) -> BsdResult<()> {
         let key = normalize_posix_shm_name(raw_name)?;
-        let removed = self.posix_shm.shard_for(&key).write().remove(&key);
+        if self.posix_shm.len() == 0 {
+            return Err(Errno::Enoent);
+        }
+        let removed = {
+            let mut g = self.posix_shm.shard_for(&key).write();
+            let r = g.remove(&key);
+            if r.is_some() {
+                self.posix_shm.active_objects.fetch_sub(1, Ordering::Release);
+            }
+            r
+        };
         if removed.is_some() {
             drop(removed);
             self.posix_sem.note_shm_unlink();

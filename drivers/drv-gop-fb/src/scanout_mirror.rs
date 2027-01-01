@@ -289,7 +289,8 @@ impl GopFramebufferBackend {
     /// Attaches a live secondary scanout mirror (e.g. `VirtioGopScanoutMirror`) invoked on VBlank ticks
     /// once `is_vram_mapped()` is `true`.
     pub fn attach_scanout_mirror(&self, mirror: Arc<dyn GopScanoutMirror>) {
-        *self.scanout_mirror.lock() = Some(mirror);
+        *self.scanout_mirror.write() = Some(mirror);
+        self.has_scanout_mirror.store(true, Ordering::Release);
     }
 
     /// Executes `f` with a live revocable guard to the mapped Write-Back GOP VRAM (`&IoMem`),
@@ -305,10 +306,10 @@ impl GopFramebufferBackend {
 
     pub(crate) fn notify_scanout_mirror_on_vblank(&self) {
         let vbl_seq = self.vbl_tick_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        if !self.is_vram_mapped() {
+        if !self.is_vram_mapped() || !self.has_scanout_mirror.load(Ordering::Acquire) {
             return;
         }
-        let mirror_opt = self.scanout_mirror.lock().clone();
+        let mirror_opt = self.scanout_mirror.read().clone();
         if let Some(mirror) = mirror_opt {
             let cur_seq = self.cursor_dirty_seq.load(Ordering::Acquire);
             let _ = self.with_live_vram(|gop_vram, fb_info, dims_and_pps| {

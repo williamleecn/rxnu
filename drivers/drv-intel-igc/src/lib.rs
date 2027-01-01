@@ -18,7 +18,8 @@ use consts::*;
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -69,6 +70,8 @@ pub struct IgcController {
     device_id: u16,
     mac: [u8; 6],
     link_speed_mbps: u32,
+    tx_packets_atomic: AtomicU64,
+    rx_packets_atomic: AtomicU64,
     state: IrqSpinLock<IgcHwState>,
 }
 
@@ -89,9 +92,12 @@ impl IgcController {
         self.link_speed_mbps
     }
 
+    #[inline]
     pub fn counters(&self) -> (u64, u64) {
-        let g = self.state.lock();
-        (g.tx_packets, g.rx_packets)
+        (
+            self.tx_packets_atomic.load(Ordering::Relaxed),
+            self.rx_packets_atomic.load(Ordering::Relaxed),
+        )
     }
 
     pub fn transmit_ethernet_frame(&self, frame: &[u8]) -> Result<(), KernReturn> {
@@ -132,6 +138,7 @@ impl IgcController {
                 .map_err(|_| KernReturn::Failure)?;
             if (sta & 1) != 0 {
                 st.tx_packets += 1;
+                self.tx_packets_atomic.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -166,6 +173,7 @@ impl IgcController {
             let _ = mmio.read_u32(IGC_EICR);
         }
         st.rx_packets += 1;
+        self.rx_packets_atomic.fetch_add(1, Ordering::Relaxed);
         Some(out)
     }
 }
@@ -185,19 +193,30 @@ impl ServiceInstance for IgcController {
 
 pub struct IgcDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<IgcController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<IgcController>>>,
 }
 
 impl IgcDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    #[inline]
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn controller(&self) -> Option<Arc<IgcController>> {
-        self.bound_ctrl.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 

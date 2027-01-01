@@ -31,19 +31,28 @@ impl ServiceInstance for VirtioConsoleController {
 
 pub struct VirtioConsoleDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_console: IrqSpinLock<Option<Arc<VirtioConsoleController>>>,
+    bound_count: AtomicUsize,
+    bound_console: IrqRwLock<Option<Arc<VirtioConsoleController>>>,
 }
 
 impl VirtioConsoleDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_console: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_console: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<VirtioConsoleController>> {
-        self.bound_console.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_console.read().clone()
     }
 }
 
@@ -198,7 +207,8 @@ impl Driver<PciBus> for VirtioConsoleDriver {
             telemetry_seqlock: SeqLock::new(final_snap),
             state: IrqSpinLock::new(hw_state),
         });
-        *self.bound_console.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_console.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

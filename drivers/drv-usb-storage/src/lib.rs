@@ -16,9 +16,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use bus_xhci::XhciController;
 use consts::*;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rio_kit::ServiceInstance;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
@@ -111,6 +111,8 @@ pub struct UsbMassStorageDevice<T: UsbBulkTransport> {
     block_size: u32,
     next_tag: AtomicU32,
     bot_lock: IrqSpinLock<()>,
+    has_last_sense: AtomicBool,
+    last_sense: IrqRwLock<Option<ScsiSenseInfo>>,
     io_reads: AtomicU64,
     io_writes: AtomicU64,
     io_flushes: AtomicU64,
@@ -146,6 +148,8 @@ impl<T: UsbBulkTransport> UsbMassStorageDevice<T> {
             block_size: SECTOR_SIZE as u32,
             next_tag: AtomicU32::new(0x5258_0001),
             bot_lock: IrqSpinLock::new(()),
+            has_last_sense: AtomicBool::new(false),
+            last_sense: IrqRwLock::new(None),
             io_reads: AtomicU64::new(0),
             io_writes: AtomicU64::new(0),
             io_flushes: AtomicU64::new(0),
@@ -232,6 +236,19 @@ impl<T: UsbBulkTransport> UsbMassStorageDevice<T> {
         &self.revision
     }
 
+    #[inline]
+    pub fn has_last_sense(&self) -> bool {
+        self.has_last_sense.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_sense(&self) -> Option<ScsiSenseInfo> {
+        if !self.has_last_sense.load(Ordering::Acquire) {
+            return None;
+        }
+        *self.last_sense.read()
+    }
+
     pub fn io_counters(&self) -> (u64, u64, u64) {
         (
             self.io_reads.load(Ordering::Acquire),
@@ -255,11 +272,17 @@ impl<T: UsbBulkTransport> UsbMassStorageDevice<T> {
         ];
         let mut sense = [0u8; SCSI_REQUEST_SENSE_LEN];
         self.exec_bot_data_in(&cdb, &mut sense)?;
-        Ok(ScsiSenseInfo {
+        let info = ScsiSenseInfo {
             sense_key: sense[2] & 0x0F,
             asc: sense[12],
             ascq: sense[13],
-        })
+        };
+        {
+            let mut guard = self.last_sense.write();
+            *guard = Some(info);
+            self.has_last_sense.store(true, Ordering::Release);
+        }
+        Ok(info)
     }
 
     fn finish_csw(&self, tag: u32) -> Result<DecodedBotCsw, StorageError> {

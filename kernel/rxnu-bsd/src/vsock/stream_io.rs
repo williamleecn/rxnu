@@ -47,7 +47,7 @@ impl VsockSubsystem {
             matches!(target.svm_cid, VMADDR_CID_LOCAL | VMADDR_CID_ANY) || target.svm_cid == local_cid;
 
         if !is_local {
-            let tx_fn = (*GLOBAL_HW_VSOCK_TX_HOOK.lock()).ok_or(Errno::Ehostunreach)?;
+            let tx_fn = load_hw_tx_hook().ok_or(Errno::Ehostunreach)?;
             let req_pkt = self.with_tx_batch(false, |g, lcid, _| {
                 let (vtype, ba, fc, src_addr) = Self::prepare_client_bind(g, vsock_id, lcid)?;
                 let ep = g.sockets.get_mut(&vsock_id).ok_or(Errno::Enotsock)?;
@@ -68,7 +68,7 @@ impl VsockSubsystem {
             for _ in 0..80_000 {
                 self.pump_hw_rx();
                 let (st, refused) = {
-                    let g = self.inner.lock();
+                    let g = self.inner.read();
                     let ep = g.sockets.get(&vsock_id).ok_or(Errno::Enotsock)?;
                     (ep.state, ep.conn_refused)
                 };
@@ -237,13 +237,19 @@ impl VsockSubsystem {
     }
 
     pub fn getsockname(&self, vsock_id: u32) -> BsdResult<[u8; SOCKADDR_VM_SIZE]> {
-        let g = self.inner.lock();
+        if self.active_sockets() == 0 {
+            return Err(Errno::Enotsock);
+        }
+        let g = self.inner.read();
         let ep = g.sockets.get(&vsock_id).ok_or(Errno::Enotsock)?;
         Ok(ep.bound_addr.unwrap_or_else(|| SockAddrVm::new(VMADDR_CID_ANY, 0)).encode_darwin())
     }
 
     pub fn getpeername(&self, vsock_id: u32) -> BsdResult<[u8; SOCKADDR_VM_SIZE]> {
-        let g = self.inner.lock();
+        if self.active_sockets() == 0 {
+            return Err(Errno::Enotsock);
+        }
+        let g = self.inner.read();
         let ep = g.sockets.get(&vsock_id).ok_or(Errno::Enotsock)?;
         if !matches!(ep.state, VsockState::Connected | VsockState::Closing) {
             return Err(Errno::Enotconn);
@@ -276,6 +282,9 @@ impl VsockSubsystem {
     }
 
     pub fn close_socket(&self, vsock_id: u32) -> BsdResult<()> {
+        if self.active_sockets() == 0 {
+            return Err(Errno::Ebadf);
+        }
         self.with_tx_batch(false, |g, local_cid, hw_pkts| {
             let removed = g.sockets.remove(&vsock_id).ok_or(Errno::Ebadf)?;
             for &queued_child in &removed.accept_queue {
@@ -300,7 +309,10 @@ impl VsockSubsystem {
 
     pub fn poll_readiness(&self, vsock_id: u32) -> (usize, bool) {
         self.pump_hw_rx();
-        let g = self.inner.lock();
+        if self.active_sockets() == 0 {
+            return (0, false);
+        }
+        let g = self.inner.read();
         let Some(ep) = g.sockets.get(&vsock_id) else { return (0, false) };
         match ep.state {
             VsockState::Listening => (ep.accept_queue.len(), false),

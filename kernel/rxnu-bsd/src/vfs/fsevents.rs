@@ -92,9 +92,112 @@ struct WatcherMutableState {
     dropped_events: u64,
 }
 
+struct SyncedWatcherState {
+    inner: IrqRwLock<WatcherMutableState>,
+    queued_bytes_atomic: core::sync::atomic::AtomicUsize,
+    overflow_pending: core::sync::atomic::AtomicBool,
+    last_event_id_atomic: AtomicU64,
+    report_mask_bits: AtomicU32,
+}
+
+#[inline]
+fn compute_report_mask_bits(mask: &[i8; FSE_MAX_EVENTS]) -> u32 {
+    let mut bits = 0u32;
+    let mut i = 0usize;
+    while i < FSE_MAX_EVENTS {
+        if mask[i] == FSE_REPORT {
+            bits |= 1u32 << i;
+        }
+        i += 1;
+    }
+    bits
+}
+
+struct SyncedWatcherStateWriteGuard<'a> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, WatcherMutableState>,
+    parent: &'a SyncedWatcherState,
+}
+
+impl core::ops::Deref for SyncedWatcherStateWriteGuard<'_> {
+    type Target = WatcherMutableState;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for SyncedWatcherStateWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedWatcherStateWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.parent
+            .queued_bytes_atomic
+            .store(self.guard.queued_bytes, Ordering::Release);
+        self.parent
+            .overflow_pending
+            .store(self.guard.overflow_pending, Ordering::Release);
+        self.parent
+            .last_event_id_atomic
+            .store(self.guard.last_event_id, Ordering::Release);
+        self.parent
+            .report_mask_bits
+            .store(compute_report_mask_bits(&self.guard.event_mask), Ordering::Release);
+    }
+}
+
+impl SyncedWatcherState {
+    fn new(state: WatcherMutableState) -> Self {
+        let queued_bytes = state.queued_bytes;
+        let overflow_pending = state.overflow_pending;
+        let last_event_id = state.last_event_id;
+        let report_mask_bits = compute_report_mask_bits(&state.event_mask);
+        Self {
+            inner: IrqRwLock::new(state),
+            queued_bytes_atomic: core::sync::atomic::AtomicUsize::new(queued_bytes),
+            overflow_pending: core::sync::atomic::AtomicBool::new(overflow_pending),
+            last_event_id_atomic: AtomicU64::new(last_event_id),
+            report_mask_bits: AtomicU32::new(report_mask_bits),
+        }
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedWatcherStateWriteGuard<'_> {
+        SyncedWatcherStateWriteGuard {
+            guard: self.inner.write(),
+            parent: self,
+        }
+    }
+
+    #[inline]
+    fn queued_bytes(&self) -> usize {
+        self.queued_bytes_atomic.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn overflow_pending(&self) -> bool {
+        self.overflow_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn last_event_id(&self) -> u64 {
+        self.last_event_id_atomic.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn report_mask_bits(&self) -> u32 {
+        self.report_mask_bits.load(Ordering::Acquire)
+    }
+}
+
 /// Subscribed cloned `/dev/fsevents` stream created via `ioctl(fd, FSEVENTS_CLONE, &args)`.
 pub struct FsEventsWatcher {
-    state: IrqSpinLock<WatcherMutableState>,
+    state: SyncedWatcherState,
 }
 
 impl FsEventsWatcher {
@@ -113,7 +216,7 @@ impl FsEventsWatcher {
             requested_depth.clamp(MIN_FSEVENT_QUEUE_DEPTH, MAX_FSEVENT_QUEUE_DEPTH)
         };
         Arc::new(Self {
-            state: IrqSpinLock::new(WatcherMutableState {
+            state: SyncedWatcherState::new(WatcherMutableState {
                 event_mask,
                 queue_depth,
                 compact_events: false,
@@ -130,23 +233,25 @@ impl FsEventsWatcher {
     }
 
     pub fn set_compact_events(&self, enabled: bool) {
-        self.state.lock().compact_events = enabled;
+        self.state.write().compact_events = enabled;
     }
 
     pub fn set_extended_info(&self, enabled: bool) {
-        self.state.lock().extended_info = enabled;
+        self.state.write().extended_info = enabled;
     }
 
     pub fn set_device_filter(&self, devices: Vec<i32>) {
-        self.state.lock().device_filter = devices;
+        self.state.write().device_filter = devices;
     }
 
+    #[inline]
     pub fn last_event_id(&self) -> u64 {
-        self.state.lock().last_event_id
+        self.state.last_event_id()
     }
 
+    #[inline]
     pub fn poll_readable_bytes(&self) -> usize {
-        self.state.lock().queued_bytes
+        self.state.queued_bytes()
     }
 
     pub fn enqueue_record(&self, rec: &FsEventRecord) -> bool {
@@ -154,7 +259,10 @@ impl FsEventsWatcher {
         if !(0..(FSE_MAX_EVENTS as i32)).contains(&base_type) {
             return false;
         }
-        let mut g = self.state.lock();
+        if (self.state.report_mask_bits() & (1u32 << base_type)) == 0 {
+            return false;
+        }
+        let mut g = self.state.write();
         if g.event_mask[base_type as usize] != FSE_REPORT {
             return false;
         }
@@ -196,7 +304,10 @@ impl FsEventsWatcher {
         if dst.is_empty() {
             return Ok((0, 0));
         }
-        let mut g = self.state.lock();
+        if self.state.queued_bytes() == 0 && !self.state.overflow_pending() {
+            return Err(Errno::Eagain);
+        }
+        let mut g = self.state.write();
         let Some(first) = g.packets.front() else {
             return Err(Errno::Eagain);
         };

@@ -24,9 +24,10 @@ use bus_pcie::{
     PciBdf, PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -248,16 +249,28 @@ impl ServiceInstance for VirtioCryptoController {
 
 pub struct VirtioCryptoDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_crypto: IrqSpinLock<Option<Arc<VirtioCryptoController>>>,
+    bound_count: AtomicUsize,
+    bound_crypto: IrqRwLock<Option<Arc<VirtioCryptoController>>>,
 }
 
 impl VirtioCryptoDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
-        Arc::new(Self { vtd, bound_crypto: IrqSpinLock::new(None) })
+        Arc::new(Self {
+            vtd,
+            bound_count: AtomicUsize::new(0),
+            bound_crypto: IrqRwLock::new(None),
+        })
+    }
+
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
     }
 
     pub fn controller(&self) -> Option<Arc<VirtioCryptoController>> {
-        self.bound_crypto.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_crypto.read().clone()
     }
 }
 
@@ -356,7 +369,8 @@ impl Driver<PciBus> for VirtioCryptoDriver {
             telemetry_seqlock: SeqLock::new(snap_init),
             state: IrqSpinLock::new(hw_state),
         });
-        *self.bound_crypto.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_crypto.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

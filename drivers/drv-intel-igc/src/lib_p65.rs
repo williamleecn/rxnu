@@ -182,6 +182,8 @@ impl Driver<PciBus> for IgcDriver {
             device_id: dev.device_id,
             mac,
             link_speed_mbps,
+            tx_packets_atomic: AtomicU64::new(0),
+            rx_packets_atomic: AtomicU64::new(0),
             state: IrqSpinLock::new(IgcHwState {
                 bar0,
                 _dma_pages: dma_pages,
@@ -196,7 +198,11 @@ impl Driver<PciBus> for IgcDriver {
                 rx_packets: 0,
             }),
         });
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        {
+            let mut guard = self.bound_ctrl.write();
+            *guard = Some(Arc::clone(&ctrl));
+            self.bound_count.store(1, Ordering::Release);
+        }
         Ok(ctrl)
     }
 }

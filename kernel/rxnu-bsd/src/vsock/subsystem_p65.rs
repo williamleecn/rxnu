@@ -7,8 +7,53 @@ use super::*;
 pub struct VsockSubsystem {
     configured_guest_cid: AtomicU32,
     next_vsock_id: AtomicU32,
+    active_sockets: AtomicUsize,
+    pending_tx_packets: AtomicUsize,
     pub(crate) telemetry_seqlock: SeqLock<VsockTelemetrySnapshot>,
-    pub(crate) inner: IrqSpinLock<VsockInner>,
+    pub(crate) inner: IrqRwLock<VsockInner>,
+}
+
+pub(crate) struct VsockWriteGuard<'a> {
+    subsys: &'a VsockSubsystem,
+    guard: IrqRwWriteGuard<'a, VsockInner>,
+}
+
+impl core::ops::Deref for VsockWriteGuard<'_> {
+    type Target = VsockInner;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for VsockWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for VsockWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.subsys
+            .active_sockets
+            .store(self.guard.sockets.len(), Ordering::Release);
+    }
+}
+
+struct PendingTxGuard<'a> {
+    counter: &'a AtomicUsize,
+    count: usize,
+}
+
+impl Drop for PendingTxGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.counter.fetch_sub(self.count, Ordering::Release);
+        }
+    }
 }
 
 impl Default for VsockSubsystem {
@@ -22,8 +67,10 @@ impl VsockSubsystem {
         Self {
             configured_guest_cid: AtomicU32::new(VIRTIO_VSOCK_DEFAULT_GUEST_CID),
             next_vsock_id: AtomicU32::new(1),
+            active_sockets: AtomicUsize::new(0),
+            pending_tx_packets: AtomicUsize::new(0),
             telemetry_seqlock: SeqLock::new(VsockTelemetrySnapshot::initial()),
-            inner: IrqSpinLock::new(VsockInner {
+            inner: IrqRwLock::new(VsockInner {
                 sockets: BTreeMap::new(),
                 next_ephemeral_port: VSOCK_EPHEMERAL_PORT_BASE,
                 snap: VsockTelemetrySnapshot::initial(),
@@ -31,9 +78,27 @@ impl VsockSubsystem {
         }
     }
 
+    #[inline]
+    pub(crate) fn inner_write(&self) -> VsockWriteGuard<'_> {
+        VsockWriteGuard {
+            subsys: self,
+            guard: self.inner.write(),
+        }
+    }
+
+    #[inline]
+    pub fn active_sockets(&self) -> usize {
+        self.active_sockets.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn pending_tx_packets(&self) -> usize {
+        self.pending_tx_packets.load(Ordering::Acquire)
+    }
+
     /// Returns active guest CID (preferring PCIe `VirtioVsockController` config when bound, default `3`).
     pub fn guest_cid(&self) -> u32 {
-        if let Some(cid_fn) = *GLOBAL_HW_VSOCK_CID_HOOK.lock() {
+        if let Some(cid_fn) = load_hw_cid_hook() {
             let hw_cid = cid_fn() as u32;
             if hw_cid > VMADDR_CID_HOST && hw_cid != VMADDR_CID_ANY {
                 return hw_cid;
@@ -45,7 +110,7 @@ impl VsockSubsystem {
     pub fn set_guest_cid(&self, cid: u32) {
         if cid > VMADDR_CID_HOST && cid != VMADDR_CID_ANY {
             self.configured_guest_cid.store(cid, Ordering::Release);
-            let snap = self.inner.lock().refresh_snapshot_meta(cid, has_hw_vsock_pci());
+            let snap = self.inner_write().refresh_snapshot_meta(cid, has_hw_vsock_pci());
             self.telemetry_seqlock.write(snap);
         }
     }
@@ -61,14 +126,22 @@ impl VsockSubsystem {
         f: impl FnOnce(&mut VsockInner, u32, &mut Vec<Vec<u8>>) -> BsdResult<T>,
     ) -> BsdResult<T> {
         let local_cid = self.guest_cid();
-        let hw_tx_opt = *GLOBAL_HW_VSOCK_TX_HOOK.lock();
+        let hw_tx_opt = load_hw_tx_hook();
         let mut hw_pkts = Vec::new();
         let res = {
-            let mut g = self.inner.lock();
+            let mut g = self.inner_write();
             let r = f(&mut g, local_cid, &mut hw_pkts);
             let snap = g.refresh_snapshot_meta(local_cid, hw_tx_opt.is_some());
             self.telemetry_seqlock.write(snap);
             r
+        };
+        let tx_count = hw_pkts.len();
+        if tx_count > 0 {
+            self.pending_tx_packets.fetch_add(tx_count, Ordering::Release);
+        }
+        let _pending_guard = PendingTxGuard {
+            counter: &self.pending_tx_packets,
+            count: tx_count,
         };
         let tx_res = flush_hw_tx(hw_tx_opt, &hw_pkts, strict_hw);
         let out = res?;
@@ -84,26 +157,49 @@ impl VsockSubsystem {
             _ => return Err(Errno::Enotsup),
         };
         let id = self.alloc_id();
-        self.inner.lock().sockets.insert(id, VsockEndpoint::new(base_type, virtio_type));
+        self.inner_write()
+            .sockets
+            .insert(id, VsockEndpoint::new(base_type, virtio_type));
         Ok(id)
     }
 
     pub fn socket_type(&self, vsock_id: u32) -> BsdResult<i32> {
-        self.inner.lock().sockets.get(&vsock_id).map(|ep| ep.sock_type).ok_or(Errno::Enotsock)
+        if self.active_sockets.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Enotsock);
+        }
+        self.inner
+            .read()
+            .sockets
+            .get(&vsock_id)
+            .map(|ep| ep.sock_type)
+            .ok_or(Errno::Enotsock)
     }
 
     pub fn set_owner_pid(&self, vsock_id: u32, pid: u32) {
-        if let Some(ep) = self.inner.lock().sockets.get_mut(&vsock_id) {
+        if self.active_sockets.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Some(ep) = self.inner_write().sockets.get_mut(&vsock_id) {
             ep.owner_pid = pid;
         }
     }
 
     pub fn socket_owner_pid(&self, vsock_id: u32) -> Option<u32> {
-        self.inner.lock().sockets.get(&vsock_id).map(|ep| ep.owner_pid)
+        if self.active_sockets.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.inner
+            .read()
+            .sockets
+            .get(&vsock_id)
+            .map(|ep| ep.owner_pid)
     }
 
     pub fn connected_peer_pid(&self, vsock_id: u32) -> BsdResult<u32> {
-        let g = self.inner.lock();
+        if self.active_sockets.load(Ordering::Acquire) == 0 {
+            return Err(Errno::Enotsock);
+        }
+        let g = self.inner.read();
         let ep = g.sockets.get(&vsock_id).ok_or(Errno::Enotsock)?;
         if ep.state != VsockState::Connected {
             return Err(Errno::Enotconn);
@@ -115,9 +211,7 @@ impl VsockSubsystem {
             .sockets
             .iter()
             .find(|(&oid, other)| {
-                oid != vsock_id
-                    && other.bound_addr == Some(pa)
-                    && other.peer_addr == Some(la)
+                oid != vsock_id && other.bound_addr == Some(pa) && other.peer_addr == Some(la)
             })
             .map(|(_, other)| other.owner_pid)
             .unwrap_or(0);
@@ -130,7 +224,7 @@ impl VsockSubsystem {
         if !matches!(sa.svm_cid, VMADDR_CID_ANY | VMADDR_CID_LOCAL) && sa.svm_cid != local_cid {
             return Err(Errno::Einval);
         }
-        let mut g = self.inner.lock();
+        let mut g = self.inner_write();
         let ep = g.sockets.get(&vsock_id).ok_or(Errno::Enotsock)?;
         if ep.bound_addr.is_some() || ep.state != VsockState::Unbound {
             return Err(Errno::Einval);
@@ -149,7 +243,7 @@ impl VsockSubsystem {
     }
 
     pub fn listen(&self, vsock_id: u32, backlog: i32) -> BsdResult<()> {
-        let mut g = self.inner.lock();
+        let mut g = self.inner_write();
         let ep = g.sockets.get_mut(&vsock_id).ok_or(Errno::Enotsock)?;
         if !matches!(ep.state, VsockState::Bound | VsockState::Listening) || ep.bound_addr.is_none()
         {
@@ -162,7 +256,7 @@ impl VsockSubsystem {
 
     /// Drains any inbound 44-byte `VirtioVsockHdr` frames from PCIe `VirtioVsockController`.
     pub fn pump_hw_rx(&self) -> usize {
-        let Some(rx_fn) = *GLOBAL_HW_VSOCK_RX_HOOK.lock() else { return 0 };
+        let Some(rx_fn) = load_hw_rx_hook() else { return 0 };
         let mut drained = 0usize;
         while let Some(raw_pkt) = rx_fn() {
             if self.inject_hw_rx_packet(&raw_pkt).is_ok() {

@@ -11,9 +11,10 @@ pub use self::display_p63::*;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use drv_iographics::DisplayModeDesc;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::consts::*;
@@ -83,7 +84,11 @@ struct PipeShadowState {
 pub struct IntelDisplayEngine {
     platform: IntelPlatformInfo,
     mmio: Arc<dyn IntelMmioBus>,
-    pipes: IrqSpinLock<[PipeShadowState; 4]>,
+    pipes: IrqRwLock<[PipeShadowState; 4]>,
+    primary_ggtt_mirror: [AtomicU64; 4],
+    cursor_ggtt_mirror: [AtomicU64; 4],
+    vblank_count_mirror: [AtomicU64; 4],
+    flip_count_mirror: [AtomicU64; 4],
 }
 
 impl IntelDisplayEngine {
@@ -96,7 +101,11 @@ impl IntelDisplayEngine {
         let engine = Arc::new(Self {
             platform,
             mmio,
-            pipes: IrqSpinLock::new([PipeShadowState::default(); 4]),
+            pipes: IrqRwLock::new([PipeShadowState::default(); 4]),
+            primary_ggtt_mirror: [const { AtomicU64::new(0) }; 4],
+            cursor_ggtt_mirror: [const { AtomicU64::new(0) }; 4],
+            vblank_count_mirror: [const { AtomicU64::new(0) }; 4],
+            flip_count_mirror: [const { AtomicU64::new(0) }; 4],
         });
         engine.apply_init_workarounds()?;
         Ok(engine)
@@ -215,7 +224,9 @@ impl IntelDisplayEngine {
         // Hardware arming write MUST be last!
         self.mmio.write32(p_off + PLANE_SURF_BASE, surf_addr)?;
 
-        self.pipes.lock()[pipe as usize].primary_ggtt_addr = ggtt_addr & !0xFFFu64;
+        let aligned = ggtt_addr & !0xFFFu64;
+        self.pipes.write()[pipe as usize].primary_ggtt_addr = aligned;
+        self.primary_ggtt_mirror[pipe as usize].store(aligned, Ordering::Release);
         Ok(())
     }
 
@@ -225,25 +236,41 @@ impl IntelDisplayEngine {
         let p_off = pipe_offset(pipe);
         let surf_addr = (ggtt_addr as u32) & PLANE_SURF_ADDR_MASK;
         self.mmio.write32(p_off + PLANE_SURF_BASE, surf_addr)?;
-        let mut guard = self.pipes.lock();
+        let aligned = ggtt_addr & !0xFFFu64;
+        let mut guard = self.pipes.write();
         let st = &mut guard[pipe as usize];
-        st.primary_ggtt_addr = ggtt_addr & !0xFFFu64;
+        st.primary_ggtt_addr = aligned;
         st.flip_count = st.flip_count.saturating_add(1);
-        Ok(st.flip_count)
+        let flips = st.flip_count;
+        self.primary_ggtt_mirror[pipe as usize].store(aligned, Ordering::Release);
+        self.flip_count_mirror[pipe as usize].store(flips, Ordering::Release);
+        Ok(flips)
     }
 
-    /// Returns the last programmed primary scanout GGTT address for `pipe`.
+    /// Returns the last programmed primary scanout GGTT address for `pipe` (0 locks).
+    #[inline]
     pub fn primary_surface_ggtt(&self, pipe: u32) -> u64 {
         if pipe >= self.pipe_count() {
             return 0;
         }
-        self.pipes.lock()[pipe as usize].primary_ggtt_addr
+        self.primary_ggtt_mirror[pipe as usize].load(Ordering::Acquire)
+    }
+
+    /// Returns the last programmed cursor GGTT address for `pipe` (0 locks).
+    #[inline]
+    pub fn cursor_surface_ggtt(&self, pipe: u32) -> u64 {
+        if pipe >= self.pipe_count() {
+            return 0;
+        }
+        self.cursor_ggtt_mirror[pipe as usize].load(Ordering::Acquire)
     }
 
     /// Records a fallback primary scanout GGTT address for `pipe` before the first modeset.
     pub fn set_default_primary_ggtt(&self, pipe: u32, ggtt_addr: u64) {
         if pipe < self.pipe_count() {
-            self.pipes.lock()[pipe as usize].primary_ggtt_addr = ggtt_addr & !0xFFFu64;
+            let aligned = ggtt_addr & !0xFFFu64;
+            self.pipes.write()[pipe as usize].primary_ggtt_addr = aligned;
+            self.primary_ggtt_mirror[pipe as usize].store(aligned, Ordering::Release);
         }
     }
 
@@ -268,7 +295,9 @@ impl IntelDisplayEngine {
         // Hardware arming write MUST be last!
         self.mmio.write32(p_off + CUR_BASE_BASE, cur_base)?;
 
-        self.pipes.lock()[pipe as usize].cursor_ggtt_addr = ggtt_addr & !0xFFFu64;
+        let aligned = ggtt_addr & !0xFFFu64;
+        self.pipes.write()[pipe as usize].cursor_ggtt_addr = aligned;
+        self.cursor_ggtt_mirror[pipe as usize].store(aligned, Ordering::Release);
         Ok(())
     }
 
@@ -328,13 +357,16 @@ impl IntelDisplayEngine {
             let vblank = (iir & DE_PIPE_VBLANK) != 0;
             let flip_done = (iir & DE_PIPE_FLIP_DONE) != 0;
             if vblank || flip_done {
-                let mut guard = self.pipes.lock();
+                let mut guard = self.pipes.write();
                 let st = &mut guard[pipe as usize];
                 if vblank {
                     st.vblank_count = st.vblank_count.saturating_add(1);
+                    self.vblank_count_mirror[pipe as usize]
+                        .store(st.vblank_count, Ordering::Release);
                 }
                 if flip_done {
                     st.flip_count = st.flip_count.saturating_add(1);
+                    self.flip_count_mirror[pipe as usize].store(st.flip_count, Ordering::Release);
                 }
                 events.push((pipe, vblank, flip_done));
             }
@@ -342,12 +374,15 @@ impl IntelDisplayEngine {
         events
     }
 
-    /// Returns `(vblank_count, flip_count)` observed on `pipe`.
+    /// Returns `(vblank_count, flip_count)` observed on `pipe` (0 locks).
+    #[inline]
     pub fn pipe_counters(&self, pipe: u32) -> (u64, u64) {
         if pipe >= self.pipe_count() {
             return (0, 0);
         }
-        let st = self.pipes.lock()[pipe as usize];
-        (st.vblank_count, st.flip_count)
+        (
+            self.vblank_count_mirror[pipe as usize].load(Ordering::Acquire),
+            self.flip_count_mirror[pipe as usize].load(Ordering::Acquire),
+        )
     }
 }

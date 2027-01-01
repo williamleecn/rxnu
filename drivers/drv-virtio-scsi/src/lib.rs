@@ -22,9 +22,10 @@ use bus_pcie::{
     PciBdf, PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -222,19 +223,28 @@ impl ServiceInstance for VirtioScsiController {
 
 pub struct VirtioScsiDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_scsi: IrqSpinLock<Option<Arc<VirtioScsiController>>>,
+    bound_count: AtomicUsize,
+    bound_scsi: IrqRwLock<Option<Arc<VirtioScsiController>>>,
 }
 
 impl VirtioScsiDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_scsi: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_scsi: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<VirtioScsiController>> {
-        self.bound_scsi.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_scsi.read().clone()
     }
 }
 
@@ -375,7 +385,8 @@ impl Driver<PciBus> for VirtioScsiDriver {
             telemetry_seqlock: SeqLock::new(snap_init),
             state: IrqSpinLock::new(hw_state),
         });
-        *self.bound_scsi.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_scsi.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

@@ -16,9 +16,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqRwLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_mach::vm::{alloc_file_page_cache_id, invalidate_global_page_cache_file};
 
 use crate::errno::{BsdResult, Errno};
@@ -128,10 +129,71 @@ fn walk_capture_snapshot_tree(
     Ok(())
 }
 
+struct SyncedSnapshotMap {
+    inner: IrqRwLock<BTreeMap<(String, String), VfsSnapshotPoint>>,
+    active_snapshots: AtomicUsize,
+}
+
+struct SyncedSnapshotWriteGuard<'a> {
+    guard: Option<IrqRwWriteGuard<'a, BTreeMap<(String, String), VfsSnapshotPoint>>>,
+    active_snapshots: &'a AtomicUsize,
+}
+
+impl Deref for SyncedSnapshotWriteGuard<'_> {
+    type Target = BTreeMap<(String, String), VfsSnapshotPoint>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for SyncedSnapshotWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for SyncedSnapshotWriteGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            self.active_snapshots.store(g.len(), Ordering::Release);
+            drop(g);
+        }
+    }
+}
+
+impl SyncedSnapshotMap {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(BTreeMap::new()),
+            active_snapshots: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn len_fast(&self) -> usize {
+        self.active_snapshots.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<(String, String), VfsSnapshotPoint>> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> SyncedSnapshotWriteGuard<'_> {
+        SyncedSnapshotWriteGuard {
+            guard: Some(self.inner.write()),
+            active_snapshots: &self.active_snapshots,
+        }
+    }
+}
+
 /// Kernel-wide Generic `RamFs` Point-in-Time Snapshot (`#518 fs_snapshot`), `#223 exchangedata`,
 /// `#225 searchfs`, & `#227 copyfile` Subsystem backed by `IrqRwLock` and `AtomicU64` counters.
 pub struct VfsSnapshotSubsystem {
-    snapshots: IrqRwLock<BTreeMap<(String, String), VfsSnapshotPoint>>,
+    snapshots: SyncedSnapshotMap,
     create_ops: AtomicU64,
     revert_ops: AtomicU64,
     delete_ops: AtomicU64,
@@ -150,7 +212,7 @@ impl VfsSnapshotSubsystem {
     /// Constructs an empty `VfsSnapshotSubsystem` with zeroed snapshot map and telemetry counters.
     pub const fn new() -> Self {
         Self {
-            snapshots: IrqRwLock::new(BTreeMap::new()),
+            snapshots: SyncedSnapshotMap::new(),
             create_ops: AtomicU64::new(0),
             revert_ops: AtomicU64::new(0),
             delete_ops: AtomicU64::new(0),
@@ -162,7 +224,7 @@ impl VfsSnapshotSubsystem {
 
     #[inline]
     pub fn active_snapshots_count(&self) -> usize {
-        self.snapshots.read().len()
+        self.snapshots.len_fast()
     }
     #[inline]
     pub fn create_ops_count(&self) -> u64 {
@@ -208,7 +270,7 @@ impl VfsSnapshotSubsystem {
         }
 
         let key = (norm_dir, String::from(snap_name));
-        {
+        if self.active_snapshots_count() != 0 {
             let map = self.snapshots.read();
             if map.contains_key(&key) {
                 return Err(Errno::Eexist);
@@ -250,6 +312,9 @@ impl VfsSnapshotSubsystem {
             return Err(Errno::Eperm);
         }
         let norm_dir = normalize_vfs_path(dir_path)?;
+        if self.active_snapshots_count() == 0 {
+            return Err(Errno::Enoent);
+        }
         let key = (norm_dir.clone(), String::from(snap_name));
         let snap = self
             .snapshots

@@ -12,12 +12,12 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{
     DiskImages2AttachResult, DiskImages2ConnectRequest, DiskImages2Session, IoRegistry,
     RegistryEntry,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use rxnu_storage::{
@@ -95,8 +95,82 @@ pub(super) struct ActiveDi2Unit {
     pub(super) slice_count: u32,
 }
 
-pub(super) static ACTIVE_DI2_UNITS: IrqSpinLock<BTreeMap<u32, ActiveDi2Unit>> =
-    IrqSpinLock::new(BTreeMap::new());
+pub const DI2_UNIT_SHARDS: usize = 16;
+
+#[inline]
+const fn di2_unit_splitmix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+#[inline]
+pub const fn di2_unit_shard_index(unit: u32) -> usize {
+    (di2_unit_splitmix64(unit as u64) as usize) & (DI2_UNIT_SHARDS - 1)
+}
+
+#[repr(align(64))]
+pub(super) struct Di2UnitShard(IrqRwLock<BTreeMap<u32, ActiveDi2Unit>>);
+
+impl Di2UnitShard {
+    pub(super) const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+
+    #[inline]
+    pub(super) fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<u32, ActiveDi2Unit>> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub(super) fn write(&self) -> IrqRwWriteGuard<'_, BTreeMap<u32, ActiveDi2Unit>> {
+        self.0.write()
+    }
+}
+
+/// Alignment (in bytes) of a single `ACTIVE_DI2_UNITS` shard (guaranteed `>= 64`).
+pub const fn di2_unit_shard_align() -> usize {
+    core::mem::align_of::<Di2UnitShard>()
+}
+
+pub(super) static ACTIVE_DI2_UNIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) static ACTIVE_DI2_UNITS: [Di2UnitShard; DI2_UNIT_SHARDS] = [
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+    Di2UnitShard::new(),
+];
+
+#[inline]
+pub fn active_di2_unit_count() -> usize {
+    ACTIVE_DI2_UNIT_COUNT.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_di2_unit(unit: u32) -> bool {
+    if ACTIVE_DI2_UNIT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    ACTIVE_DI2_UNITS[di2_unit_shard_index(unit)]
+        .read()
+        .contains_key(&unit)
+}
 
 pub(super) fn format_guid_mixed_endian(g: &[u8; 16]) -> String {
     let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
@@ -436,22 +510,30 @@ pub fn connect_diskimages2_device(
     let whole_iomedia = RegistryEntry::new("Apple Disk Image Media", "IOMedia", media_props);
     RegistryEntry::attach_child(&blk_drv, Arc::clone(&whole_iomedia));
 
-    ACTIVE_DI2_UNITS.lock().insert(
-        unit,
-        ActiveDi2Unit {
-            registry: Arc::downgrade(&req.registry),
-            device_entry: req.device_entry,
-            whole_iomedia: Arc::clone(&whole_iomedia),
-            slice_iomedia: Vec::new(),
-            synth_units: Vec::new(),
-            synth_iomedia: Vec::new(),
-            blk_dev,
-            session: req.session,
-            block_size: eff_block_size,
-            read_only: req.read_only,
-            slice_count: 0,
-        },
-    );
+    {
+        let mut shard = ACTIVE_DI2_UNITS[di2_unit_shard_index(unit)].write();
+        if shard
+            .insert(
+                unit,
+                ActiveDi2Unit {
+                    registry: Arc::downgrade(&req.registry),
+                    device_entry: req.device_entry,
+                    whole_iomedia: Arc::clone(&whole_iomedia),
+                    slice_iomedia: Vec::new(),
+                    synth_units: Vec::new(),
+                    synth_iomedia: Vec::new(),
+                    blk_dev,
+                    session: req.session,
+                    block_size: eff_block_size,
+                    read_only: req.read_only,
+                    slice_count: 0,
+                },
+            )
+            .is_none()
+        {
+            ACTIVE_DI2_UNIT_COUNT.fetch_add(1, Ordering::Release);
+        }
+    }
 
     Ok(DiskImages2AttachResult {
         bsd_unit: unit,

@@ -14,12 +14,12 @@ use alloc::sync::Arc;
 use bus_pcie::{
     PciBdf, PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::csprng::mix_external_hw_entropy;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -111,9 +111,26 @@ impl VirtioRngDevice {
         Ok(total)
     }
 
+    /// Non-blocking single-chunk entropy request returning `None` if the virtqueue lock is busy.
+    pub fn try_request_entropy(&self, dst: &mut [u8]) -> Option<Result<usize, KernReturn>> {
+        if dst.is_empty() {
+            return Some(Ok(0));
+        }
+        let mut hw = self.hw.try_lock()?;
+        Some(self.request_single_chunk_locked(&mut hw, dst))
+    }
+
     fn request_single_chunk(&self, dst: &mut [u8]) -> Result<usize, KernReturn> {
-        let req_len = dst.len().min(VIRTIO_RNG_CHUNK_BYTES);
         let mut hw = self.hw.lock();
+        self.request_single_chunk_locked(&mut hw, dst)
+    }
+
+    fn request_single_chunk_locked(
+        &self,
+        hw: &mut VirtioRngHw,
+        dst: &mut [u8],
+    ) -> Result<usize, KernReturn> {
+        let req_len = dst.len().min(VIRTIO_RNG_CHUNK_BYTES);
         let slot = (hw.avail_idx % VIRTIO_RNG_QUEUE_SIZE) as usize;
         let desc_off = slot * 16;
         let chunk_off = slot * VIRTIO_RNG_CHUNK_BYTES;
@@ -226,19 +243,28 @@ impl ServiceInstance for VirtioRngDevice {
 
 pub struct VirtioRngDriver {
     vtd: Arc<IntelVtdEngine>,
-    controller: IrqSpinLock<Option<Arc<VirtioRngDevice>>>,
+    bound_count: AtomicUsize,
+    controller: IrqRwLock<Option<Arc<VirtioRngDevice>>>,
 }
 
 impl VirtioRngDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            controller: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            controller: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<VirtioRngDevice>> {
-        self.controller.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.controller.read().clone()
     }
 }
 
@@ -384,7 +410,8 @@ impl Driver<PciBus> for VirtioRngDriver {
             }),
         });
         let _ = rng_dev.harvest_and_reseed_csprng(VIRTIO_RNG_CHUNK_BYTES);
-        *self.controller.lock() = Some(Arc::clone(&rng_dev));
+        *self.controller.write() = Some(Arc::clone(&rng_dev));
+        self.bound_count.store(1, Ordering::Release);
         Ok(rng_dev)
     }
 }

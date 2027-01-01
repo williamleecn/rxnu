@@ -99,7 +99,7 @@ impl GopFramebufferBackend {
         }
 
         if let Some(ref fb_lock) = self.fallback_vram {
-            let mut buf = fb_lock.lock();
+            let mut buf = fb_lock.write();
             let mut prev_idx = usize::MAX;
             let any_overwritten = sentinels.into_iter().any(|idx| {
                 if idx == prev_idx {
@@ -185,7 +185,7 @@ impl FramebufferBackend for GopFramebufferBackend {
                 .map(|idx| base_page.saturating_add((idx as u64) * (PAGE_SIZE as u64)))
                 .collect()
         } else if let Some(ref fb_lock) = self.fallback_vram {
-            fb_lock.lock().phys_frames()
+            fb_lock.read().phys_frames()
         } else {
             Vec::new()
         }
@@ -194,10 +194,8 @@ impl FramebufferBackend for GopFramebufferBackend {
     fn vram_size_bytes(&self) -> u64 {
         if self.info.phys_addr != 0 {
             self.vram_bytes
-        } else if let Some(ref fb_lock) = self.fallback_vram {
-            fb_lock.lock().len() as u64
         } else {
-            0
+            self.fallback_vram_bytes
         }
     }
 
@@ -230,7 +228,7 @@ impl FramebufferBackend for GopFramebufferBackend {
         hot_y: i16,
         rgba_pixels: &[u8],
     ) -> Result<(), KernReturn> {
-        let mut g = self.cursor.lock();
+        let mut g = self.cursor.write();
         g.frame = frame;
         g.width = width;
         g.height = height;
@@ -263,6 +261,8 @@ impl FramebufferBackend for GopFramebufferBackend {
         g.image_updates = g.image_updates.saturating_add(1);
         if g.visible && !g.saved_pixels.is_empty() {
             self.refresh_cursor_on_vram(&mut g);
+        } else {
+            self.sync_cursor_work_flag(&g);
         }
         Ok(())
     }
@@ -274,7 +274,7 @@ impl FramebufferBackend for GopFramebufferBackend {
         visible: bool,
         frame: u32,
     ) -> Result<(), KernReturn> {
-        let mut g = self.cursor.lock();
+        let mut g = self.cursor.write();
         let needs_blit = x != g.x
             || y != g.y
             || visible != g.visible
@@ -288,13 +288,15 @@ impl FramebufferBackend for GopFramebufferBackend {
         g.state_updates = g.state_updates.saturating_add(1);
         if needs_blit {
             self.refresh_cursor_on_vram(&mut g);
+        } else {
+            self.sync_cursor_work_flag(&g);
         }
         Ok(())
     }
 
     fn on_vblank_tick(&self) {
-        {
-            let mut g = self.cursor.lock();
+        if self.has_cursor_work.load(Ordering::Acquire) {
+            let mut g = self.cursor.write();
             self.repair_stationary_cursor_on_vblank(&mut g);
         }
         self.notify_scanout_mirror_on_vblank();
