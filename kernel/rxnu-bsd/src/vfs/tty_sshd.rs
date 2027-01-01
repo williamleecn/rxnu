@@ -14,8 +14,10 @@ impl RamFs {
         let _ = self.vt0_pty.write_slave(src)?;
         let formatted = self.vt0_pty.drain_echo_bytes();
         self.vt_capture.lock().extend_from_slice(&formatted);
-        if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.lock() {
-            cb(&formatted);
+        if HAS_VT_CONSOLE_HOOK.load(Ordering::Acquire) {
+            if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.read() {
+                cb(&formatted);
+            }
         }
         Ok(src.len())
     }
@@ -39,8 +41,10 @@ impl RamFs {
                     let echo_bytes = self.vt0_pty.drain_echo_bytes();
                     if !echo_bytes.is_empty() {
                         self.vt_capture.lock().extend_from_slice(&echo_bytes);
-                        if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.lock() {
-                            cb(&echo_bytes);
+                        if HAS_VT_CONSOLE_HOOK.load(Ordering::Acquire) {
+                            if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.read() {
+                                cb(&echo_bytes);
+                            }
                         }
                     }
                     for (pgid, signo) in sigs {

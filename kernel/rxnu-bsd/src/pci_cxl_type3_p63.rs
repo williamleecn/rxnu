@@ -224,7 +224,7 @@ impl PciCxlType3Subsystem {
     /// while preserving monotonic even-parity `SeqLock` updates.
     pub fn reset_for_test(&self) {
         let hw_present = has_hw_pci_cxl_type3();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         *m = PciCxlType3Meta::new();
         let snap = m.sync_snapshot(hw_present);
         self.telemetry_seqlock.write(snap);

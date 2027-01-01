@@ -22,12 +22,22 @@ use rxnu_bsd::pci_rocker::register_pci_rocker_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_ROCKER_STATE: IrqSpinLock<Option<Arc<PciRockerController>>> = IrqSpinLock::new(None);
+static HAS_PROD_ROCKER_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_ROCKER_STATE: IrqRwLock<Option<Arc<PciRockerController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_rocker_state() -> Option<Arc<PciRockerController>> {
+    if !HAS_PROD_ROCKER_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_ROCKER_STATE.read().clone()
+}
 
 fn prod_rocker_info() -> Option<(u32, u64, u32)> {
-    let ctrl = PROD_ROCKER_STATE.lock().clone()?;
+    let ctrl = get_prod_rocker_state()?;
     Some((
         ctrl.bogus_magic(),
         ctrl.switch_id(),
@@ -36,7 +46,7 @@ fn prod_rocker_info() -> Option<(u32, u64, u32)> {
 }
 
 fn prod_rocker_probe(cmd_type: u16) -> Option<u32> {
-    let ctrl = PROD_ROCKER_STATE.lock().clone()?;
+    let ctrl = get_prod_rocker_state()?;
     ctrl.stage_ofdpa_flow_probe(cmd_type).ok()
 }
 
@@ -54,7 +64,11 @@ pub(crate) fn init_pci_rocker_subsystem(
             let magic = ctrl.bogus_magic();
             let switch_id = ctrl.switch_id();
             let ports = ctrl.phys_port_count();
-            *PROD_ROCKER_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_ROCKER_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_ROCKER_STATE.store(true, Ordering::Release);
+            }
             register_pci_rocker_hw_hooks(Some(prod_rocker_info), Some(prod_rocker_probe));
             root_vfs.phase33.pci_rocker.attach_pci_presence(
                 true,

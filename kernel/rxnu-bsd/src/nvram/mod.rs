@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rio_kit::TaskCredentials;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -137,7 +137,8 @@ fn default_platform_nvram_vars() -> PropMap {
     m
 }
 
-static GLOBAL_NVRAM_STATE: IrqSpinLock<Option<NvramRuntimeState>> = IrqSpinLock::new(None);
+static HAS_GLOBAL_NVRAM_STATE: AtomicBool = AtomicBool::new(false);
+static GLOBAL_NVRAM_STATE: IrqRwLock<Option<NvramRuntimeState>> = IrqRwLock::new(None);
 
 static NVRAM_CSR_CONFIG_MIRROR: AtomicU32 = AtomicU32::new(CSR_DEFAULT_BASESYSTEM_CONFIG);
 static NVRAM_CSR_CONFIG_CLEARED: AtomicBool = AtomicBool::new(false);
@@ -195,8 +196,18 @@ pub fn is_nvram_csr_config_cleared() -> bool {
     NVRAM_CSR_CONFIG_CLEARED.load(Ordering::Acquire)
 }
 
+fn with_nvram_state_read<R>(f: impl FnOnce(&NvramRuntimeState) -> R) -> R {
+    if HAS_GLOBAL_NVRAM_STATE.load(Ordering::Acquire) {
+        let guard = GLOBAL_NVRAM_STATE.read();
+        if let Some(st) = guard.as_ref() {
+            return f(st);
+        }
+    }
+    with_nvram_state(|st| f(st))
+}
+
 fn with_nvram_state<R>(f: impl FnOnce(&mut NvramRuntimeState) -> R) -> R {
-    let mut guard = GLOBAL_NVRAM_STATE.lock();
+    let mut guard = GLOBAL_NVRAM_STATE.write();
     if guard.is_none() {
         let seed = default_platform_nvram_vars();
         sync_csr_mirror_from_map(&seed);
@@ -204,6 +215,7 @@ fn with_nvram_state<R>(f: impl FnOnce(&mut NvramRuntimeState) -> R) -> R {
             vars: seed,
             persist_hook: None,
         });
+        HAS_GLOBAL_NVRAM_STATE.store(true, Ordering::Release);
     }
     f(guard.as_mut().unwrap())
 }

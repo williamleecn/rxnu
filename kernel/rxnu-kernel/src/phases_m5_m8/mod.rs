@@ -109,10 +109,14 @@ pub(crate) fn run_m5_verification_suite(
     let m5_router = XnuSyscallRouter::new(Arc::clone(mig_server));
     register_syscall_handler(m4_bsd_process_syscall_dispatcher);
     m5_router.push_active_process(Arc::clone(&launchd_proc));
-    *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+    {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        *g = Some(ActiveBsdProcessSession {
         router: Arc::clone(&m5_router),
         stats: SyscallStats::default(),
     });
+        crate::HAS_ACTIVE_BSD_SESSION.store(true, core::sync::atomic::Ordering::Release);
+    }
 
     let launchd_exit = run_mapped_ring3_process(
         launchd_exec.entry_rip,
@@ -122,9 +126,12 @@ pub(crate) fn run_m5_verification_suite(
     .expect("run CPL=3 PID 1 /sbin/launchd -> posix_spawn PID 2 /sbin/gfx_compositor");
 
     let _ = m5_router.pop_active_process();
-    let m5_stats = ACTIVE_BSD_SESSION
-        .lock()
-        .take()
+    let m5_stats = {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        let taken = g.take();
+        crate::HAS_ACTIVE_BSD_SESSION.store(false, core::sync::atomic::Ordering::Release);
+        taken
+        }
         .expect("M5 BSD session")
         .stats;
 

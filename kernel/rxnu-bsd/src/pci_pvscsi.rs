@@ -10,7 +10,8 @@
 #[path = "pci_pvscsi_p64.rs"]
 mod pci_pvscsi_p64;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_pvscsi_consts::*;
@@ -44,8 +45,9 @@ impl PvscsiHwHooks {
     }
 }
 
-static GLOBAL_PCI_PVSCSI_HW_HOOKS: IrqSpinLock<PvscsiHwHooks> =
-    IrqSpinLock::new(PvscsiHwHooks::empty());
+static HAS_PCI_PVSCSI_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_PVSCSI_HW_HOOKS: IrqRwLock<PvscsiHwHooks> =
+    IrqRwLock::new(PvscsiHwHooks::empty());
 
 /// Global static `/dev/pvscsi0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_PVSCSI: PciPvscsiSubsystem = PciPvscsiSubsystem::new();
@@ -56,13 +58,16 @@ pub fn register_pci_pvscsi_hw_hooks(
     info_fn: Option<PvscsiHwInfoFn>,
     probe_fn: Option<PvscsiHwProbeFn>,
 ) {
-    *GLOBAL_PCI_PVSCSI_HW_HOOKS.lock() = PvscsiHwHooks { info_fn, probe_fn };
+    let hooks = PvscsiHwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_PVSCSI_HW_HOOKS.write() = hooks;
+    HAS_PCI_PVSCSI_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `PVSCSI` (`15ad:07c0`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_pvscsi() -> bool {
-    GLOBAL_PCI_PVSCSI_HW_HOOKS.lock().is_present()
+    HAS_PCI_PVSCSI_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciPvscsiMeta {
@@ -95,13 +100,13 @@ impl PciPvscsiMeta {
     }
 }
 
-/// Kernel-wide `/dev/pvscsi0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/pvscsi0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live VMware `PVSCSI` (`15ad:07c0`) secondary PCIe bus MMIO & VT-d Bus-Master
 /// ring `INQUIRY` DMA bridge hooks, deterministic controller fallback, and lock-free
 /// `SeqLock<PciPvscsiBsdTelemetrySnapshot>` telemetry.
 pub struct PciPvscsiSubsystem {
     telemetry_seqlock: SeqLock<PciPvscsiBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciPvscsiMeta>,
+    meta: IrqRwLock<PciPvscsiMeta>,
 }
 
 impl Default for PciPvscsiSubsystem {
@@ -117,7 +122,7 @@ impl PciPvscsiSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciPvscsiBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciPvscsiMeta::new()),
+            meta: IrqRwLock::new(PciPvscsiMeta::new()),
         }
     }
 
@@ -133,7 +138,7 @@ impl PciPvscsiSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_pvscsi();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.pci_bus = if pci_bus == 0 {
             PVSCSI_SECONDARY_BUS_DEFAULT
@@ -167,17 +172,21 @@ impl PciPvscsiSubsystem {
     /// Returns `true` when PCI `PVSCSI` (`15ad:07c0`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_pvscsi()
+        self.meta.read().hw_attached || has_hw_pci_pvscsi()
     }
 
     /// Samples `(pci_bus, req_ring_slots, cmp_ring_slots, dma_iova_base)` via `PvscsiHwInfoFn`
     /// when registered, increments `info_queries` in `SeqLock`, and returns `PvscsiInfoWire`.
     pub fn query_controller_info_raw(&self) -> PvscsiInfoWire {
-        let hooks = *GLOBAL_PCI_PVSCSI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_PVSCSI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_PVSCSI_HW_HOOKS.read()
+        } else {
+            PvscsiHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, req_ring_slots, cmp_ring_slots, dma_iova_base)) = hw_info {
             if pci_bus != 0 {
                 m.snap.pci_bus = pci_bus;
@@ -234,14 +243,18 @@ impl PciPvscsiSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_PVSCSI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_PVSCSI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_PVSCSI_HW_HOOKS.read()
+        } else {
+            PvscsiHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let (host_status, xfer_bytes) = hooks
             .probe_fn
             .and_then(|f| f(cdb_opcode, target_id, alloc_len))
             .unwrap_or((PVSCSI_BTSTAT_SUCCESS, alloc_len.min(PVSCSI_INQUIRY_STD_LEN)));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.last_caller_pid = caller_pid;
         m.last_cdb_opcode = cdb_opcode;
         m.last_target_id = target_id;
@@ -257,7 +270,7 @@ impl PciPvscsiSubsystem {
     /// recent `PVSCSI` ring probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u8, u8, u32, u32) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_cdb_opcode,

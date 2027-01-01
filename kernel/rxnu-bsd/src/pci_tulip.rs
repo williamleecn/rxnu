@@ -8,7 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_tulip_consts::*;
@@ -48,8 +49,9 @@ impl TulipHwHooks {
     }
 }
 
-static GLOBAL_PCI_TULIP_HW_HOOKS: IrqSpinLock<TulipHwHooks> =
-    IrqSpinLock::new(TulipHwHooks::empty());
+static HAS_PCI_TULIP_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_TULIP_HW_HOOKS: IrqRwLock<TulipHwHooks> =
+    IrqRwLock::new(TulipHwHooks::empty());
 
 /// Global static `/dev/tulip0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_TULIP: PciTulipSubsystem = PciTulipSubsystem::new();
@@ -61,17 +63,20 @@ pub fn register_pci_tulip_hw_hooks(
     link_fn: Option<TulipHwLinkSpeedFn>,
     tx_fn: Option<TulipHwTxProbeFn>,
 ) {
-    *GLOBAL_PCI_TULIP_HW_HOOKS.lock() = TulipHwHooks {
+    let hooks = TulipHwHooks {
         mac_fn,
         link_fn,
         tx_fn,
     };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_TULIP_HW_HOOKS.write() = hooks;
+    HAS_PCI_TULIP_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI DECchip `21143` `tulip` hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_tulip() -> bool {
-    GLOBAL_PCI_TULIP_HW_HOOKS.lock().is_present()
+    HAS_PCI_TULIP_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciTulipMeta {
@@ -96,13 +101,13 @@ impl PciTulipMeta {
     }
 }
 
-/// Kernel-wide `/dev/tulip0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/tulip0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live DECchip `21143` `CSR` MMIO/PIO & Bus-Master TX ring poll-demand DMA bridge
 /// hooks, deterministic `100MbE` fallback state, and lock-free
 /// `SeqLock<PciTulipBsdTelemetrySnapshot>` telemetry.
 pub struct PciTulipSubsystem {
     telemetry_seqlock: SeqLock<PciTulipBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciTulipMeta>,
+    meta: IrqRwLock<PciTulipMeta>,
 }
 
 impl Default for PciTulipSubsystem {
@@ -117,7 +122,7 @@ impl PciTulipSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciTulipBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciTulipMeta::new()),
+            meta: IrqRwLock::new(PciTulipMeta::new()),
         }
     }
 
@@ -133,7 +138,7 @@ impl PciTulipSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_tulip();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.csr5_status = if csr5_status == 0 {
             TULIP_DEFAULT_CSR5_STATUS
@@ -163,18 +168,22 @@ impl PciTulipSubsystem {
     /// Returns `true` when PCI DECchip `21143` `tulip` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_tulip()
+        self.meta.read().hw_attached || has_hw_pci_tulip()
     }
 
     /// Samples live MAC and `(link_up, speed_mbps)` via registered `21143` `tulip` hardware hooks
     /// when available, increments `info_queries` in `SeqLock`, and returns the 24-byte `TulipInfoWire`.
     pub fn query_nic_info_raw(&self) -> TulipInfoWire {
-        let hooks = *GLOBAL_PCI_TULIP_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_TULIP_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_TULIP_HW_HOOKS.read()
+        } else {
+            TulipHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_mac = hooks.mac_fn.and_then(|f| f());
         let hw_link = hooks.link_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some(mac) = hw_mac {
             if mac != [0u8; 6] {
                 m.snap.mac = mac;
@@ -211,13 +220,17 @@ impl PciTulipSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_TULIP_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_TULIP_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_TULIP_HW_HOOKS.read()
+        } else {
+            TulipHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         if let Some(tx_fn) = hooks.tx_fn {
             let _ = tx_fn(frame);
         }
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.snap.tx_probes = m.snap.tx_probes.saturating_add(1);
         m.snap.tx_bytes = m.snap.tx_bytes.saturating_add(frame.len() as u64);
         let snap = m.sync_snapshot(hw_present);
@@ -312,7 +325,7 @@ impl PciTulipSubsystem {
                     .map_err(Errno::from_kern_return)?;
                 let mut req = TulipTxProbeWire::decode(&raw).ok_or(Errno::Einval)?;
                 let frame_len = usize::try_from(req.frame_len).map_err(|_| Errno::Einval)?;
-                let src_mac = self.meta.lock().snap.mac;
+                let src_mac = self.meta.read().snap.mac;
                 let mut frame_buf = [0u8; TULIP_ETH_MAX_FRAME_LEN];
                 let frame = fill_tulip_probe_frame(src_mac, frame_len, &mut frame_buf)
                     .ok_or(Errno::Einval)?;

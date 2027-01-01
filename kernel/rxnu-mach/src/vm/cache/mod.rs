@@ -32,27 +32,15 @@ pub const IMMUTABLE_RO_HW_POOL_SHARDS: usize = 16;
 /// Single 64B-cache-aligned shard of retained immutable read-only physical frames
 /// backing `dyld_shared_cache` and prewarmed Darwin dylibs across processes.
 #[repr(align(64))]
-struct ImmutableRoHwPoolShard {
-    inner: IrqSpinLock<Vec<PhysFrame>>,
-}
-
+struct ImmutableRoHwPoolShard { inner: IrqSpinLock<Vec<PhysFrame>> }
 impl ImmutableRoHwPoolShard {
-    const fn new() -> Self {
-        Self {
-            inner: IrqSpinLock::new(Vec::new()),
-        }
-    }
+    const fn new() -> Self { Self { inner: IrqSpinLock::new(Vec::new()) } }
 }
 
-/// RAII guard for a single shard of [`ShardedImmutableRoHwPool`].
-///
-/// Tracks retained-frame additions automatically via `push` so existing callers
-/// such as `shared_frame_p65` stay lock-sharded without changing their call sites.
 pub(crate) struct ImmutableRoHwPoolGuard<'a> {
     guard: rxnu_hal::sync::IrqSpinGuard<'a, Vec<PhysFrame>>,
     retained_count: &'a AtomicUsize,
 }
-
 impl<'a> ImmutableRoHwPoolGuard<'a> {
     #[inline]
     pub(crate) fn push(&mut self, frame: PhysFrame) {
@@ -61,17 +49,11 @@ impl<'a> ImmutableRoHwPoolGuard<'a> {
     }
 }
 
-/// 16-shard 64B-cache-aligned pool of permanent immutable read-only physical frames.
-///
-/// Distributes concurrent acquisitions via an `AtomicUsize` round-robin counter (or
-/// SplitMix64 on `phys_addr >> 12`) and maintains an `AtomicUsize` retained-frame count
-/// so SMP cores mapping shared RO pages never contend on a single lock.
 pub(crate) struct ShardedImmutableRoHwPool {
     shards: [ImmutableRoHwPoolShard; IMMUTABLE_RO_HW_POOL_SHARDS],
     next_shard: AtomicUsize,
     retained_count: AtomicUsize,
 }
-
 impl ShardedImmutableRoHwPool {
     const fn new() -> Self {
         Self {
@@ -80,55 +62,27 @@ impl ShardedImmutableRoHwPool {
             retained_count: AtomicUsize::new(0),
         }
     }
-
-    #[inline]
-    fn shard_index_round_robin(&self) -> usize {
-        self.next_shard.fetch_add(1, Ordering::Relaxed) & (IMMUTABLE_RO_HW_POOL_SHARDS - 1)
-    }
-
-    #[inline]
-    pub(crate) fn lock(&self) -> ImmutableRoHwPoolGuard<'_> {
-        let idx = self.shard_index_round_robin();
+    #[inline] fn shard_index_round_robin(&self) -> usize { self.next_shard.fetch_add(1, Ordering::Relaxed) & (IMMUTABLE_RO_HW_POOL_SHARDS - 1) }
+    #[inline] pub(crate) fn lock(&self) -> ImmutableRoHwPoolGuard<'_> { self.lock_shard(self.shard_index_round_robin()) }
+    #[inline] fn lock_shard(&self, idx: usize) -> ImmutableRoHwPoolGuard<'_> {
         ImmutableRoHwPoolGuard {
-            guard: self.shards[idx].inner.lock(),
+            guard: self.shards[idx & (IMMUTABLE_RO_HW_POOL_SHARDS - 1)].inner.lock(),
             retained_count: &self.retained_count,
         }
     }
-
-    #[inline]
-    fn lock_shard(&self, idx: usize) -> ImmutableRoHwPoolGuard<'_> {
-        let masked = idx & (IMMUTABLE_RO_HW_POOL_SHARDS - 1);
-        ImmutableRoHwPoolGuard {
-            guard: self.shards[masked].inner.lock(),
-            retained_count: &self.retained_count,
-        }
-    }
-
-    #[inline]
-    fn count(&self) -> usize {
-        self.retained_count.load(Ordering::Acquire)
-    }
-
+    #[inline] fn count(&self) -> usize { self.retained_count.load(Ordering::Acquire) }
     fn shard_lens(&self) -> [usize; IMMUTABLE_RO_HW_POOL_SHARDS] {
         let mut lens = [0usize; IMMUTABLE_RO_HW_POOL_SHARDS];
-        for (slot, shard) in lens.iter_mut().zip(self.shards.iter()) {
-            *slot = shard.inner.lock().len();
-        }
+        for (slot, shard) in lens.iter_mut().zip(self.shards.iter()) { *slot = shard.inner.lock().len(); }
         lens
     }
-
     fn drain_all(&self) -> Vec<PhysFrame> {
         let mut drained = Vec::new();
         for shard in &self.shards {
             let mut g = shard.inner.lock();
-            if !g.is_empty() {
-                drained.append(&mut *g);
-            }
+            if !g.is_empty() { drained.append(&mut *g); }
         }
-        if !drained.is_empty() {
-            let removed = drained.len();
-            self.retained_count.fetch_sub(removed, Ordering::AcqRel);
-        }
+        if !drained.is_empty() { self.retained_count.fetch_sub(drained.len(), Ordering::AcqRel); }
         drained
     }
 }
@@ -141,16 +95,77 @@ fn splitmix64_ro_pool(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Number of 64B-cache-line-aligned shards backing [`IMMUTABLE_RO_SIM_POOL`].
+pub const RO_SIM_POOL_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ImmutableRoSimPoolShard { inner: rxnu_hal::sync::IrqRwLock<BTreeMap<u64, Arc<[u8; PAGE_SIZE]>>> }
+impl ImmutableRoSimPoolShard {
+    const fn new() -> Self { Self { inner: rxnu_hal::sync::IrqRwLock::new(BTreeMap::new()) } }
+}
+
+pub(crate) struct ImmutableRoSimPoolHandle<'a>(&'a ShardedImmutableRoSimPool);
+impl<'a> ImmutableRoSimPoolHandle<'a> {
+    #[inline]
+    pub(crate) fn insert(&mut self, key: u64, val: Arc<[u8; PAGE_SIZE]>) -> Option<Arc<[u8; PAGE_SIZE]>> {
+        let prev = self.0.shards[immutable_ro_sim_pool_shard_index_for_key(key)].inner.write().insert(key, val);
+        if prev.is_none() { ACTIVE_RO_SIM_PAGES.fetch_add(1, Ordering::Release); }
+        prev
+    }
+    #[inline]
+    pub(crate) fn get(&self, key: &u64) -> Option<Box<Arc<[u8; PAGE_SIZE]>>> {
+        self.0.shards[immutable_ro_sim_pool_shard_index_for_key(*key)].inner.read().get(key).cloned().map(Box::new)
+    }
+}
+
+pub(crate) struct ShardedImmutableRoSimPool { shards: [ImmutableRoSimPoolShard; RO_SIM_POOL_SHARDS] }
+impl ShardedImmutableRoSimPool {
+    const fn new() -> Self { Self { shards: [const { ImmutableRoSimPoolShard::new() }; RO_SIM_POOL_SHARDS] } }
+    #[inline] pub(crate) fn lock(&self) -> ImmutableRoSimPoolHandle<'_> { ImmutableRoSimPoolHandle(self) }
+}
+
 static NEXT_FILE_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_EAGER_MMAP_PREFAULT_ENABLED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_EAGER_MMAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_EAGER_MMAP_PTES: AtomicU64 = AtomicU64::new(0);
 
 static IMMUTABLE_RO_HW_POOL: ShardedImmutableRoHwPool = ShardedImmutableRoHwPool::new();
-static IMMUTABLE_RO_SIM_POOL: IrqSpinLock<BTreeMap<u64, Arc<[u8; PAGE_SIZE]>>> =
-    IrqSpinLock::new(BTreeMap::new());
+static IMMUTABLE_RO_SIM_POOL: ShardedImmutableRoSimPool = ShardedImmutableRoSimPool::new();
+static ACTIVE_RO_SIM_PAGES: AtomicUsize = AtomicUsize::new(0);
 static IMMUTABLE_RO_TOTAL_FRAMES: AtomicU64 = AtomicU64::new(0);
 static NEXT_IMMUTABLE_SIM_PA: AtomicU64 = AtomicU64::new(0x0000_5000_0000_0000);
+
+#[inline] pub const fn immutable_ro_sim_pool_shard_count() -> usize { RO_SIM_POOL_SHARDS }
+#[inline] pub const fn immutable_ro_sim_pool_shard_align() -> usize { core::mem::align_of::<ImmutableRoSimPoolShard>() }
+#[inline] pub const fn immutable_ro_sim_pool_shard_size() -> usize { core::mem::size_of::<ImmutableRoSimPoolShard>() }
+#[inline] pub fn immutable_ro_sim_pool_shard_index_for_key(key: u64) -> usize { (splitmix64_ro_pool(key >> 12) as usize) & (RO_SIM_POOL_SHARDS - 1) }
+#[inline] pub fn immutable_ro_sim_pool_active_count() -> usize { ACTIVE_RO_SIM_PAGES.load(Ordering::Acquire) }
+pub fn immutable_ro_sim_pool_shard_addrs() -> [usize; RO_SIM_POOL_SHARDS] {
+    let mut addrs = [0usize; RO_SIM_POOL_SHARDS];
+    for (slot, shard) in addrs.iter_mut().zip(IMMUTABLE_RO_SIM_POOL.shards.iter()) { *slot = core::ptr::addr_of!(*shard) as usize; }
+    addrs
+}
+pub fn immutable_ro_sim_pool_get(key: u64) -> Option<Arc<[u8; PAGE_SIZE]>> {
+    IMMUTABLE_RO_SIM_POOL.shards[immutable_ro_sim_pool_shard_index_for_key(key)].inner.read().get(&key).cloned()
+}
+pub fn immutable_ro_sim_pool_insert(key: u64, bytes: Arc<[u8; PAGE_SIZE]>) -> Arc<[u8; PAGE_SIZE]> {
+    let shard = &IMMUTABLE_RO_SIM_POOL.shards[immutable_ro_sim_pool_shard_index_for_key(key)].inner;
+    if let Some(hit) = shard.read().get(&key) { return Arc::clone(hit); }
+    let mut w = shard.write();
+    if let Some(hit) = w.get(&key) { return Arc::clone(hit); }
+    w.insert(key, Arc::clone(&bytes));
+    ACTIVE_RO_SIM_PAGES.fetch_add(1, Ordering::Release);
+    bytes
+}
+pub fn immutable_ro_sim_pool_clear() {
+    if ACTIVE_RO_SIM_PAGES.load(Ordering::Acquire) == 0 { return; }
+    let mut removed = 0usize;
+    for shard in &IMMUTABLE_RO_SIM_POOL.shards {
+        let mut w = shard.inner.write();
+        if !w.is_empty() { removed += w.len(); w.clear(); }
+    }
+    if removed > 0 { ACTIVE_RO_SIM_PAGES.fetch_sub(removed, Ordering::AcqRel); }
+}
 
 pub fn alloc_file_page_cache_id() -> u64 {
     NEXT_FILE_CACHE_ID.fetch_add(1, Ordering::Relaxed)

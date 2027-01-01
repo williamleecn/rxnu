@@ -37,7 +37,7 @@ impl IoFramebufferService {
                 open_clients: AtomicU32::new(0),
                 ws_started: AtomicBool::new(false),
                 window_server_published: AtomicBool::new(false),
-                state: IrqSpinLock::new(st),
+                state: IrqRwLock::new(st),
             }),
         });
         register_active_framebuffer(&svc);
@@ -84,17 +84,17 @@ impl IoFramebufferService {
 
     #[inline]
     pub fn notify_port_count(&self) -> usize {
-        self.core.state.lock().notify_ports.len()
+        self.core.state.read().notify_ports.len()
     }
 
     pub fn vbl_count(&self) -> u32 {
-        self.core.state.lock().vbl_count
+        self.core.state.read().vbl_count
     }
 
     pub fn snapshot_shmem_bytes(&self) -> Option<Vec<u8>> {
         self.core
             .state
-            .lock()
+            .read()
             .shmem
             .as_ref()
             .map(SharedPageBuffer::snapshot_vec)
@@ -109,7 +109,7 @@ impl IoFramebufferService {
         hot_y: i16,
         rgba_pixels: &[u8],
     ) -> Result<(), KernReturn> {
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         if frame_idx >= st.cursor_frames_count {
             return Err(KernReturn::IoBadArgument);
         }
@@ -131,27 +131,27 @@ impl IoFramebufferService {
     }
 
     pub fn linked_clients(&self) -> Vec<String> {
-        self.core.state.lock().linked_clients.clone()
+        self.core.state.read().linked_clients.clone()
     }
 
     pub fn bounds(&self) -> IoGBounds {
-        self.core.state.lock().bounds
+        self.core.state.read().bounds
     }
 
     pub fn secondary_bounds(&self) -> Option<IoGBounds> {
-        self.core.state.lock().secondary_bounds
+        self.core.state.read().secondary_bounds
     }
 
     pub fn startup_mode(&self) -> (i32, i32) {
-        self.core.state.lock().startup_mode
+        self.core.state.read().startup_mode
     }
 
     pub fn ack_notify_mask(&self) -> u64 {
-        self.core.state.lock().ack_notify_mask
+        self.core.state.read().ack_notify_mask
     }
 
     pub fn hibernate_gamma_len(&self) -> usize {
-        self.core.state.lock().hibernate_gamma_table.len()
+        self.core.state.read().hibernate_gamma_table.len()
     }
 
     /// Updates `StdFBShmem_t` (`vblTime`, `vblDelta`, `vblCount`), triggers backend scanout flush,
@@ -163,7 +163,7 @@ impl IoFramebufferService {
 
     pub fn notify_vblank_at(&self, now_ns: u64) {
         let (ports, vbl_time, vbl_delta, vbl_count) = {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             let (vbl_time, vbl_delta) = if now_ns > st.last_vbl_ns {
                 let d = if st.last_vbl_ns == 0 {
                     K_IO_DEFAULT_VBL_PERIOD_NS
@@ -260,7 +260,7 @@ impl ServiceInstance for IoFramebufferService {
             ..IoHardwareCursorDescriptor::default()
         };
         let (transform, extra_cfg): (u32, Vec<(String, OsValue)>) = {
-            let st = self.core.state.lock();
+            let st = self.core.state.read();
             (
                 st.transform,
                 st.config_props
@@ -315,7 +315,7 @@ impl ServiceInstance for IoFramebufferService {
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        self.core.state.lock().apply_properties(props)
+        self.core.state.write().apply_properties(props)
     }
 
     /// Permits UID `88` (`_windowserver`) and any caller UID on `connect_type = 0` (server),

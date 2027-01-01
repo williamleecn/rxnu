@@ -22,17 +22,27 @@ use rxnu_bsd::pci_pvscsi::register_pci_pvscsi_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_PVSCSI_STATE: IrqSpinLock<Option<Arc<PciPvscsiController>>> = IrqSpinLock::new(None);
+static HAS_PROD_PVSCSI_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_PVSCSI_STATE: IrqRwLock<Option<Arc<PciPvscsiController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_pvscsi_state() -> Option<Arc<PciPvscsiController>> {
+    if !HAS_PROD_PVSCSI_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_PVSCSI_STATE.read().clone()
+}
 
 fn prod_pvscsi_info() -> Option<(u8, u32, u32, u64)> {
-    let ctrl = PROD_PVSCSI_STATE.lock().clone()?;
+    let ctrl = get_prod_pvscsi_state()?;
     Some(ctrl.controller_info())
 }
 
 fn prod_pvscsi_probe(cdb_opcode: u8, target_id: u8, alloc_len: u32) -> Option<(u32, u32)> {
-    let ctrl = PROD_PVSCSI_STATE.lock().clone()?;
+    let ctrl = get_prod_pvscsi_state()?;
     ctrl.probe_inquiry_dma(cdb_opcode, target_id, alloc_len).ok()
 }
 
@@ -51,7 +61,11 @@ pub(crate) fn init_pci_pvscsi_subsystem(
             let req_slots = ctrl.req_ring_slots();
             let cmp_slots = ctrl.cmp_ring_slots();
             let iova = ctrl.dma_iova_base();
-            *PROD_PVSCSI_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_PVSCSI_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_PVSCSI_STATE.store(true, Ordering::Release);
+            }
             register_pci_pvscsi_hw_hooks(Some(prod_pvscsi_info), Some(prod_pvscsi_probe));
             root_vfs.phase34.pci_pvscsi.attach_pci_presence(
                 true,

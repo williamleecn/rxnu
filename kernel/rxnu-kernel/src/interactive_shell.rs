@@ -125,7 +125,7 @@ pub(crate) fn boot_interactive_shell(ctx: &HalContext) -> ! {
                     p0.last_lba,
                 ) {
                     if let Ok(svol) = ApfsStreamingVolume::open_streaming(macos_part) {
-                        let svol_arc = Arc::new(IrqSpinLock::new(svol));
+                        let svol_arc = Arc::new(rxnu_hal::sync::IrqRwLock::new(svol));
                         if let Ok((fc, sc, dc)) =
                             shell_vfs.mount_streaming_apfs_volume(svol_arc, true)
                         {
@@ -250,13 +250,18 @@ pub(crate) fn boot_interactive_shell(ctx: &HalContext) -> ! {
                                     }
                                     core::hint::spin_loop();
                                 }
-                                *LIVE_E1000E_STATE.lock() = Some((
-                                    Arc::clone(&e1000),
-                                    mac,
-                                    lease.yiaddr,
-                                    gw_mac,
-                                    lease.router_ip,
-                                ));
+                                {
+                                    let mut g = LIVE_E1000E_STATE.write();
+                                    *g = Some((
+                                        Arc::clone(&e1000),
+                                        mac,
+                                        lease.yiaddr,
+                                        gw_mac,
+                                        lease.router_ip,
+                                    ));
+                                    crate::phases_m19_m21::HAS_LIVE_E1000E_STATE
+                                        .store(true, core::sync::atomic::Ordering::Release);
+                                }
                                 register_hw_network_hooks(
                                     Some(kernel_hw_ifconfig_report),
                                     Some(kernel_hw_e1000e_ping),

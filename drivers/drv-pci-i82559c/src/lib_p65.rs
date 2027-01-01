@@ -40,17 +40,31 @@ impl ServiceInstance for PciI82559cController {
 /// `rio-kit` PCIe `Driver<PciBus>` wrapper binding Intel `82559C` PRO/100+ (`8086:1229`).
 pub struct PciI82559cDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciI82559cController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<PciI82559cController>>>,
 }
 
 pub type I82559cPciDriver = PciI82559cDriver;
 
 impl PciI82559cDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
-        Arc::new(Self { vtd, bound_ctrl: IrqSpinLock::new(None) })
+        Arc::new(Self {
+            vtd,
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
+        })
     }
 
-    pub fn controller(&self) -> Option<Arc<PciI82559cController>> { self.bound_ctrl.lock().clone() }
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    pub fn controller(&self) -> Option<Arc<PciI82559cController>> {
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
+    }
 }
 
 impl Driver<PciBus> for PciI82559cDriver {
@@ -60,7 +74,8 @@ impl Driver<PciBus> for PciI82559cDriver {
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciI82559cController::probe_and_init_i82559c(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

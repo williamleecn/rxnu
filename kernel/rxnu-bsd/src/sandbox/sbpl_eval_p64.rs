@@ -149,9 +149,8 @@ pub fn apply_sandbox_state_to_process(proc: &BsdProcess, mut state: SandboxProce
         let local_cp = { proc.sandbox.lock().container_path.clone() };
         state.container_path = local_cp.or_else(|| {
             g.pid_table
-                .lock()
-                .get(&proc.pid)
-                .and_then(|s| s.container_path.clone())
+                .get_cloned(proc.pid)
+                .and_then(|s| s.container_path)
         });
     }
     let is_act = state.active;
@@ -159,9 +158,9 @@ pub fn apply_sandbox_state_to_process(proc: &BsdProcess, mut state: SandboxProce
     proc.set_sandboxed(is_act);
     if is_act {
         g.profiles_applied.fetch_add(1, Ordering::Relaxed);
-        g.pid_table.lock().insert(proc.pid, state);
+        g.pid_table.insert(proc.pid, state);
     } else {
-        g.pid_table.lock().remove(&proc.pid);
+        g.pid_table.remove(proc.pid);
     }
 }
 
@@ -191,9 +190,9 @@ pub fn inherit_sandbox_to_child(parent: &BsdProcess, child: &BsdProcess) {
         cloned.pending_initial_exec = false;
         *child.sandbox.lock() = cloned.clone();
         child.set_sandboxed(true);
-        global_sandbox().pid_table.lock().insert(child.pid, cloned);
+        global_sandbox().pid_table.insert(child.pid, cloned);
     } else {
-        global_sandbox().pid_table.lock().remove(&child.pid);
+        global_sandbox().pid_table.remove(child.pid);
     }
 }
 
@@ -209,7 +208,7 @@ pub fn check_and_transition_on_exec(proc: &BsdProcess, exec_path: &str) -> BsdRe
         sb.pending_initial_exec = false;
         let snapshot = sb.clone();
         drop(sb);
-        tel.pid_table.lock().insert(proc.pid, snapshot);
+        tel.pid_table.insert(proc.pid, snapshot);
         return Ok(());
     }
     let ok = sb.evaluate_canonicalized(SandboxOpKind::ProcessExec, Some(&canon_exec), false);

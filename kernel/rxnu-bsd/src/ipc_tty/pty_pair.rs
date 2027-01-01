@@ -14,10 +14,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
-use rxnu_hal::sync::IrqSpinLock;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqSpinLock, IrqSpinGuard};
 
-struct PtyInner {
+pub(super) struct PtyInner {
     master_to_slave: VecDeque<u8>,
     slave_to_master: VecDeque<u8>,
     canon_line_buf: Vec<u8>,
@@ -43,9 +44,81 @@ pub struct PtyPair {
     handle_id: u64,
     tty_index: u32,
     inner: IrqSpinLock<PtyInner>,
+    master_readable_atomic: AtomicUsize,
+    slave_readable_atomic: AtomicUsize,
+    raw_slave_unread_atomic: AtomicUsize,
+    master_count_atomic: AtomicUsize,
+    slave_count_atomic: AtomicUsize,
+    master_ever_opened_atomic: AtomicBool,
+    slave_ever_opened_atomic: AtomicBool,
+}
+
+pub(super) struct PtyInnerGuard<'a> {
+    pair: &'a PtyPair,
+    guard: IrqSpinGuard<'a, PtyInner>,
+}
+
+impl Deref for PtyInnerGuard<'_> {
+    type Target = PtyInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for PtyInnerGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for PtyInnerGuard<'_> {
+    fn drop(&mut self) {
+        let g = &*self.guard;
+        let raw_s = g.master_to_slave.len();
+        let readable_s = if raw_s == 0
+            && g.pending_eof > 0
+            && !(g.master_ever_opened && g.masters_open == 0)
+        {
+            1
+        } else {
+            raw_s
+        };
+        self.pair
+            .master_readable_atomic
+            .store(g.slave_to_master.len(), Ordering::Release);
+        self.pair
+            .raw_slave_unread_atomic
+            .store(raw_s, Ordering::Release);
+        self.pair
+            .slave_readable_atomic
+            .store(readable_s, Ordering::Release);
+        self.pair
+            .master_count_atomic
+            .store(g.masters_open, Ordering::Release);
+        self.pair
+            .slave_count_atomic
+            .store(g.slaves_open, Ordering::Release);
+        self.pair
+            .master_ever_opened_atomic
+            .store(g.master_ever_opened, Ordering::Release);
+        self.pair
+            .slave_ever_opened_atomic
+            .store(g.slave_ever_opened, Ordering::Release);
+    }
 }
 
 impl PtyPair {
+    #[inline]
+    pub(super) fn lock_inner_mut(&self) -> PtyInnerGuard<'_> {
+        PtyInnerGuard {
+            pair: self,
+            guard: self.inner.lock(),
+        }
+    }
+
     pub fn new() -> Arc<Self> {
         Self::new_with_index(0)
     }
@@ -85,6 +158,13 @@ impl PtyPair {
                 slave_pids: [0; 4],
                 pid_overflow: false,
             }),
+            master_readable_atomic: AtomicUsize::new(0),
+            slave_readable_atomic: AtomicUsize::new(0),
+            raw_slave_unread_atomic: AtomicUsize::new(0),
+            master_count_atomic: AtomicUsize::new(0),
+            slave_count_atomic: AtomicUsize::new(0),
+            master_ever_opened_atomic: AtomicBool::new(false),
+            slave_ever_opened_atomic: AtomicBool::new(false),
         });
         {
             let mut reg = PTY_HANDLE_REGISTRY.lock();
@@ -101,13 +181,14 @@ impl PtyPair {
         self.handle_id
     }
 
+    #[inline]
     pub fn is_unused(&self) -> bool {
-        let g = self.inner.lock();
-        g.masters_open == 0 && g.slaves_open == 0
+        self.master_count_atomic.load(Ordering::Acquire) == 0
+            && self.slave_count_atomic.load(Ordering::Acquire) == 0
     }
 
     pub fn reset_for_reuse(&self) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         g.master_to_slave.clear();
         g.slave_to_master.clear();
         g.canon_line_buf.clear();
@@ -182,7 +263,7 @@ impl PtyPair {
     }
 
     pub fn add_master(&self) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         g.masters_open = g.masters_open.saturating_add(1);
         g.master_ever_opened = true;
     }
@@ -194,7 +275,7 @@ impl PtyPair {
     /// Decrements `masters_open` and returns `Some(fg_pgid)` when the last master closes
     /// and a valid foreground process group (`fg_pgid > 1`) should receive `SIGHUP` + `SIGCONT`.
     pub fn remove_master_hup_pgid(&self) -> Option<u32> {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         let was_open = g.masters_open > 0;
         g.masters_open = g.masters_open.saturating_sub(1);
         if g.masters_open == 0 {
@@ -208,27 +289,29 @@ impl PtyPair {
     }
 
     pub fn add_slave(&self) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         g.slaves_open = g.slaves_open.saturating_add(1);
         g.slave_ever_opened = true;
     }
 
     pub fn remove_slave(&self) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         g.slaves_open = g.slaves_open.saturating_sub(1);
         if g.slaves_open == 0 {
             g.slave_pids = [0; 4];
         }
     }
 
+    #[inline]
     pub fn is_slave_closed_eof(&self) -> bool {
-        let g = self.inner.lock();
-        g.slave_ever_opened && g.slaves_open == 0
+        self.slave_ever_opened_atomic.load(Ordering::Acquire)
+            && self.slave_count_atomic.load(Ordering::Acquire) == 0
     }
 
+    #[inline]
     pub fn is_master_closed_eof(&self) -> bool {
-        let g = self.inner.lock();
-        g.master_ever_opened && g.masters_open == 0
+        self.master_ever_opened_atomic.load(Ordering::Acquire)
+            && self.master_count_atomic.load(Ordering::Acquire) == 0
     }
 
     #[inline]
@@ -250,7 +333,7 @@ impl PtyPair {
     }
 
     pub fn write_master_with_signals(&self, src: &[u8]) -> BsdResult<(usize, Vec<(u32, u32)>)> {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         let mut generated_sigs = Vec::new();
         let icrnl = (g.termios.c_iflag & ICRNL) != 0;
         let onlcr = (g.termios.c_oflag & OPOST) != 0 && (g.termios.c_oflag & ONLCR) != 0;

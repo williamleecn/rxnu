@@ -11,7 +11,8 @@
 #[path = "pci_virtio_9p_ext.rs"]
 mod pci_virtio_9p_ext;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_virtio_9p_consts::*;
@@ -51,8 +52,9 @@ impl Virtio9pHwHooks {
     }
 }
 
-static GLOBAL_PCI_VIRTIO_9P_HW_HOOKS: IrqSpinLock<Virtio9pHwHooks> =
-    IrqSpinLock::new(Virtio9pHwHooks::empty());
+static HAS_PCI_VIRTIO_9P_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_VIRTIO_9P_HW_HOOKS: IrqRwLock<Virtio9pHwHooks> =
+    IrqRwLock::new(Virtio9pHwHooks::empty());
 
 /// Global static `/dev/v9p0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_VIRTIO_9P: PciVirtio9pSubsystem = PciVirtio9pSubsystem::new();
@@ -63,13 +65,16 @@ pub fn register_pci_virtio_9p_hw_hooks(
     info_fn: Option<Virtio9pHwInfoFn>,
     probe_fn: Option<Virtio9pHwRpcProbeFn>,
 ) {
-    *GLOBAL_PCI_VIRTIO_9P_HW_HOOKS.lock() = Virtio9pHwHooks { info_fn, probe_fn };
+    let hooks = Virtio9pHwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_VIRTIO_9P_HW_HOOKS.write() = hooks;
+    HAS_PCI_VIRTIO_9P_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `virtio-9p-pci` (`1af4:1049`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_virtio_9p() -> bool {
-    GLOBAL_PCI_VIRTIO_9P_HW_HOOKS.lock().is_present()
+    HAS_PCI_VIRTIO_9P_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciVirtio9pMeta {
@@ -133,13 +138,13 @@ impl PciVirtio9pMeta {
     }
 }
 
-/// Kernel-wide `/dev/v9p0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/v9p0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live VirtIO 1.2 `9P2000.L` (`1af4:1049`) secondary PCIe bus `08:00.0` Modern
 /// `BAR4` MMIO & Split Virtqueue `0` RPC probe bridge hooks, deterministic host fallback, and
 /// lock-free `SeqLock<PciVirtio9pBsdTelemetrySnapshot>` telemetry.
 pub struct PciVirtio9pSubsystem {
     telemetry_seqlock: SeqLock<PciVirtio9pBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciVirtio9pMeta>,
+    meta: IrqRwLock<PciVirtio9pMeta>,
 }
 
 impl Default for PciVirtio9pSubsystem {
@@ -156,7 +161,7 @@ impl PciVirtio9pSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciVirtio9pBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciVirtio9pMeta::new()),
+            meta: IrqRwLock::new(PciVirtio9pMeta::new()),
         }
     }
 
@@ -177,7 +182,7 @@ impl PciVirtio9pSubsystem {
     ) {
         let hw_hook_present = has_hw_pci_virtio_9p();
         let (clean_tag, clean_len) = sanitize_virtio_9p_mount_tag(mount_tag, tag_len);
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = present;
         m.snap.pci_bus = if pci_bus == 0 {
             VIRTIO_9P_DEFAULT_BUS
@@ -213,13 +218,13 @@ impl PciVirtio9pSubsystem {
     /// Returns `true` when PCI `virtio-9p-pci` (`1af4:1049`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_virtio_9p()
+        self.meta.read().hw_attached || has_hw_pci_virtio_9p()
     }
 
     /// Returns cumulative completed `9P2000.L` Virtqueue RPCs tracked by `/dev/v9p0`.
     #[inline]
     pub fn completed_rpcs(&self) -> u32 {
-        self.meta.lock().completed_rpcs
+        self.meta.read().completed_rpcs
     }
 
     /// Returns cumulative `suser` (`euid != 0`) `Eperm` rejections on `V9P_IOC_RPC_PROBE`.
@@ -238,11 +243,15 @@ impl PciVirtio9pSubsystem {
     /// via `Virtio9pHwInfoFn` when registered, increments `info_queries` in `SeqLock`, and returns
     /// `Virtio9pInfoWire`.
     pub fn query_device_info_raw(&self) -> Virtio9pInfoWire {
-        let hooks = *GLOBAL_PCI_VIRTIO_9P_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VIRTIO_9P_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VIRTIO_9P_HW_HOOKS.read()
+        } else {
+            Virtio9pHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, mount_tag, tag_len, negotiated_msize, bar4_len_bytes, dma_iova_base)) =
             hw_info
         {
@@ -304,7 +313,7 @@ impl PciVirtio9pSubsystem {
     ) -> BsdResult<(u32, u32, u64)> {
         if caller_euid != 0 {
             let hw_present = has_hw_pci_virtio_9p();
-            let mut m = self.meta.lock();
+            let mut m = self.meta.write();
             m.snap.perm_denials = m.snap.perm_denials.saturating_add(1);
             let snap = m.sync_snapshot(hw_present);
             self.telemetry_seqlock.write(snap);
@@ -317,13 +326,17 @@ impl PciVirtio9pSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_VIRTIO_9P_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VIRTIO_9P_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VIRTIO_9P_HW_HOOKS.read()
+        } else {
+            Virtio9pHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_res = hooks
             .probe_fn
             .and_then(|f| f(op, requested_msize, probe_cookie));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let (out_negotiated_msize, out_completed_rpcs, out_reply_digest64) = match hw_res {
             Some((neg_msize, completed, digest)) => {
                 let effective_msize = if neg_msize == 0 {
@@ -361,7 +374,7 @@ impl PciVirtio9pSubsystem {
     /// recorded by the most recent `/dev/v9p0` RPC probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u32, u32, u64, u32, u32, u64) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_op,

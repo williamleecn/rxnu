@@ -18,22 +18,32 @@ use rxnu_bsd::pci_ehci::register_pci_ehci_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_EHCI_STATE: IrqSpinLock<Option<Arc<PciEhciController>>> = IrqSpinLock::new(None);
+static HAS_PROD_EHCI_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_EHCI_STATE: IrqRwLock<Option<Arc<PciEhciController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_ehci_state() -> Option<Arc<PciEhciController>> {
+    if !HAS_PROD_EHCI_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_EHCI_STATE.read().clone()
+}
 
 fn prod_ehci_uframe() -> Option<u16> {
-    let ctrl = PROD_EHCI_STATE.lock().clone()?;
+    let ctrl = get_prod_ehci_state()?;
     ctrl.sample_microframe_index().ok()
 }
 
 fn prod_ehci_port_status(port_idx: u8) -> Option<u32> {
-    let ctrl = PROD_EHCI_STATE.lock().clone()?;
+    let ctrl = get_prod_ehci_state()?;
     ctrl.read_port_status(port_idx).ok()
 }
 
 fn prod_ehci_get_dev_desc(port_idx: u8) -> Option<[u8; 18]> {
-    let ctrl = PROD_EHCI_STATE.lock().clone()?;
+    let ctrl = get_prod_ehci_state()?;
     ctrl.run_async_get_device_desc(port_idx).ok()
 }
 
@@ -51,7 +61,11 @@ pub(crate) fn init_pci_ehci_subsystem(
             let hci_ver = ctrl.hci_version();
             let ports = ctrl.num_ports();
             let connected = ctrl.connected_ports_mask();
-            *PROD_EHCI_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_EHCI_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_EHCI_STATE.store(true, Ordering::Release);
+            }
             register_pci_ehci_hw_hooks(
                 Some(prod_ehci_uframe),
                 Some(prod_ehci_port_status),

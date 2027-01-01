@@ -18,27 +18,37 @@ use rxnu_bsd::pci_edu::register_pci_edu_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_EDU_STATE: IrqSpinLock<Option<Arc<PciEduController>>> = IrqSpinLock::new(None);
+static HAS_PROD_EDU_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_EDU_STATE: IrqRwLock<Option<Arc<PciEduController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_edu_state() -> Option<Arc<PciEduController>> {
+    if !HAS_PROD_EDU_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_EDU_STATE.read().clone()
+}
 
 fn prod_edu_liveness(input: u32) -> Option<u32> {
-    let ctrl = PROD_EDU_STATE.lock().clone()?;
+    let ctrl = get_prod_edu_state()?;
     ctrl.check_liveness(input).ok()
 }
 
 fn prod_edu_factorial(n: u32) -> Option<u32> {
-    let ctrl = PROD_EDU_STATE.lock().clone()?;
+    let ctrl = get_prod_edu_state()?;
     ctrl.compute_factorial(n).ok()
 }
 
 fn prod_edu_dma_read(offset: usize, dst: &mut [u8]) -> Option<usize> {
-    let ctrl = PROD_EDU_STATE.lock().clone()?;
+    let ctrl = get_prod_edu_state()?;
     ctrl.dma_read_sram(offset, dst).ok()
 }
 
 fn prod_edu_dma_write(offset: usize, src: &[u8]) -> Option<usize> {
-    let ctrl = PROD_EDU_STATE.lock().clone()?;
+    let ctrl = get_prod_edu_state()?;
     ctrl.dma_write_sram(offset, src).ok()
 }
 
@@ -55,7 +65,11 @@ pub(crate) fn init_pci_edu_subsystem(
             let fsts = vtd.fault_status().unwrap_or(0);
             let hw_ident = ctrl.hw_ident();
             let liveness_ok = ctrl.is_liveness_ok();
-            *PROD_EDU_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_EDU_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_EDU_STATE.store(true, Ordering::Release);
+            }
             register_pci_edu_hw_hooks(
                 Some(prod_edu_liveness),
                 Some(prod_edu_factorial),

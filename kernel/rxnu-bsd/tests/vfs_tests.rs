@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use rxnu_apfs::ApfsStreamingVolume;
 use rxnu_bsd::errno::Errno;
 use rxnu_bsd::vfs::*;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 use rxnu_apfs::ApfsImageBuilder;
 use rxnu_storage::{
@@ -32,7 +32,7 @@ fn test_vfs_symlinks_eloop_streaming_apfs_overlay_and_dev_urandom() {
         gpt.partitions[0].last_lba,
     )
     .unwrap();
-    let sv = Arc::new(IrqSpinLock::new(
+    let sv = Arc::new(IrqRwLock::new(
         ApfsStreamingVolume::open_streaming(part).unwrap(),
     ));
 

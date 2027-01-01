@@ -56,7 +56,7 @@ impl IoFramebufferUserClient {
             _ => return Err(KernReturn::IoBadArgument),
         };
         let hw = self.core.backend.supports_hw_cursor();
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.cursor_version = ver_low as i32;
         st.cursor_frames_count = frames;
         st.loaded_backend_frame = None;
@@ -96,7 +96,7 @@ impl IoFramebufferUserClient {
             miny: 0,
             maxy: desc.height as i16,
         };
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.bounds = new_bounds;
         if let Some(ref mut buf) = st.shmem {
             StdFbShmemLayout::set_screen_bounds(buf, new_bounds);
@@ -119,7 +119,7 @@ impl IoFramebufferUserClient {
         } else {
             None
         };
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.bounds = primary;
         st.secondary_bounds = secondary;
         if let Some(ref mut buf) = st.shmem {
@@ -152,7 +152,7 @@ impl IoFramebufferUserClient {
     fn sync_cursor_frame_from_shmem(&self, frame: u32, force: bool) -> Result<(), KernReturn> {
         let hw = self.core.backend.supports_hw_cursor();
         let maybe_img = {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             let frame_idx = frame as usize;
             if frame_idx >= st.cursor_frames_count {
                 return Err(KernReturn::IoBadArgument);
@@ -242,7 +242,7 @@ impl IoFramebufferUserClient {
         let frame = args.scalars_in[1] as u32;
         let hw = self.core.backend.supports_hw_cursor();
         {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             st.explicit_new_cursor_called = true;
             let bit = 1u32.checked_shl(frame).unwrap_or(0);
             st.cursor_image_synced_mask &= !bit;
@@ -252,7 +252,7 @@ impl IoFramebufferUserClient {
         }
         self.sync_cursor_frame_from_shmem(frame, true)?;
 
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.active_cursor_frame = frame;
         if let Some(ref mut buf) = st.shmem {
             StdFbShmemLayout::set_frame(buf, frame as i32);
@@ -268,7 +268,7 @@ impl IoFramebufferUserClient {
         let visible = args.scalars_in[0] != 0;
         let hw = self.core.backend.supports_hw_cursor();
         let (x, y, frame, explicit_new) = {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             st.cursor_visible = visible;
             if st.cursor_x == 0 && st.cursor_y == 0 {
                 if let Some(ref buf) = st.shmem {
@@ -309,7 +309,7 @@ impl IoFramebufferUserClient {
         let frame = args.scalars_in.get(2).copied().unwrap_or(0) as u32;
         let hw = self.core.backend.supports_hw_cursor();
         let (visible, explicit_new, need_sync) = {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             if (frame as usize) >= st.cursor_frames_count {
                 return Err(KernReturn::IoBadArgument);
             }

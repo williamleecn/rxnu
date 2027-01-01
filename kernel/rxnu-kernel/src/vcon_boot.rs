@@ -14,26 +14,34 @@ use rxnu_bsd::vconsole::register_hw_vconsole_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VCON_STATE: IrqSpinLock<Option<Arc<VirtioConsoleController>>> = IrqSpinLock::new(None);
+static HAS_PROD_VCON_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VCON_STATE: IrqRwLock<Option<Arc<VirtioConsoleController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_vcon_state() -> Option<Arc<VirtioConsoleController>> {
+    if !HAS_PROD_VCON_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VCON_STATE.read().clone()
+}
 
 fn prod_hw_vcon_tx(data: &[u8]) -> bool {
-    let Some(ctrl) = PROD_VCON_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_vcon_state() else {
         return false;
     };
     ctrl.write_port0(data).is_ok()
 }
 
 fn prod_hw_vcon_rx() -> Option<Vec<u8>> {
-    let ctrl = PROD_VCON_STATE.lock().clone()?;
+    let ctrl = get_prod_vcon_state()?;
     ctrl.poll_read_port0()
 }
 
 fn prod_hw_vcon_dims() -> (u16, u16) {
-    PROD_VCON_STATE
-        .lock()
-        .as_ref()
+    get_prod_vcon_state().as_ref()
         .map(|c| c.cols_rows())
         .unwrap_or((DEFAULT_CONSOLE_COLS, DEFAULT_CONSOLE_ROWS))
 }
@@ -49,7 +57,11 @@ pub(crate) fn init_virtio_console_subsystem(
         if let Some(ctrl) = vcon_drv.controller() {
             let (cols, rows) = ctrl.cols_rows();
             let max_ports = ctrl.max_ports();
-            *PROD_VCON_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VCON_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VCON_STATE.store(true, Ordering::Release);
+            }
             register_hw_vconsole_hooks(
                 Some(prod_hw_vcon_tx),
                 Some(prod_hw_vcon_rx),

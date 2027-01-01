@@ -66,10 +66,14 @@ pub(crate) fn run_m13_verification_suite(
 
     let m13_router = XnuSyscallRouter::new(Arc::clone(mig_server));
     m13_router.push_active_process(Arc::clone(&rxsh_proc));
-    *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+    {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        *g = Some(ActiveBsdProcessSession {
         router: Arc::clone(&m13_router),
         stats: SyscallStats::default(),
     });
+        crate::HAS_ACTIVE_BSD_SESSION.store(true, core::sync::atomic::Ordering::Release);
+    }
     register_syscall_handler(m4_bsd_process_syscall_dispatcher);
     register_page_fault_handler(Some(m4_bsd_process_page_fault_dispatcher));
 
@@ -85,7 +89,12 @@ pub(crate) fn run_m13_verification_suite(
     register_page_fault_handler(None);
     let _ = m13_router.pop_active_process();
     rxsh_proc.fds.lock().close_all();
-    let sess = ACTIVE_BSD_SESSION.lock().take().unwrap();
+    let sess = {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        let taken = g.take();
+        crate::HAS_ACTIVE_BSD_SESSION.store(false, core::sync::atomic::Ordering::Release);
+        taken
+    }.unwrap();
     assert_eq!(exit_rc, 0, "/bin/rxsh -c posix-suite must exit 0 (got {})", exit_rc);
     assert_eq!(sess.stats.spawned_children, 1, "fork() must clone 1 child process");
     kprintln!(

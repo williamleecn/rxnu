@@ -17,9 +17,19 @@ use rxnu_bsd::vfs::RamFs;
 use rxnu_bsd::vscsi::register_hw_vscsi_hook;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VSCSI_STATE: IrqSpinLock<Option<Arc<VirtioScsiController>>> = IrqSpinLock::new(None);
+static HAS_PROD_VSCSI_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VSCSI_STATE: IrqRwLock<Option<Arc<VirtioScsiController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_vscsi_state() -> Option<Arc<VirtioScsiController>> {
+    if !HAS_PROD_VSCSI_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VSCSI_STATE.read().clone()
+}
 
 fn prod_hw_vscsi_exec(
     target: u8,
@@ -28,7 +38,7 @@ fn prod_hw_vscsi_exec(
     data_out: &[u8],
     max_data_in: usize,
 ) -> Option<(u8, u8, [u8; 16], Vec<u8>)> {
-    let ctrl = PROD_VSCSI_STATE.lock().clone()?;
+    let ctrl = get_prod_vscsi_state()?;
     let (resp, data_in) = ctrl
         .execute_cdb(target, lun, cdb, data_out, max_data_in)
         .ok()?;
@@ -47,7 +57,11 @@ pub(crate) fn init_virtio_scsi_subsystem(
     if pci_mgr.register_driver(vscsi_drv.clone()) > 0 {
         if let Some(ctrl) = vscsi_drv.controller() {
             let (max_target, max_lun) = ctrl.max_target_lun();
-            *PROD_VSCSI_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VSCSI_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VSCSI_STATE.store(true, Ordering::Release);
+            }
             register_hw_vscsi_hook(Some(prod_hw_vscsi_exec));
             root_vfs
                 .vscsi

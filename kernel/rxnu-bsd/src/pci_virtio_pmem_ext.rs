@@ -233,7 +233,7 @@ impl PciVirtioPmemSubsystem {
     /// `SeqLock` updates.
     pub fn reset_for_test(&self) {
         let hw_present = has_hw_pci_virtio_pmem();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         *m = PciVirtioPmemMeta::new();
         let snap = m.sync_snapshot(hw_present);
         self.telemetry_seqlock.write(snap);

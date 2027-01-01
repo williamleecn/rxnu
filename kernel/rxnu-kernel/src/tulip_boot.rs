@@ -20,22 +20,32 @@ use rxnu_bsd::pci_tulip::register_pci_tulip_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_TULIP_STATE: IrqSpinLock<Option<Arc<PciTulipController>>> = IrqSpinLock::new(None);
+static HAS_PROD_TULIP_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_TULIP_STATE: IrqRwLock<Option<Arc<PciTulipController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_tulip_state() -> Option<Arc<PciTulipController>> {
+    if !HAS_PROD_TULIP_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_TULIP_STATE.read().clone()
+}
 
 fn prod_tulip_mac() -> Option<[u8; 6]> {
-    let ctrl = PROD_TULIP_STATE.lock().clone()?;
+    let ctrl = get_prod_tulip_state()?;
     Some(ctrl.mac_address())
 }
 
 fn prod_tulip_link_speed() -> Option<(bool, u32)> {
-    let ctrl = PROD_TULIP_STATE.lock().clone()?;
+    let ctrl = get_prod_tulip_state()?;
     Some((ctrl.is_link_up(), ctrl.link_speed_mbps()))
 }
 
 fn prod_tulip_tx_probe(frame: &[u8]) -> Option<usize> {
-    let ctrl = PROD_TULIP_STATE.lock().clone()?;
+    let ctrl = get_prod_tulip_state()?;
     ctrl.transmit_probe_frame(frame).ok()
 }
 
@@ -54,7 +64,11 @@ pub(crate) fn init_pci_tulip_subsystem(
             let mac = ctrl.mac_address();
             let link_up = ctrl.is_link_up();
             let speed_mbps = ctrl.link_speed_mbps();
-            *PROD_TULIP_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_TULIP_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_TULIP_STATE.store(true, Ordering::Release);
+            }
             register_pci_tulip_hw_hooks(
                 Some(prod_tulip_mac),
                 Some(prod_tulip_link_speed),

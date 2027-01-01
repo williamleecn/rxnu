@@ -16,16 +16,26 @@ use rxnu_bsd::vfs::{
 };
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice};
 
-static PROD_VBLK_STATE: IrqSpinLock<Option<Arc<VirtioBlkDevice>>> = IrqSpinLock::new(None);
+static HAS_PROD_VBLK_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VBLK_STATE: IrqRwLock<Option<Arc<VirtioBlkDevice>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_vblk_state() -> Option<Arc<VirtioBlkDevice>> {
+    if !HAS_PROD_VBLK_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VBLK_STATE.read().clone()
+}
 
 fn prod_nvram_vblk_persist_hook(block: &[u8]) -> bool {
     if block.len() != RXNV_DISK_BYTES {
         return false;
     }
-    let opt = PROD_VBLK_STATE.lock().clone();
+    let opt = get_prod_vblk_state();
     let Some(ctrl) = opt else {
         return false;
     };
@@ -36,7 +46,7 @@ fn prod_nvram_vblk_persist_hook(block: &[u8]) -> bool {
 }
 
 fn prod_hw_vblk_summary_hook() -> String {
-    let opt = PROD_VBLK_STATE.lock().clone();
+    let opt = get_prod_vblk_state();
     let Some(ctrl) = opt else {
         return String::from("online=0 vtd_domain=0");
     };
@@ -115,7 +125,11 @@ pub(crate) fn init_virtio_blk_storage_subsystem(
                     let _ = import_persisted_nvram_image(&nv_buf);
                 }
             }
-            *PROD_VBLK_STATE.lock() = Some(ctrl);
+            {
+                let mut g = PROD_VBLK_STATE.write();
+                *g = Some(ctrl);
+                HAS_PROD_VBLK_STATE.store(true, Ordering::Release);
+            }
             register_nvram_persist_hook(Some(prod_nvram_vblk_persist_hook));
         }
     }

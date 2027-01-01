@@ -109,7 +109,7 @@ pub fn set_kernel_nvram_data(key: &str, data: &[u8]) {
 /// Reads raw byte payload of an NVRAM variable from `IODTNVRAM` (`/options`), normalizing `<GUID>:<name>`.
 pub fn get_kernel_nvram_data(key: &str) -> Option<Vec<u8>> {
     let norm = normalize_nvram_key(key);
-    with_nvram_state(|st| match st.vars.get(&norm) {
+    with_nvram_state_read(|st| match st.vars.get(&norm) {
         Some(OsValue::Data(d)) => Some(d.clone()),
         Some(OsValue::Str(s)) | Some(OsValue::Symbol(s)) => Some(s.as_bytes().to_vec()),
         Some(OsValue::Bool(b)) => Some(alloc::vec![u8::from(*b)]),
@@ -126,13 +126,13 @@ pub fn get_kernel_nvram_data(key: &str) -> Option<Vec<u8>> {
 /// Reads a little-endian 32-bit unsigned integer NVRAM variable (`csr-active-config`, `FirmwareFeatures`, etc.).
 pub fn get_kernel_nvram_u32_le(key: &str) -> Option<u32> {
     let norm = normalize_nvram_key(key);
-    with_nvram_state(|st| st.vars.get(&norm).and_then(decode_osvalue_u32_le))
+    with_nvram_state_read(|st| st.vars.get(&norm).and_then(decode_osvalue_u32_le))
 }
 
 /// Reads a string/data NVRAM variable (`boot-args`, `efi-boot-device`, etc.) from `IODTNVRAM` (`/options`).
 pub fn get_kernel_nvram_string(key: &str) -> Option<String> {
     let norm = normalize_nvram_key(key);
-    with_nvram_state(|st| match st.vars.get(&norm) {
+    with_nvram_state_read(|st| match st.vars.get(&norm) {
         Some(OsValue::Str(s)) | Some(OsValue::Symbol(s)) => Some(s.clone()),
         Some(OsValue::Data(d)) => {
             let trimmed = d.split(|&b| b == 0).next().unwrap_or(d);
@@ -176,7 +176,7 @@ pub fn import_persisted_nvram_image(raw: &[u8]) -> Result<usize, &'static str> {
 
 /// Formats `sysctl kern.nvram_summary` (`[1, 142]`).
 pub fn nvram_telemetry_summary() -> String {
-    let var_cnt = with_nvram_state(|st| st.vars.len());
+    let var_cnt = with_nvram_state_read(|st| st.vars.len());
     format!(
         "vars={} uefi_imported={} disk_imported={} reads={} writes={} deletes={} syncs={} denials={} flushes={} crc32=0x{:08x}",
         var_cnt,

@@ -21,7 +21,8 @@ use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
 use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 

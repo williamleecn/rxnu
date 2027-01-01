@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rio_kit::{IoRegistry, RegistryEntry};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::OsValue;
 
@@ -210,7 +210,7 @@ pub(crate) struct FbCore {
     pub(crate) open_clients: AtomicU32,
     pub(crate) ws_started: AtomicBool,
     pub(crate) window_server_published: AtomicBool,
-    pub(crate) state: IrqSpinLock<FbState>,
+    pub(crate) state: IrqRwLock<FbState>,
 }
 
 impl FbCore {

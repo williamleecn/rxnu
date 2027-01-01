@@ -22,13 +22,22 @@ use rxnu_bsd::pci_mptsas::register_pci_mptsas_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_MPTSAS_STATE: IrqSpinLock<Option<Arc<PciMptsasController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_MPTSAS_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_MPTSAS_STATE: IrqRwLock<Option<Arc<PciMptsasController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_mptsas_state() -> Option<Arc<PciMptsasController>> {
+    if !HAS_PROD_MPTSAS_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_MPTSAS_STATE.read().clone()
+}
 
 fn prod_mptsas_info() -> Option<(u8, u64, u64, u64, u64)> {
-    let ctrl = PROD_MPTSAS_STATE.lock().clone()?;
+    let ctrl = get_prod_mptsas_state()?;
     let (pci_bus, sas_address, bar1_len_bytes, target0_blocks, iova) = ctrl.controller_info();
     Some((
         pci_bus,
@@ -40,7 +49,7 @@ fn prod_mptsas_info() -> Option<(u8, u64, u64, u64, u64)> {
 }
 
 fn prod_mptsas_dma_probe(op: u32, target_id: u32, probe_tag: u64) -> Option<(u32, u32, u64)> {
-    let ctrl = PROD_MPTSAS_STATE.lock().clone()?;
+    let ctrl = get_prod_mptsas_state()?;
     ctrl.submit_dma_probe(op, target_id, probe_tag).ok()
 }
 
@@ -58,7 +67,11 @@ pub(crate) fn init_pci_mptsas_subsystem(
             let bdf = ctrl.bdf();
             let (pci_bus, sas_address, bar1_len_bytes, target0_blocks, iova) = ctrl.controller_info();
             let effective_bus = if bdf.bus != 0 { bdf.bus } else { pci_bus };
-            *PROD_MPTSAS_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_MPTSAS_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_MPTSAS_STATE.store(true, Ordering::Release);
+            }
             register_pci_mptsas_hw_hooks(
                 Some(prod_mptsas_info),
                 Some(prod_mptsas_dma_probe),

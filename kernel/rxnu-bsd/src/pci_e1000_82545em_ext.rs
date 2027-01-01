@@ -241,7 +241,7 @@ impl PciE100082545emSubsystem {
     /// to initial defaults while preserving monotonic even-parity `SeqLock` updates.
     pub fn reset_for_test(&self) {
         let hw_present = has_hw_pci_e1000_82545em();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         *m = PciE100082545emMeta::new();
         let snap = m.sync_snapshot(hw_present);
         self.telemetry_seqlock.write(snap);

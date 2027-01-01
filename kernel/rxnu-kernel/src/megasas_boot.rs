@@ -21,17 +21,27 @@ use rxnu_bsd::pci_megasas::{register_pci_megasas_hw_hooks, MFI_STAT_OK};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_MEGASAS_STATE: IrqSpinLock<Option<Arc<PciMegasasController>>> = IrqSpinLock::new(None);
+static HAS_PROD_MEGASAS_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_MEGASAS_STATE: IrqRwLock<Option<Arc<PciMegasasController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_megasas_state() -> Option<Arc<PciMegasasController>> {
+    if !HAS_PROD_MEGASAS_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_MEGASAS_STATE.read().clone()
+}
 
 fn prod_megasas_info() -> Option<(u32, u16, u8)> {
-    let ctrl = PROD_MEGASAS_STATE.lock().clone()?;
+    let ctrl = get_prod_megasas_state()?;
     Some((ctrl.fw_state_raw(), ctrl.max_fw_cmds(), ctrl.max_sge()))
 }
 
 fn prod_megasas_dcmd(opcode: u32) -> Option<u32> {
-    let ctrl = PROD_MEGASAS_STATE.lock().clone()?;
+    let ctrl = get_prod_megasas_state()?;
     ctrl.submit_dcmd_probe(opcode).ok().map(|_| MFI_STAT_OK)
 }
 
@@ -49,7 +59,11 @@ pub(crate) fn init_pci_megasas_subsystem(
             let fw_state = ctrl.fw_state_raw();
             let max_cmds = ctrl.max_fw_cmds();
             let max_sge = ctrl.max_sge();
-            *PROD_MEGASAS_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_MEGASAS_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_MEGASAS_STATE.store(true, Ordering::Release);
+            }
             register_pci_megasas_hw_hooks(Some(prod_megasas_info), Some(prod_megasas_dcmd));
             root_vfs.phase31.pci_megasas.attach_pci_presence(
                 true,

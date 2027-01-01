@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use rio_kit::{IoRegistry, RegistryEntry, ServiceInstance, TaskCredentials, UserClient};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -30,7 +30,7 @@ use crate::wire::IoGBounds;
 pub(crate) struct HidCore {
     self_entry: IrqRwLock<Weak<RegistryEntry>>,
     next_client_id: AtomicU64,
-    state: IrqSpinLock<HidState>,
+    state: IrqRwLock<HidState>,
 }
 
 impl HidCore {
@@ -50,7 +50,7 @@ impl IoHidSystemService {
             core: Arc::new(HidCore {
                 self_entry: IrqRwLock::new(Weak::new()),
                 next_client_id: AtomicU64::new(1),
-                state: IrqSpinLock::new(HidState::new()),
+                state: IrqRwLock::new(HidState::new()),
             }),
         })
     }
@@ -64,7 +64,7 @@ impl IoHidSystemService {
     }
 
     pub fn set_cursor_bounds(&self, bounds: IoGBounds) {
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.adopt_ring3_head();
         st.apply_bounds(bounds);
         st.clamp_cursor();
@@ -72,35 +72,35 @@ impl IoHidSystemService {
     }
 
     pub fn cursor_bounds(&self) -> IoGBounds {
-        self.core.state.lock().bounds
+        self.core.state.read().bounds
     }
 
     pub fn set_abs_range(&self, max_x: i32, max_y: i32) {
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.abs_max_x = max_x.max(1);
         st.abs_max_y = max_y.max(1);
     }
 
     pub fn snapshot_ev_globals_bytes(&self) -> Vec<u8> {
-        self.core.state.lock().ev_globals.snapshot_vec()
+        self.core.state.read().ev_globals.snapshot_vec()
     }
 
     pub fn read_ring_event(&self, index: usize) -> Option<NxEventRecord> {
         if index >= EV_GLOBALS_RING_CAPACITY {
             return None;
         }
-        let st = self.core.state.lock();
+        let st = self.core.state.read();
         let off = EV_GLOBALS_HEADER_SIZE + index * NX_EQ_ELEMENT_SIZE;
         let raw = st.ev_globals.read_bytes_vec(off, NX_EQ_ELEMENT_SIZE)?;
         NxEventRecord::decode(&raw)
     }
 
     pub fn pop_event(&self) -> Option<NxEventRecord> {
-        self.core.state.lock().pop_nx_event()
+        self.core.state.write().pop_nx_event()
     }
 
     pub fn event_counts(&self) -> (u32, u32, u64) {
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.adopt_ring3_head();
         (st.head, st.tail, st.total_enqueued)
     }
@@ -116,7 +116,7 @@ impl ServiceInstance for IoHidSystemService {
     }
 
     fn export_properties(&self, out: &mut PropMap) {
-        let st = self.core.state.lock();
+        let st = self.core.state.read();
         out.insert("IOName", OsValue::string("IOHIDSystem"));
         out.insert(
             "IOUserClientClass",
@@ -144,7 +144,7 @@ impl ServiceInstance for IoHidSystemService {
         let OsValue::Dict(entries) = props else {
             return Err(KernReturn::IoBadArgument);
         };
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         for (k, v) in entries {
             st.set_param(k.clone(), v.clone());
         }

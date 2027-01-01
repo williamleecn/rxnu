@@ -60,7 +60,7 @@ impl ServiceInstance for IoSurfaceSharedRootService {
             last_surface_id: AtomicU32::new(0),
             has_notify_port: AtomicBool::new(false),
             notify_port: IrqRwLock::new(None),
-            hot_cache: IrqSpinLock::new(([(0, None), (0, None), (0, None), (0, None)], 0)),
+            hot_cache: IrqRwLock::new(([(0, None), (0, None), (0, None), (0, None)], 0)),
         }))
     }
 }
@@ -73,7 +73,7 @@ pub struct IoSurfaceSharedUserClient {
     last_surface_id: AtomicU32,
     has_notify_port: AtomicBool,
     notify_port: IrqRwLock<Option<(Arc<IpcPort>, u64)>>,
-    hot_cache: IrqSpinLock<([ClientSurfaceCacheSlot; 4], usize)>,
+    hot_cache: IrqRwLock<([ClientSurfaceCacheSlot; 4], usize)>,
 }
 
 impl IoSurfaceSharedUserClient {
@@ -86,7 +86,7 @@ impl IoSurfaceSharedUserClient {
     }
     fn cache_put(&self, surf: &Arc<SharedIoSurfaceBacking>) {
         let sid = surf.surface_id;
-        let mut g = self.hot_cache.lock();
+        let mut g = self.hot_cache.write();
         for slot in &mut g.0 {
             if slot.0 == sid { slot.1 = Some(Arc::clone(surf)); return; }
         }
@@ -96,24 +96,38 @@ impl IoSurfaceSharedUserClient {
     }
     pub fn release_port_token(&self, token: u64) {
         self.registry.release_port_token(token);
-        for slot in &mut self.hot_cache.lock().0 {
+        for slot in &mut self.hot_cache.write().0 {
             if slot.1.as_ref().is_some_and(|s| !s.is_alive()) { *slot = (0, None); }
         }
     }
     fn cache_invalidate(&self, sid: u32) {
-        let mut g = self.hot_cache.lock();
+        let mut g = self.hot_cache.write();
         for slot in &mut g.0 { if slot.0 == sid { *slot = (0, None); } }
     }
     fn get_surface_cached(&self, sid: u32) -> Option<Arc<SharedIoSurfaceBacking>> {
         if sid == 0 { return None; }
+        let mut has_stale = false;
         {
-            let mut g = self.hot_cache.lock();
+            let g = self.hot_cache.read();
             for idx in 0..4 {
                 if g.0[idx].0 == sid {
                     if let Some(ref arc) = g.0[idx].1 {
-                        if arc.is_alive() { let hit = Arc::clone(arc); g.1 = (idx + 1) & 3; return Some(hit); }
+                        if arc.is_alive() {
+                            return Some(Arc::clone(arc));
+                        }
                     }
-                    g.0[idx] = (0, None);
+                    has_stale = true;
+                    break;
+                }
+            }
+        }
+        if has_stale {
+            let mut g = self.hot_cache.write();
+            for idx in 0..4 {
+                if g.0[idx].0 == sid {
+                    if g.0[idx].1.as_ref().is_none_or(|a| !a.is_alive()) {
+                        g.0[idx] = (0, None);
+                    }
                     break;
                 }
             }
@@ -495,7 +509,7 @@ impl UserClient for IoSurfaceSharedUserClient {
     fn client_close(&self) {
         self.has_notify_port.store(false, Ordering::Release);
         *self.notify_port.write() = None;
-        *self.hot_cache.lock() = ([(0, None), (0, None), (0, None), (0, None)], 0);
+        *self.hot_cache.write() = ([(0, None), (0, None), (0, None), (0, None)], 0);
         let _ = self.registry.detach_process(self.owner_pid);
     }
 

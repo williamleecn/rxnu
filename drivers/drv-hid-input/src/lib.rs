@@ -116,6 +116,12 @@ impl VirtioHidDevice {
         self.poll_hardware_events_locked(hw)
     }
 
+    /// Non-blocking alias for `try_poll_hardware_events` using `self.hw.try_lock()`.
+    #[inline]
+    pub fn try_poll_events(&self) -> usize {
+        self.try_poll_hardware_events()
+    }
+
     fn poll_hardware_events_locked(&self, mut hw: IrqSpinGuard<'_, VirtioHidHw>) -> usize {
         let mut count = 0usize;
         let mut pending_abs_x: Option<i32> = None;

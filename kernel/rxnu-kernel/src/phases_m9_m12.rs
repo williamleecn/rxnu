@@ -132,10 +132,14 @@ pub(crate) fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: 
         // --- [M9 TEST 4/5] Run CPL=3 `/bin/rxsh -c "uname -a | wc -c"` Spawning Isolated-CR3 `/bin/uname -a` Over Pipe ---
         let m9_router = XnuSyscallRouter::new(Arc::clone(mig_server));
         m9_router.push_active_process(Arc::clone(&rxsh_proc));
-        *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+        {
+            let mut g = ACTIVE_BSD_SESSION.write();
+            *g = Some(ActiveBsdProcessSession {
             router: Arc::clone(&m9_router),
             stats: SyscallStats::default(),
         });
+            crate::HAS_ACTIVE_BSD_SESSION.store(true, core::sync::atomic::Ordering::Release);
+        }
         register_syscall_handler(m4_bsd_process_syscall_dispatcher);
 
         let rxsh_exit = run_mapped_ring3_process_with_cr3(
@@ -159,7 +163,12 @@ pub(crate) fn run_m9_verification_suite(registry: &Arc<IoRegistry>, mig_server: 
         );
         drop(child_proc);
 
-        let sess = ACTIVE_BSD_SESSION.lock().take().unwrap();
+        let sess = {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        let taken = g.take();
+        crate::HAS_ACTIVE_BSD_SESSION.store(false, core::sync::atomic::Ordering::Release);
+        taken
+    }.unwrap();
         assert_eq!(rxsh_exit, 0, "/bin/rxsh must exit cleanly with status 0");
         assert_eq!(sess.stats.spawned_children, 1);
         kprintln!(
@@ -323,10 +332,14 @@ pub(crate) fn run_m10_verification_suite(
 
         let m10_router = XnuSyscallRouter::new(Arc::clone(mig_server));
         m10_router.push_active_process(Arc::clone(&diag_proc));
-        *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+        {
+            let mut g = ACTIVE_BSD_SESSION.write();
+            *g = Some(ActiveBsdProcessSession {
             router: Arc::clone(&m10_router),
             stats: SyscallStats::default(),
         });
+            crate::HAS_ACTIVE_BSD_SESSION.store(true, core::sync::atomic::Ordering::Release);
+        }
         register_syscall_handler(m4_bsd_process_syscall_dispatcher);
 
         let exit_rc = run_mapped_ring3_process_with_cr3(
@@ -339,7 +352,12 @@ pub(crate) fn run_m10_verification_suite(
         .expect("run CPL=3 /bin/net_hid_diag");
         let _ = m10_router.pop_active_process();
         diag_proc.fds.lock().close_all();
-        let sess = ACTIVE_BSD_SESSION.lock().take().unwrap();
+        let sess = {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        let taken = g.take();
+        crate::HAS_ACTIVE_BSD_SESSION.store(false, core::sync::atomic::Ordering::Release);
+        taken
+    }.unwrap();
         assert_eq!(exit_rc, 0, "/bin/net_hid_diag must exit cleanly with 0 (got {})", exit_rc);
         assert!(sess.stats.bsd_syscalls >= 18);
     }

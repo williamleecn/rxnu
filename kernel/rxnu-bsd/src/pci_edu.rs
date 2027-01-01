@@ -8,7 +8,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_edu_consts::*;
@@ -53,8 +54,9 @@ impl EduHwHooks {
     }
 }
 
-static GLOBAL_PCI_EDU_HW_HOOKS: IrqSpinLock<EduHwHooks> =
-    IrqSpinLock::new(EduHwHooks::empty());
+static HAS_PCI_EDU_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_EDU_HW_HOOKS: IrqRwLock<EduHwHooks> =
+    IrqRwLock::new(EduHwHooks::empty());
 
 /// Global static `/dev/edu0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_EDU: PciEduSubsystem = PciEduSubsystem::new();
@@ -67,18 +69,21 @@ pub fn register_pci_edu_hw_hooks(
     dma_read: Option<EduHwDmaReadFn>,
     dma_write: Option<EduHwDmaWriteFn>,
 ) {
-    *GLOBAL_PCI_EDU_HW_HOOKS.lock() = EduHwHooks {
+    let hooks = EduHwHooks {
         liveness,
         factorial,
         dma_read,
         dma_write,
     };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_EDU_HW_HOOKS.write() = hooks;
+    HAS_PCI_EDU_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `edu` hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_edu() -> bool {
-    GLOBAL_PCI_EDU_HW_HOOKS.lock().is_present()
+    HAS_PCI_EDU_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciEduMeta {
@@ -103,12 +108,12 @@ impl PciEduMeta {
     }
 }
 
-/// Kernel-wide `/dev/edu0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/edu0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live BAR0 & Bus-Master DMA bridge hooks, synchronized `4096B` fallback
 /// SRAM mirror, and lock-free `SeqLock<PciEduBsdTelemetrySnapshot>` telemetry (`+2` per op).
 pub struct PciEduSubsystem {
     telemetry_seqlock: SeqLock<PciEduBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciEduMeta>,
+    meta: IrqRwLock<PciEduMeta>,
 }
 
 impl Default for PciEduSubsystem {
@@ -122,7 +127,7 @@ impl PciEduSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciEduBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciEduMeta::new()),
+            meta: IrqRwLock::new(PciEduMeta::new()),
         }
     }
 
@@ -130,7 +135,7 @@ impl PciEduSubsystem {
     /// register (`0x010000ed`), and Intel VT-d IOMMU domain (`24`).
     pub fn attach_pci_presence(&self, online: bool, hw_ident: u32, vtd_domain: u16) {
         let hw_hook_present = has_hw_pci_edu();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.hw_ident = hw_ident;
         m.snap.vtd_domain = if vtd_domain == 0 {
@@ -145,7 +150,7 @@ impl PciEduSubsystem {
     /// Returns `true` when PCIe `edu` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_edu()
+        self.meta.read().hw_attached || has_hw_pci_edu()
     }
 
     /// Returns the fixed `4096`-byte on-device DMA SRAM capacity (`EDU_SRAM_BYTES`).
@@ -176,11 +181,15 @@ impl PciEduSubsystem {
     /// Executes BAR0 `0x04` liveness inversion via `EduHwLivenessFn` when registered (falling
     /// back to `!input`), incrementing `liveness_checks` in `SeqLock`.
     pub fn check_liveness_raw(&self, input: u32) -> u32 {
-        let hooks = *GLOBAL_PCI_EDU_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EDU_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EDU_HW_HOOKS.read()
+        } else {
+            EduHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let inverted = hooks.liveness.and_then(|f| f(input)).unwrap_or(!input);
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.snap.liveness_checks = m.snap.liveness_checks.saturating_add(1);
         let snap = m.sync_snapshot(hw_present);
         self.telemetry_seqlock.write(snap);
@@ -194,14 +203,18 @@ impl PciEduSubsystem {
         if n > EDU_MAX_FACTORIAL_N {
             return Err(Errno::Einval);
         }
-        let hooks = *GLOBAL_PCI_EDU_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EDU_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EDU_HW_HOOKS.read()
+        } else {
+            EduHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let result = hooks
             .factorial
             .and_then(|f| f(n))
             .unwrap_or_else(|| (1..=n).product());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.snap.factorial_ops = m.snap.factorial_ops.saturating_add(1);
         let snap = m.sync_snapshot(hw_present);
         self.telemetry_seqlock.write(snap);
@@ -217,13 +230,17 @@ impl PciEduSubsystem {
             return Ok(0);
         }
         let max_take = dst.len().min(EDU_SRAM_BYTES - offset);
-        let hooks = *GLOBAL_PCI_EDU_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EDU_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EDU_HW_HOOKS.read()
+        } else {
+            EduHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_read = hooks
             .dma_read
             .and_then(|read_fn| read_fn(offset, &mut dst[..max_take]));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let n = if let Some(hw_n) = hw_read {
             hw_n.min(max_take)
         } else {
@@ -256,7 +273,11 @@ impl PciEduSubsystem {
 
         let max_write = src.len().min(EDU_SRAM_BYTES - offset);
         let slice = &src[..max_write];
-        let hooks = *GLOBAL_PCI_EDU_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EDU_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EDU_HW_HOOKS.read()
+        } else {
+            EduHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let n = if let Some(write_fn) = hooks.dma_write {
             match write_fn(offset, slice) {
@@ -268,7 +289,7 @@ impl PciEduSubsystem {
             max_write
         };
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if m.fallback_sram.len() < EDU_SRAM_BYTES {
             m.fallback_sram.resize(EDU_SRAM_BYTES, 0);
         }

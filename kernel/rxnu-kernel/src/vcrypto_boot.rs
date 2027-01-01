@@ -18,9 +18,19 @@ use rxnu_bsd::vcrypto::{register_hw_vcrypto_hook, VCRYPTO_ALGO_AES_256_CTR};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VCRYPTO_STATE: IrqSpinLock<Option<Arc<VirtioCryptoController>>> = IrqSpinLock::new(None);
+static HAS_PROD_VCRYPTO_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VCRYPTO_STATE: IrqRwLock<Option<Arc<VirtioCryptoController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_vcrypto_state() -> Option<Arc<VirtioCryptoController>> {
+    if !HAS_PROD_VCRYPTO_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VCRYPTO_STATE.read().clone()
+}
 
 fn prod_hw_vcrypto_cipher(
     _op: u32,
@@ -29,7 +39,7 @@ fn prod_hw_vcrypto_cipher(
     _iv: &[u8],
     _input: &[u8],
 ) -> Option<Vec<u8>> {
-    let ctrl = PROD_VCRYPTO_STATE.lock().clone()?;
+    let ctrl = get_prod_vcrypto_state()?;
     let (_status, _services_mask, _max_dataqueues) = ctrl.device_caps();
     if algo == VCRYPTO_ALGO_AES_256_CTR {
         // QEMU `cryptodev-backend-builtin` advertises `AES_CBC` rather than `AES-256-CTR`;
@@ -50,7 +60,11 @@ pub(crate) fn init_virtio_crypto_subsystem(
     if pci_mgr.register_driver(vcrypto_drv.clone()) > 0 {
         if let Some(ctrl) = vcrypto_drv.controller() {
             let (_status, services_mask, max_dataqueues) = ctrl.device_caps();
-            *PROD_VCRYPTO_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VCRYPTO_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VCRYPTO_STATE.store(true, Ordering::Release);
+            }
             register_hw_vcrypto_hook(Some(prod_hw_vcrypto_cipher));
             root_vfs
                 .vcrypto

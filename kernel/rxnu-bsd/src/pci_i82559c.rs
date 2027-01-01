@@ -10,7 +10,8 @@
 #[path = "pci_i82559c_ext.rs"]
 mod pci_i82559c_ext;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_i82559c_consts::*;
@@ -45,8 +46,9 @@ impl I82559cHwHooks {
     }
 }
 
-static GLOBAL_PCI_I82559C_HW_HOOKS: IrqSpinLock<I82559cHwHooks> =
-    IrqSpinLock::new(I82559cHwHooks::empty());
+static HAS_PCI_I82559C_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_I82559C_HW_HOOKS: IrqRwLock<I82559cHwHooks> =
+    IrqRwLock::new(I82559cHwHooks::empty());
 
 /// Global static `/dev/fxp0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_I82559C: PciI82559cSubsystem = PciI82559cSubsystem::new();
@@ -57,13 +59,16 @@ pub fn register_pci_i82559c_hw_hooks(
     info_fn: Option<I82559cHwInfoFn>,
     probe_fn: Option<I82559cHwProbeFn>,
 ) {
-    *GLOBAL_PCI_I82559C_HW_HOOKS.lock() = I82559cHwHooks { info_fn, probe_fn };
+    let hooks = I82559cHwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_I82559C_HW_HOOKS.write() = hooks;
+    HAS_PCI_I82559C_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `i82559c` (`8086:1229`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_i82559c() -> bool {
-    GLOBAL_PCI_I82559C_HW_HOOKS.lock().is_present()
+    HAS_PCI_I82559C_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciI82559cMeta {
@@ -108,13 +113,13 @@ impl PciI82559cMeta {
     }
 }
 
-/// Kernel-wide `/dev/fxp0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/fxp0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live Intel `82559C` (`8086:1229`) secondary PCIe bus CSR MMIO & CU/PORT DMA
 /// probe bridge hooks, deterministic CU command counter fallback, and lock-free
 /// `SeqLock<PciI82559cBsdTelemetrySnapshot>` telemetry.
 pub struct PciI82559cSubsystem {
     telemetry_seqlock: SeqLock<PciI82559cBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciI82559cMeta>,
+    meta: IrqRwLock<PciI82559cMeta>,
 }
 
 impl Default for PciI82559cSubsystem {
@@ -131,7 +136,7 @@ impl PciI82559cSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciI82559cBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciI82559cMeta::new()),
+            meta: IrqRwLock::new(PciI82559cMeta::new()),
         }
     }
 
@@ -150,7 +155,7 @@ impl PciI82559cSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_i82559c();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.pci_bus = if pci_bus == 0 {
             FXP_SECONDARY_BUS_DEFAULT
@@ -189,24 +194,28 @@ impl PciI82559cSubsystem {
     /// Returns `true` when PCI `i82559c` (`8086:1229`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_i82559c()
+        self.meta.read().hw_attached || has_hw_pci_i82559c()
     }
 
     /// Returns the cumulative completed Command Unit (CU) DMA operations tracked by the subsystem.
     #[inline]
     pub fn cu_cmds_completed(&self) -> u32 {
-        self.meta.lock().cu_cmds_completed
+        self.meta.read().cu_cmds_completed
     }
 
     /// Samples `(pci_bus, mac_addr, link_speed_mbps, bar0_len_bytes, dma_iova_base)` via
     /// `I82559cHwInfoFn` when registered, increments `info_queries` in `SeqLock`, and returns
     /// `I82559cInfoWire`.
     pub fn query_device_info_raw(&self) -> I82559cInfoWire {
-        let hooks = *GLOBAL_PCI_I82559C_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_I82559C_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_I82559C_HW_HOOKS.read()
+        } else {
+            I82559cHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, mac_addr, link_speed_mbps, bar0_len_bytes, dma_iova_base)) = hw_info {
             if pci_bus != 0 {
                 m.snap.pci_bus = pci_bus;
@@ -284,13 +293,17 @@ impl PciI82559cSubsystem {
             _ => return Err(Errno::Einval),
         }
 
-        let hooks = *GLOBAL_PCI_I82559C_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_I82559C_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_I82559C_HW_HOOKS.read()
+        } else {
+            I82559cHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_res = hooks
             .probe_fn
             .and_then(|f| f(op, payload_len, probe_cookie));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let (selftest_status, cu_cmds_completed, echo_cookie) = match hw_res {
             Some((status, completed, echoed)) => {
                 m.cu_cmds_completed = completed;
@@ -315,7 +328,7 @@ impl PciI82559cSubsystem {
     /// recorded by the most recent `/dev/fxp0` DMA probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u32, u32, u64, u32, u32, u64) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_op,

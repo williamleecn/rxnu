@@ -6,21 +6,64 @@ use super::*;
 
 mod user_copy_map;
 
-static SIM_DRIVER_PHYS_PAGES: IrqSpinLock<BTreeMap<u64, Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>> =
-    IrqSpinLock::new(BTreeMap::new());
+use core::sync::atomic::AtomicUsize;
+
+/// Number of 64B-cache-line-aligned shards backing `SIM_DRIVER_PHYS_PAGES`.
+pub(super) const SIM_DRV_PHYS_SHARDS: usize = 16;
+const SIM_DRV_PHYS_PER_SHARD_CAP: usize = 8192 / SIM_DRV_PHYS_SHARDS;
+
+#[repr(align(64))]
+struct SimDrvPhysShard {
+    inner: rxnu_hal::sync::IrqRwLock<BTreeMap<u64, Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>,
+}
+
+impl SimDrvPhysShard {
+    const fn new() -> Self {
+        Self { inner: rxnu_hal::sync::IrqRwLock::new(BTreeMap::new()) }
+    }
+}
+
+#[inline]
+fn splitmix64_sim_drv(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn sim_drv_shard_index(pa: u64) -> usize {
+    (splitmix64_sim_drv(pa >> 12) as usize) & (SIM_DRV_PHYS_SHARDS - 1)
+}
+
+static SIM_DRIVER_PHYS_PAGES: [SimDrvPhysShard; SIM_DRV_PHYS_SHARDS] =
+    [const { SimDrvPhysShard::new() }; SIM_DRV_PHYS_SHARDS];
+static ACTIVE_SIM_DRV_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+#[allow(dead_code)]
+pub(super) fn active_sim_driver_pages() -> usize {
+    ACTIVE_SIM_DRV_PAGES.load(Ordering::Acquire)
+}
 
 pub(super) fn lookup_or_create_sim_driver_page(pa: u64) -> Arc<IrqSpinLock<[u8; PAGE_SIZE]>> {
-    let mut g = SIM_DRIVER_PHYS_PAGES.lock();
+    let shard = &SIM_DRIVER_PHYS_PAGES[sim_drv_shard_index(pa)].inner;
+    if let Some(existing) = shard.read().get(&pa) {
+        return Arc::clone(existing);
+    }
+    let mut g = shard.write();
     if let Some(existing) = g.get(&pa) {
         return Arc::clone(existing);
     }
-    if g.len() >= 8192 {
+    if g.len() >= SIM_DRV_PHYS_PER_SHARD_CAP {
         if let Some(&first_k) = g.keys().next() {
             g.remove(&first_k);
+            ACTIVE_SIM_DRV_PAGES.fetch_sub(1, Ordering::Release);
         }
     }
     let page = Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE]));
     g.insert(pa, Arc::clone(&page));
+    ACTIVE_SIM_DRV_PAGES.fetch_add(1, Ordering::Release);
     page
 }
 

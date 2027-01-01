@@ -27,19 +27,28 @@ impl ServiceInstance for PciLsi53c895aController {
 /// `rio-kit` PCIe `Driver<PciBus>` wrapper binding LSI / Symbios Logic `53C895A` (`1000:0012`).
 pub struct PciLsi53c895aDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciLsi53c895aController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<PciLsi53c895aController>>>,
 }
 
 impl PciLsi53c895aDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<PciLsi53c895aController>> {
-        self.bound_ctrl.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 
@@ -56,7 +65,8 @@ impl Driver<PciBus> for PciLsi53c895aDriver {
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciLsi53c895aController::probe_pci_device(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

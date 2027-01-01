@@ -4,11 +4,15 @@
 
 use super::*;
 
-pub(super) static PROD_GOP_VT0: IrqSpinLock<Option<drv_gop_fb::Vt100FramebufferConsole>> =
-    IrqSpinLock::new(None);
+pub(super) static HAS_PROD_GOP_VT0: AtomicBool = AtomicBool::new(false);
+pub(super) static PROD_GOP_VT0: IrqRwLock<Option<drv_gop_fb::Vt100FramebufferConsole>> =
+    IrqRwLock::new(None);
 
 fn prod_vt0_write_sink(bytes: &[u8]) {
-    if let Some(ref mut vt) = *PROD_GOP_VT0.lock() {
+    if !HAS_PROD_GOP_VT0.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(ref mut vt) = *PROD_GOP_VT0.write() {
         vt.write_bytes(bytes);
     }
 }
@@ -16,7 +20,11 @@ fn prod_vt0_write_sink(bytes: &[u8]) {
 pub(super) fn init_gop_vt0_console_sink(fb_info: rxnu_hal::boot_proto::FramebufferInfo) {
     if let Ok(mut vt) = drv_gop_fb::Vt100FramebufferConsole::open_on_framebuffer(fb_info) {
         vt.write_bytes(b"\x1b[1;36m[RXNU /dev/ttyv0]\x1b[0m Physical GOP 1280x800 VT100 Console Ready.\r\n");
-        *PROD_GOP_VT0.lock() = Some(vt);
+        {
+            let mut g = PROD_GOP_VT0.write();
+            *g = Some(vt);
+            HAS_PROD_GOP_VT0.store(true, Ordering::Release);
+        }
         rxnu_bsd::vfs::tty_sshd::register_vt_console_output_hook(Some(prod_vt0_write_sink));
     }
 }

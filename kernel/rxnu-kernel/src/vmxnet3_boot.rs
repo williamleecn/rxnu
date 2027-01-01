@@ -20,22 +20,32 @@ use rxnu_bsd::pci_vmxnet3::register_pci_vmxnet3_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VMXNET3_STATE: IrqSpinLock<Option<Arc<PciVmxnet3Controller>>> = IrqSpinLock::new(None);
+static HAS_PROD_VMXNET3_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VMXNET3_STATE: IrqRwLock<Option<Arc<PciVmxnet3Controller>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_vmxnet3_state() -> Option<Arc<PciVmxnet3Controller>> {
+    if !HAS_PROD_VMXNET3_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VMXNET3_STATE.read().clone()
+}
 
 fn prod_vmxnet3_mac() -> Option<[u8; 6]> {
-    let ctrl = PROD_VMXNET3_STATE.lock().clone()?;
+    let ctrl = get_prod_vmxnet3_state()?;
     Some(ctrl.mac_address())
 }
 
 fn prod_vmxnet3_link_speed() -> Option<(bool, u32)> {
-    let ctrl = PROD_VMXNET3_STATE.lock().clone()?;
+    let ctrl = get_prod_vmxnet3_state()?;
     Some((ctrl.is_link_up(), ctrl.link_speed_mbps()))
 }
 
 fn prod_vmxnet3_tx_probe(frame: &[u8]) -> Option<usize> {
-    let ctrl = PROD_VMXNET3_STATE.lock().clone()?;
+    let ctrl = get_prod_vmxnet3_state()?;
     ctrl.transmit_probe_frame(frame).ok()
 }
 
@@ -54,7 +64,11 @@ pub(crate) fn init_pci_vmxnet3_subsystem(
             let mac = ctrl.mac_address();
             let link_up = ctrl.is_link_up();
             let speed_mbps = ctrl.link_speed_mbps();
-            *PROD_VMXNET3_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VMXNET3_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VMXNET3_STATE.store(true, Ordering::Release);
+            }
             register_pci_vmxnet3_hw_hooks(
                 Some(prod_vmxnet3_mac),
                 Some(prod_vmxnet3_link_speed),

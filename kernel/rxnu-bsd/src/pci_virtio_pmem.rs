@@ -11,7 +11,8 @@
 #[path = "pci_virtio_pmem_ext.rs"]
 mod pci_virtio_pmem_ext;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_virtio_pmem_consts::*;
@@ -46,8 +47,9 @@ impl VirtioPmemHwHooks {
     }
 }
 
-static GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS: IrqSpinLock<VirtioPmemHwHooks> =
-    IrqSpinLock::new(VirtioPmemHwHooks::empty());
+static HAS_PCI_VIRTIO_PMEM_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS: IrqRwLock<VirtioPmemHwHooks> =
+    IrqRwLock::new(VirtioPmemHwHooks::empty());
 
 /// Global static `/dev/vpmem0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_VIRTIO_PMEM: PciVirtioPmemSubsystem = PciVirtioPmemSubsystem::new();
@@ -58,13 +60,16 @@ pub fn register_pci_virtio_pmem_hw_hooks(
     info_fn: Option<VirtioPmemHwInfoFn>,
     probe_fn: Option<VirtioPmemHwProbeFn>,
 ) {
-    *GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS.lock() = VirtioPmemHwHooks { info_fn, probe_fn };
+    let hooks = VirtioPmemHwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS.write() = hooks;
+    HAS_PCI_VIRTIO_PMEM_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `virtio-pmem-pci` (`1af4:105b`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_virtio_pmem() -> bool {
-    GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS.lock().is_present()
+    HAS_PCI_VIRTIO_PMEM_HW_HOOKS.load(Ordering::Acquire)
 }
 
 #[derive(Clone, Copy)]
@@ -174,14 +179,14 @@ impl PciVirtioPmemMeta {
     }
 }
 
-/// Kernel-wide `/dev/vpmem0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/vpmem0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live VirtIO-pmem (`1af4:105b`) secondary PCIe bus MMIO & `req_vq` flush probe
 /// bridge hooks, deterministic 64-slot `(window_offset_4k, u64)` simulated persistent cache
 /// fallback (`64 MiB` = `16,384` 4-KiB pages), and lock-free
 /// `SeqLock<PciVirtioPmemBsdTelemetrySnapshot>` telemetry.
 pub struct PciVirtioPmemSubsystem {
     telemetry_seqlock: SeqLock<PciVirtioPmemBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciVirtioPmemMeta>,
+    meta: IrqRwLock<PciVirtioPmemMeta>,
 }
 
 impl Default for PciVirtioPmemSubsystem {
@@ -198,7 +203,7 @@ impl PciVirtioPmemSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciVirtioPmemBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciVirtioPmemMeta::new()),
+            meta: IrqRwLock::new(PciVirtioPmemMeta::new()),
         }
     }
 
@@ -215,7 +220,7 @@ impl PciVirtioPmemSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_virtio_pmem();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.pci_bus = if pci_bus == 0 {
             VPMEM_SECONDARY_BUS_DEFAULT
@@ -249,37 +254,41 @@ impl PciVirtioPmemSubsystem {
     /// Returns `true` when PCI `virtio-pmem-pci` (`1af4:105b`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_virtio_pmem()
+        self.meta.read().hw_attached || has_hw_pci_virtio_pmem()
     }
 
     /// Returns the cumulative completed flush count tracked by the subsystem.
     #[inline]
     pub fn flushes_completed(&self) -> u32 {
-        self.meta.lock().flushes_completed
+        self.meta.read().flushes_completed
     }
 
     /// Returns the number of populated entries (`0..=64`) in the simulated persistent cache table.
     #[inline]
     pub fn cached_slot_count(&self) -> usize {
-        self.meta.lock().valid_cache_count()
+        self.meta.read().valid_cache_count()
     }
 
     /// Looks up a previously flushed 64-bit pattern by 4-KiB DAX page index in the simulated
     /// 64-slot persistent cache table.
     #[inline]
     pub fn lookup_cached_pattern(&self, window_offset_4k: u32) -> Option<u64> {
-        self.meta.lock().lookup_cache(window_offset_4k)
+        self.meta.read().lookup_cache(window_offset_4k)
     }
 
     /// Samples `(pci_bus, region_base_pa, region_size_bytes, dma_iova_base)` via
     /// `VirtioPmemHwInfoFn` when registered, increments `info_queries` in `SeqLock`, and returns
     /// `VirtioPmemInfoWire`.
     pub fn query_device_info_raw(&self) -> VirtioPmemInfoWire {
-        let hooks = *GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VIRTIO_PMEM_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS.read()
+        } else {
+            VirtioPmemHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, base_pa, size_bytes, iova_base)) = hw_info {
             if pci_bus != 0 {
                 m.snap.pci_bus = pci_bus;
@@ -336,13 +345,17 @@ impl PciVirtioPmemSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VIRTIO_PMEM_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VIRTIO_PMEM_HW_HOOKS.read()
+        } else {
+            VirtioPmemHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_res = hooks
             .probe_fn
             .and_then(|f| f(op, window_offset_4k, write_pattern));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let (flush_ret, flushes_completed, readback_pattern) = match hw_res {
             Some((ret, completed, readback)) => {
                 m.flushes_completed = completed;
@@ -367,7 +380,7 @@ impl PciVirtioPmemSubsystem {
     /// recorded by the most recent VirtIO-pmem flush probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u32, u32, u64, u32, u32, u64) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_op,

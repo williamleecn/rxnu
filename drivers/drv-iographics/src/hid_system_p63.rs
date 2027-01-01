@@ -19,7 +19,7 @@ impl IoHidSystemService {
     /// registered `IOHIDUserClient` Mach notification ports.
     pub fn post_evdev_event(&self, ev_type: u16, code: u16, value: i32, timestamp_ns: u64) {
         let ports_to_notify: Vec<(Arc<IpcPort>, u32, u64)> = {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             if !st.events_enabled {
                 return;
             }
@@ -296,7 +296,7 @@ impl IoHidSystemService {
         }
         let (ports_to_notify, adopted_bounds): (Vec<(Arc<IpcPort>, u32, u64)>, Option<(u32, u32)>) =
         {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             if !st.events_enabled {
                 return;
             }
@@ -359,7 +359,7 @@ impl IoHidSystemService {
     /// left undelivered.
     pub fn flush_deferred_move_notify(&self, now_ns: u64) -> bool {
         let ports_to_notify: Vec<(Arc<IpcPort>, u32, u64)> = {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             if !st.pending_move_notify || !st.events_enabled {
                 return false;
             }

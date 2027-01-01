@@ -33,7 +33,7 @@ impl UserClient for IoHidParamUserClient {
 
         match selector {
             K_IOHID_PARAM_GET => {
-                let st = self.core.state.lock();
+                let st = self.core.state.read();
                 let val = st.params.get(key).ok_or(KernReturn::IoNotFound)?;
                 match val {
                     OsValue::Number { value, .. } => {
@@ -62,7 +62,7 @@ impl UserClient for IoHidParamUserClient {
                     .ok_or(KernReturn::IoBadArgument)?;
                 self.core
                     .state
-                    .lock()
+                    .write()
                     .set_param(key.to_string(), OsValue::u64(val));
                 Ok(())
             }
@@ -74,7 +74,7 @@ impl UserClient for IoHidParamUserClient {
         let OsValue::Dict(entries) = props else {
             return Err(KernReturn::IoBadArgument);
         };
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         for (k, v) in entries {
             st.set_param(k.clone(), v.clone());
         }

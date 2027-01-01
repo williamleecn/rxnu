@@ -10,11 +10,19 @@ use rxnu_crypto::ed25519_public_key;
 
 pub type VtConsoleWriteFn = fn(&[u8]);
 
-pub(super) static GLOBAL_VT_CONSOLE_HOOK: IrqSpinLock<Option<VtConsoleWriteFn>> = IrqSpinLock::new(None);
+pub(super) static HAS_VT_CONSOLE_HOOK: AtomicBool = AtomicBool::new(false);
+pub(super) static GLOBAL_VT_CONSOLE_HOOK: IrqRwLock<Option<VtConsoleWriteFn>> = IrqRwLock::new(None);
 
 /// Registers the hardware UEFI GOP `Vt100FramebufferConsole` output sink for `/dev/ttyv0`.
 pub fn register_vt_console_output_hook(hook: Option<VtConsoleWriteFn>) {
-    *GLOBAL_VT_CONSOLE_HOOK.lock() = hook;
+    *GLOBAL_VT_CONSOLE_HOOK.write() = hook;
+    HAS_VT_CONSOLE_HOOK.store(hook.is_some(), Ordering::Release);
+}
+
+/// Returns `true` when a hardware VT100 framebuffer console output hook is registered.
+#[inline]
+pub fn has_vt_console_hook() -> bool {
+    HAS_VT_CONSOLE_HOOK.load(Ordering::Acquire)
 }
 
 #[derive(Debug, Default, Clone, Copy)]

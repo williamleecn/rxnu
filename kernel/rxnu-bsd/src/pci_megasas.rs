@@ -8,7 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_megasas_consts::*;
@@ -42,8 +43,9 @@ impl MegasasHwHooks {
     }
 }
 
-static GLOBAL_PCI_MEGASAS_HW_HOOKS: IrqSpinLock<MegasasHwHooks> =
-    IrqSpinLock::new(MegasasHwHooks::empty());
+static HAS_PCI_MEGASAS_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_MEGASAS_HW_HOOKS: IrqRwLock<MegasasHwHooks> =
+    IrqRwLock::new(MegasasHwHooks::empty());
 
 /// Global static `/dev/megasas0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_MEGASAS: PciMegasasSubsystem = PciMegasasSubsystem::new();
@@ -54,13 +56,16 @@ pub fn register_pci_megasas_hw_hooks(
     info_fn: Option<MegasasHwInfoFn>,
     dcmd_fn: Option<MegasasHwDcmdFn>,
 ) {
-    *GLOBAL_PCI_MEGASAS_HW_HOOKS.lock() = MegasasHwHooks { info_fn, dcmd_fn };
+    let hooks = MegasasHwHooks { info_fn, dcmd_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_MEGASAS_HW_HOOKS.write() = hooks;
+    HAS_PCI_MEGASAS_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `MegaRAID SAS 2108` (`1000:0079`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_megasas() -> bool {
-    GLOBAL_PCI_MEGASAS_HW_HOOKS.lock().is_present()
+    HAS_PCI_MEGASAS_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciMegasasMeta {
@@ -87,13 +92,13 @@ impl PciMegasasMeta {
     }
 }
 
-/// Kernel-wide `/dev/megasas0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/megasas0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live LSI `MegaRAID SAS 2108` (`1000:0079`) MMIO & Bus-Master MFI DCMD DMA
 /// bridge hooks, deterministic MFI Gen2 operational fallback, and lock-free
 /// `SeqLock<PciMegasasBsdTelemetrySnapshot>` telemetry.
 pub struct PciMegasasSubsystem {
     telemetry_seqlock: SeqLock<PciMegasasBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciMegasasMeta>,
+    meta: IrqRwLock<PciMegasasMeta>,
 }
 
 impl Default for PciMegasasSubsystem {
@@ -109,7 +114,7 @@ impl PciMegasasSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciMegasasBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciMegasasMeta::new()),
+            meta: IrqRwLock::new(PciMegasasMeta::new()),
         }
     }
 
@@ -124,7 +129,7 @@ impl PciMegasasSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_megasas();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.fw_state = if fw_state == 0 {
             MEGASAS_DEFAULT_FW_STATE
@@ -153,17 +158,21 @@ impl PciMegasasSubsystem {
     /// Returns `true` when PCIe `MegaRAID SAS 2108` (`1000:0079`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_megasas()
+        self.meta.read().hw_attached || has_hw_pci_megasas()
     }
 
     /// Samples `(fw_state, max_cmds, max_sge)` via `MegasasHwInfoFn` when registered,
     /// increments `info_queries` in `SeqLock`, and returns the 20-byte `MegasasInfoWire`.
     pub fn query_hba_info_raw(&self) -> MegasasInfoWire {
-        let hooks = *GLOBAL_PCI_MEGASAS_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_MEGASAS_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_MEGASAS_HW_HOOKS.read()
+        } else {
+            MegasasHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((fw_state, max_cmds, max_sge)) = hw_info {
             if fw_state != 0 {
                 m.snap.fw_state = fw_state;
@@ -200,14 +209,18 @@ impl PciMegasasSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_MEGASAS_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_MEGASAS_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_MEGASAS_HW_HOOKS.read()
+        } else {
+            MegasasHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let status = hooks
             .dcmd_fn
             .and_then(|f| f(dcmd_opcode))
             .unwrap_or(MFI_STAT_OK);
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.last_dcmd_opcode = dcmd_opcode;
         m.last_dcmd_status = status;
         m.snap.dcmd_probes = m.snap.dcmd_probes.saturating_add(1);
@@ -219,7 +232,7 @@ impl PciMegasasSubsystem {
     /// Returns `(last_dcmd_opcode, last_dcmd_status)` recorded by the most recent DCMD probe.
     #[inline]
     pub fn last_dcmd_record(&self) -> (u32, u32) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (m.last_dcmd_opcode, m.last_dcmd_status)
     }
 

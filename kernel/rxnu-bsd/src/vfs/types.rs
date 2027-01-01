@@ -25,13 +25,13 @@ impl FilePageSource for RamFsPageSource {
 
 pub struct StreamingApfsPageSource {
     pub(super) cache_id: u64,
-    pub(super) vol: Arc<IrqSpinLock<ApfsStreamingVolume>>,
+    pub(super) vol: Arc<IrqRwLock<ApfsStreamingVolume>>,
     pub(super) oid: u64,
     size_bytes: u64,
 }
 
 impl StreamingApfsPageSource {
-    pub fn new(vol: Arc<IrqSpinLock<ApfsStreamingVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
+    pub fn new(vol: Arc<IrqRwLock<ApfsStreamingVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
         Arc::new(Self { cache_id: alloc_file_page_cache_id(), vol, oid, size_bytes })
     }
     pub const fn oid(&self) -> u64 { self.oid }
@@ -42,7 +42,7 @@ impl FilePageSource for StreamingApfsPageSource {
     fn file_len(&self) -> u64 { self.size_bytes }
 
     fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
-        self.vol.lock().stream_read_oid_range(self.oid, file_offset as usize, dst).map_err(|_| KernReturn::Failure)
+        self.vol.write().stream_read_oid_range(self.oid, file_offset as usize, dst).map_err(|_| KernReturn::Failure)
     }
 }
 

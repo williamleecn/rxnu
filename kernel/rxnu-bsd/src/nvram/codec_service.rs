@@ -9,14 +9,14 @@ use rio_kit::{
     prune_seeded_devicetree_options, IoRegistry, MethodArgs, MethodSpec, RegistryEntry,
     ServiceInstance, TaskCredentials, UserClient,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
 use super::{
     apply_nvram_set_properties, backfill_missing_efi_boot_order_vars, default_platform_nvram_vars,
-    sync_csr_mirror_from_map, with_nvram_state, NVRAM_LAST_CRC32, NVRAM_READ_OPS,
-    NVRAM_UEFI_IMPORTED,
+    sync_csr_mirror_from_map, with_nvram_state, with_nvram_state_read, NVRAM_LAST_CRC32,
+    NVRAM_READ_OPS, NVRAM_UEFI_IMPORTED,
 };
 use crate::nvram_consts::*;
 
@@ -218,7 +218,7 @@ impl UserClient for IoDtNvramUserClient {
 }
 
 pub struct IoDtNvramService {
-    self_entry: IrqSpinLock<Weak<RegistryEntry>>,
+    self_entry: IrqRwLock<Weak<RegistryEntry>>,
 }
 
 impl IoDtNvramService {
@@ -245,7 +245,7 @@ impl IoDtNvramService {
             st.vars = seed;
         });
         Arc::new(Self {
-            self_entry: IrqSpinLock::new(Weak::new()),
+            self_entry: IrqRwLock::new(Weak::new()),
         })
     }
 }
@@ -257,13 +257,13 @@ impl ServiceInstance for IoDtNvramService {
 
     fn override_serialized_properties(&self) -> Option<PropMap> {
         NVRAM_READ_OPS.fetch_add(1, Ordering::Relaxed);
-        Some(with_nvram_state(|st| st.vars.clone()))
+        Some(with_nvram_state_read(|st| st.vars.clone()))
     }
 
     fn get_single_property(&self, key: &str) -> Option<OsValue> {
         NVRAM_READ_OPS.fetch_add(1, Ordering::Relaxed);
         let norm = normalize_nvram_key(key);
-        with_nvram_state(|st| st.vars.get(&norm).cloned())
+        with_nvram_state_read(|st| st.vars.get(&norm).cloned())
     }
 
     fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
@@ -277,7 +277,7 @@ impl ServiceInstance for IoDtNvramService {
         _init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
         Ok(Arc::new(IoDtNvramUserClient {
-            entry: self.self_entry.lock().clone(),
+            entry: self.self_entry.read().clone(),
         }))
     }
 }
@@ -294,7 +294,7 @@ pub fn register_iodtnvram_service(
         "com.apple.driver.AppleEFINVRAM",
         Arc::clone(&svc) as Arc<dyn ServiceInstance>,
     );
-    *svc.self_entry.lock() = Arc::downgrade(&node);
+    *svc.self_entry.write() = Arc::downgrade(&node);
     RegistryEntry::attach_child(registry.root(), Arc::clone(&node));
     node
 }

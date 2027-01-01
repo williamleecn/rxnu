@@ -10,27 +10,36 @@ use rxnu_bsd::vballoon::register_hw_vballoon_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VBALLOON_STATE: IrqSpinLock<Option<Arc<VirtioBalloonController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_VBALLOON_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VBALLOON_STATE: IrqRwLock<Option<Arc<VirtioBalloonController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_vballoon_state() -> Option<Arc<VirtioBalloonController>> {
+    if !HAS_PROD_VBALLOON_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VBALLOON_STATE.read().clone()
+}
 
 fn prod_hw_vballoon_inflate(pfns: &[u32]) -> bool {
-    let Some(ctrl) = PROD_VBALLOON_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_vballoon_state() else {
         return false;
     };
     ctrl.inflate_pfns(pfns).is_ok()
 }
 
 fn prod_hw_vballoon_deflate(pfns: &[u32]) -> bool {
-    let Some(ctrl) = PROD_VBALLOON_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_vballoon_state() else {
         return false;
     };
     ctrl.deflate_pfns(pfns).is_ok()
 }
 
 fn prod_hw_vballoon_set_actual(actual_pages: u32) -> bool {
-    let Some(ctrl) = PROD_VBALLOON_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_vballoon_state() else {
         return false;
     };
     ctrl.write_actual_pages(actual_pages).is_ok()
@@ -46,7 +55,11 @@ pub(crate) fn init_virtio_balloon_subsystem(
     if pci_mgr.register_driver(vballoon_drv.clone()) > 0 {
         if let Some(ctrl) = vballoon_drv.controller() {
             let snap = ctrl.telemetry_snapshot();
-            *PROD_VBALLOON_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VBALLOON_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VBALLOON_STATE.store(true, Ordering::Release);
+            }
             register_hw_vballoon_hooks(
                 Some(prod_hw_vballoon_inflate),
                 Some(prod_hw_vballoon_deflate),

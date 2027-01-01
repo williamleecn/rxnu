@@ -22,7 +22,7 @@ impl IoFramebufferUserClient {
         let width = args.scalars_in[2] as u32;
         // Apple `IOFBSetGammaTable(fb, 0, 0, 0, NULL)` resets gamma to identity linear.
         if ch == 0 && count == 0 && args.struct_in.is_empty() {
-            self.core.state.lock().gamma_table.clear();
+            self.core.state.write().gamma_table.clear();
             return Ok(());
         }
         if ch != K_IOFB_GAMMA_CHANNELS
@@ -41,7 +41,7 @@ impl IoFramebufferUserClient {
         self.core
             .backend
             .set_gamma_table(ch, count, width, args.struct_in)?;
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.gamma_params = (ch, count, width);
         st.gamma_table = args.struct_in.to_vec();
         Ok(())
@@ -62,7 +62,7 @@ impl IoFramebufferUserClient {
             entries.push(IoColorEntry::decode(chunk).ok_or(KernReturn::IoBadArgument)?);
         }
         self.core.backend.set_clut(start_index, options, &entries)?;
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         for (i, entry) in entries.iter().enumerate() {
             let slot = (start_index as usize) + i;
             if slot < st.clut.len() {
@@ -174,7 +174,7 @@ impl IoFramebufferUserClient {
         {
             return Err(KernReturn::IoBadArgument);
         }
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.hibernate_gamma_params = (ch, count, width);
         st.hibernate_gamma_table = args.struct_in.to_vec();
         Ok(())

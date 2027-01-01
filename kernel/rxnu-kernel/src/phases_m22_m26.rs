@@ -126,12 +126,12 @@ pub(crate) fn run_m22_verification_suite(
     .expect("create macOS 15.2 APFS PartitionSlice");
 
     let frames_before_mount = allocated_frame_count();
-    let streaming_vol = Arc::new(IrqSpinLock::new(
+    let streaming_vol = Arc::new(rxnu_hal::sync::IrqRwLock::new(
         ApfsStreamingVolume::open_streaming(macos_part)
             .expect("open streaming multi-leaf APFS macOSBaseHD"),
     ));
     let (vol_name, lru_meta_blocks, dma_reads_mount) = {
-        let vg = streaming_vol.lock();
+        let vg = streaming_vol.read();
         (
             alloc::string::String::from(vg.volume_name()),
             vg.cached_block_count(),

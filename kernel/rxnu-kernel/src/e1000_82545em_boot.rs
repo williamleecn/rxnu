@@ -22,18 +22,27 @@ use rxnu_bsd::pci_e1000_82545em::register_pci_e1000_82545em_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_EM82545_STATE: IrqSpinLock<Option<Arc<PciE100082545emController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_EM82545_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_EM82545_STATE: IrqRwLock<Option<Arc<PciE100082545emController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_em82545_state() -> Option<Arc<PciE100082545emController>> {
+    if !HAS_PROD_EM82545_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_EM82545_STATE.read().clone()
+}
 
 fn prod_em82545_info() -> Option<(u8, [u8; 6], u32, u64, u64)> {
-    let ctrl = PROD_EM82545_STATE.lock().clone()?;
+    let ctrl = get_prod_em82545_state()?;
     Some(ctrl.controller_info())
 }
 
 fn prod_em82545_dma_probe(op: u32, payload_len: u32, probe_cookie: u64) -> Option<(u32, u32, u64)> {
-    let ctrl = PROD_EM82545_STATE.lock().clone()?;
+    let ctrl = get_prod_em82545_state()?;
     ctrl.submit_dma_probe(op, payload_len, probe_cookie).ok()
 }
 
@@ -51,7 +60,11 @@ pub(crate) fn init_pci_e1000_82545em_subsystem(
             let bdf = ctrl.bdf();
             let (pci_bus, mac, speed_mbps, bar0_len_bytes, iova) = ctrl.controller_info();
             let effective_bus = if bdf.bus != 0 { bdf.bus } else { pci_bus };
-            *PROD_EM82545_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_EM82545_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_EM82545_STATE.store(true, Ordering::Release);
+            }
             register_pci_e1000_82545em_hw_hooks(
                 Some(prod_em82545_info),
                 Some(prod_em82545_dma_probe),

@@ -21,13 +21,22 @@ use rxnu_bsd::pvpanic::{
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_PVPANIC_STATE: IrqSpinLock<Option<Arc<PvPanicPciController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_PVPANIC_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_PVPANIC_STATE: IrqRwLock<Option<Arc<PvPanicPciController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_pvpanic_state() -> Option<Arc<PvPanicPciController>> {
+    if !HAS_PROD_PVPANIC_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_PVPANIC_STATE.read().clone()
+}
 
 fn prod_pvpanic_hw_hook(cmd: u32, _arg: u32) -> Option<u32> {
-    let ctrl = PROD_PVPANIC_STATE.lock().clone()?;
+    let ctrl = get_prod_pvpanic_state()?;
     match cmd {
         PVPANIC_HW_CMD_ARM_CRASH_LOADED => ctrl.arm_crash_loaded().ok().map(|v| v as u32),
         PVPANIC_HW_CMD_GET_CAPS => Some(ctrl.host_caps() as u32),
@@ -47,7 +56,11 @@ pub(crate) fn init_pvpanic_pci_subsystem(
         if let Some(ctrl) = drv.controller() {
             let fsts = vtd.fault_status().unwrap_or(0);
             let caps = ctrl.host_caps();
-            *PROD_PVPANIC_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_PVPANIC_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_PVPANIC_STATE.store(true, Ordering::Release);
+            }
             register_pvpanic_hw_hook(Some(prod_pvpanic_hw_hook));
             root_vfs
                 .phase21

@@ -27,19 +27,28 @@ impl ServiceInstance for PciRockerController {
 /// `rio-kit` PCIe `Driver<PciBus>` wrapper binding Red Hat / QEMU `Rocker` (`1b36:0006`).
 pub struct PciRockerDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciRockerController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<PciRockerController>>>,
 }
 
 impl PciRockerDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<PciRockerController>> {
-        self.bound_ctrl.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 
@@ -58,7 +67,8 @@ impl Driver<PciBus> for PciRockerDriver {
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciRockerController::probe_pci_device(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

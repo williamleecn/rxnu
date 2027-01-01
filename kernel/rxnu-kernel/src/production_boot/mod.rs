@@ -23,7 +23,7 @@ mod apfs_gop_p64;
 use self::apfs_gop_p64::*;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering, AtomicBool};
 
 use bus_pcie::{PciBus, PciRkextKernelApi};
 use drv_intel_e1000e::{E1000eController, E1000eDriver};
@@ -35,7 +35,7 @@ use rxnu_apfs::{
 use rxnu_bsd::vfs::{register_hw_net_pump_hook, RamFs};
 use rxnu_hal::iommu::{probe_acpi_dmar, IntelVtdEngine};
 use rxnu_hal::kmod::default_kernel_symbol_allowlist;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::{kprintln, HalContext};
 use rxnu_net::{
@@ -47,8 +47,9 @@ use rxnu_osserialize::{OsValue, PropMap};
 use rxnu_rkext_loader::{load_rkext_elf, LoadedRkextModule};
 use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
 
-static PROD_E1000E_PUMP: IrqSpinLock<Option<(Arc<E1000eController>, Arc<NetStack>, u64)>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_E1000E_PUMP: AtomicBool = AtomicBool::new(false);
+static PROD_E1000E_PUMP: IrqRwLock<Option<(Arc<E1000eController>, Arc<NetStack>, u64)>> =
+    IrqRwLock::new(None);
 static LAST_VBL_PUMP_NS: AtomicU64 = AtomicU64::new(0);
 
 fn prod_hw_e1000e_socket_pump() {
@@ -61,7 +62,10 @@ fn prod_hw_e1000e_socket_pump() {
     {
         let _ = drv_iographics::tick_all_framebuffers_vblank(now_ns);
     }
-    let Some((nic, stack, last_rto_us)) = PROD_E1000E_PUMP.lock().clone() else {
+    if !HAS_PROD_E1000E_PUMP.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((nic, stack, last_rto_us)) = PROD_E1000E_PUMP.read().clone() else {
         return;
     };
     let now_us = now_ns / 1_000;
@@ -77,7 +81,7 @@ fn prod_hw_e1000e_socket_pump() {
     }
     if now_us >= last_rto_us.saturating_add(25_000) {
         let _ = stack.poll_retransmit_timers(now_us);
-        if let Some(ref mut slot) = *PROD_E1000E_PUMP.lock() {
+        if let Some(ref mut slot) = *PROD_E1000E_PUMP.write() {
             slot.2 = now_us;
         }
     }
@@ -307,7 +311,11 @@ fn init_vtd_and_e1000e(
         gw_mac,
     );
     vfs.net_stack.sync_clock_us(now_us);
-    *PROD_E1000E_PUMP.lock() = Some((e1000, Arc::clone(&vfs.net_stack), now_us));
+    {
+        let mut g = PROD_E1000E_PUMP.write();
+        *g = Some((e1000, Arc::clone(&vfs.net_stack), now_us));
+        HAS_PROD_E1000E_PUMP.store(true, Ordering::Release);
+    }
     register_hw_net_pump_hook(Some(prod_hw_e1000e_socket_pump));
     kprintln!(
         "[pid 0: kernel_task] Intel e1000e en0 DHCPv4 online: {}.{}.{}.{} (gw {}.{}.{}.{})",

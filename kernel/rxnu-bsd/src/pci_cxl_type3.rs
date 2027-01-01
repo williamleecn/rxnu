@@ -10,7 +10,8 @@
 #[path = "pci_cxl_type3_p63.rs"]
 mod pci_cxl_type3_p63;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_cxl_type3_consts::*;
@@ -45,8 +46,9 @@ impl CxlType3HwHooks {
     }
 }
 
-static GLOBAL_PCI_CXL_TYPE3_HW_HOOKS: IrqSpinLock<CxlType3HwHooks> =
-    IrqSpinLock::new(CxlType3HwHooks::empty());
+static HAS_PCI_CXL_TYPE3_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_CXL_TYPE3_HW_HOOKS: IrqRwLock<CxlType3HwHooks> =
+    IrqRwLock::new(CxlType3HwHooks::empty());
 
 /// Global static `/dev/cxl0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_CXL_TYPE3: PciCxlType3Subsystem = PciCxlType3Subsystem::new();
@@ -57,13 +59,16 @@ pub fn register_pci_cxl_type3_hw_hooks(
     info_fn: Option<CxlType3HwInfoFn>,
     probe_fn: Option<CxlType3HwProbeFn>,
 ) {
-    *GLOBAL_PCI_CXL_TYPE3_HW_HOOKS.lock() = CxlType3HwHooks { info_fn, probe_fn };
+    let hooks = CxlType3HwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_CXL_TYPE3_HW_HOOKS.write() = hooks;
+    HAS_PCI_CXL_TYPE3_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `cxl-type3` (`8086:0d93`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_cxl_type3() -> bool {
-    GLOBAL_PCI_CXL_TYPE3_HW_HOOKS.lock().is_present()
+    HAS_PCI_CXL_TYPE3_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciCxlType3Meta {
@@ -100,13 +105,13 @@ impl PciCxlType3Meta {
     }
 }
 
-/// Kernel-wide `/dev/cxl0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/cxl0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live CXL Type-3 (`8086:0d93`) secondary PCIe bus MMIO & primary mailbox probe
 /// bridge hooks, deterministic fallback, and lock-free
 /// `SeqLock<PciCxlType3BsdTelemetrySnapshot>` telemetry.
 pub struct PciCxlType3Subsystem {
     telemetry_seqlock: SeqLock<PciCxlType3BsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciCxlType3Meta>,
+    meta: IrqRwLock<PciCxlType3Meta>,
 }
 
 impl Default for PciCxlType3Subsystem {
@@ -123,7 +128,7 @@ impl PciCxlType3Subsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciCxlType3BsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciCxlType3Meta::new()),
+            meta: IrqRwLock::new(PciCxlType3Meta::new()),
         }
     }
 
@@ -142,7 +147,7 @@ impl PciCxlType3Subsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_cxl_type3();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.pci_bus = if pci_bus == 0 {
             CXL3_SECONDARY_BUS_DEFAULT
@@ -181,18 +186,22 @@ impl PciCxlType3Subsystem {
     /// Returns `true` when PCI `cxl-type3` (`8086:0d93`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_cxl_type3()
+        self.meta.read().hw_attached || has_hw_pci_cxl_type3()
     }
 
     /// Samples `(pci_bus, total_mem_mb, lsa_size_kb, serial_number, dma_iova_base)` via
     /// `CxlType3HwInfoFn` when registered, increments `info_queries` in `SeqLock`, and returns
     /// `CxlType3InfoWire`.
     pub fn query_device_info_raw(&self) -> CxlType3InfoWire {
-        let hooks = *GLOBAL_PCI_CXL_TYPE3_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_CXL_TYPE3_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_CXL_TYPE3_HW_HOOKS.read()
+        } else {
+            CxlType3HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, total_mem_mb, lsa_size_kb, serial_number, dma_iova_base)) = hw_info {
             if pci_bus != 0 {
                 m.snap.pci_bus = pci_bus;
@@ -255,7 +264,11 @@ impl PciCxlType3Subsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_CXL_TYPE3_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_CXL_TYPE3_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_CXL_TYPE3_HW_HOOKS.read()
+        } else {
+            CxlType3HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let (ret_code, payload_out_len, mem_capacity_bytes) = hooks
             .probe_fn
@@ -266,7 +279,7 @@ impl PciCxlType3Subsystem {
                 CXL3_TOTAL_MEM_BYTES_DEFAULT,
             ));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.last_caller_pid = caller_pid;
         m.last_opcode = opcode;
         m.last_payload_in_len = payload_in_len;
@@ -284,7 +297,7 @@ impl PciCxlType3Subsystem {
     /// recorded by the most recent CXL Type-3 mailbox probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u16, u16, u32, u32, u64) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_opcode,
@@ -298,6 +311,6 @@ impl PciCxlType3Subsystem {
     /// Returns the `flags` field recorded by the most recent CXL Type-3 mailbox probe.
     #[inline]
     pub fn last_probe_flags(&self) -> u32 {
-        self.meta.lock().last_flags
+        self.meta.read().last_flags
     }
 }

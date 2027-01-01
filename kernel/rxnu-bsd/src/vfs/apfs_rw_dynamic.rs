@@ -44,7 +44,7 @@ impl MountedRwApfsDataVolume {
     pub fn statfs_snapshot(&self) -> ApfsVolumeStatSnapshot {
         match &self.backend {
             RwApfsBackend::Legacy { vol, .. } => {
-                let v = vol.lock();
+                let v = vol.read();
                 let block_size = rxnu_apfs::APFS_BLOCK_SIZE as u32;
                 let total_blocks = v.total_blocks();
                 let free_blocks = v.free_blocks().min(total_blocks);

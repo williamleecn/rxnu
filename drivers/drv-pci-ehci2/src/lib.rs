@@ -21,7 +21,8 @@ use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
 use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use sim_hw::{
@@ -326,19 +327,28 @@ impl ServiceInstance for PciEhci2Controller {
 /// `rio-kit` PCIe `Driver<PciBus>` wrapper binding Intel ICH9 Secondary USB2 EHCI (`8086:293c`).
 pub struct PciEhci2Driver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciEhci2Controller>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<PciEhci2Controller>>>,
 }
 
 impl PciEhci2Driver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<PciEhci2Controller>> {
-        self.bound_ctrl.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 
@@ -355,7 +365,8 @@ impl Driver<PciBus> for PciEhci2Driver {
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciEhci2Controller::probe_pci_device(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

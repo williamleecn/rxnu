@@ -23,16 +23,74 @@ use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
+
+pub const AMFI_TRUST_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct AlignedAmfiTrustShard(IrqRwLock<BTreeSet<[u8; CS_CDHASH_LEN]>>);
+
+impl AlignedAmfiTrustShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeSet::new()))
+    }
+}
+
+#[inline]
+pub fn amfi_trust_shard_align_bytes() -> usize {
+    core::mem::align_of::<AlignedAmfiTrustShard>()
+}
+
+#[inline]
+fn amfi_trust_shard_index(cdhash: &[u8; CS_CDHASH_LEN]) -> usize {
+    let mut z = u64::from_le_bytes([
+        cdhash[0], cdhash[1], cdhash[2], cdhash[3], cdhash[4], cdhash[5], cdhash[6], cdhash[7],
+    ])
+    .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) as usize) & (AMFI_TRUST_SHARDS - 1)
+}
+
+struct AmfiTrustCacheCompat {
+    shards: Arc<[AlignedAmfiTrustShard; AMFI_TRUST_SHARDS]>,
+    active_cdhashes: Arc<AtomicUsize>,
+}
+
+impl AmfiTrustCacheCompat {
+    #[inline]
+    pub(crate) fn lock(&self) -> &Self {
+        self
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, cdhash: &[u8; CS_CDHASH_LEN]) -> bool {
+        if self.active_cdhashes.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.shards[amfi_trust_shard_index(cdhash)]
+            .0
+            .read()
+            .contains(cdhash)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.active_cdhashes.load(Ordering::Acquire)
+    }
+}
 
 struct AmfiTrustCacheInner {
-    trusted_cdhashes: IrqSpinLock<BTreeSet<[u8; CS_CDHASH_LEN]>>,
+    shards: Arc<[AlignedAmfiTrustShard; AMFI_TRUST_SHARDS]>,
+    active_cdhashes: Arc<AtomicUsize>,
+    trusted_cdhashes: AmfiTrustCacheCompat,
     verified_binaries: AtomicU64,
     mac_policy_queries: AtomicU64,
 }
 
 static HAS_GLOBAL_AMFI_CACHE: AtomicBool = AtomicBool::new(false);
+static AMFI_ACTIVE_CDHASHES: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_AMFI_CACHE: IrqRwLock<Option<Arc<AmfiTrustCacheInner>>> = IrqRwLock::new(None);
 
 fn global_amfi_inner() -> Arc<AmfiTrustCacheInner> {
@@ -45,8 +103,32 @@ fn global_amfi_inner() -> Arc<AmfiTrustCacheInner> {
     if let Some(existing) = g.as_ref() {
         return Arc::clone(existing);
     }
+    let shards = Arc::new([
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+        AlignedAmfiTrustShard::new(),
+    ]);
+    let active_cdhashes = Arc::new(AtomicUsize::new(0));
     let created = Arc::new(AmfiTrustCacheInner {
-        trusted_cdhashes: IrqSpinLock::new(BTreeSet::new()),
+        trusted_cdhashes: AmfiTrustCacheCompat {
+            shards: Arc::clone(&shards),
+            active_cdhashes: Arc::clone(&active_cdhashes),
+        },
+        shards,
+        active_cdhashes,
         verified_binaries: AtomicU64::new(0),
         mac_policy_queries: AtomicU64::new(0),
     });
@@ -61,7 +143,11 @@ pub fn record_trusted_cdhash(cdhash: [u8; CS_CDHASH_LEN]) {
         return;
     }
     let inner = global_amfi_inner();
-    inner.trusted_cdhashes.lock().insert(cdhash);
+    let mut shard = inner.shards[amfi_trust_shard_index(&cdhash)].0.write();
+    if shard.insert(cdhash) {
+        inner.active_cdhashes.fetch_add(1, Ordering::Release);
+        AMFI_ACTIVE_CDHASHES.fetch_add(1, Ordering::Release);
+    }
     inner.verified_binaries.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -73,7 +159,17 @@ pub fn is_cdhash_in_trust_cache(cdhash: &[u8; CS_CDHASH_LEN]) -> bool {
     {
         return true;
     }
-    global_amfi_inner().trusted_cdhashes.lock().contains(cdhash)
+    if !HAS_GLOBAL_AMFI_CACHE.load(Ordering::Acquire)
+        || AMFI_ACTIVE_CDHASHES.load(Ordering::Acquire) == 0
+    {
+        return false;
+    }
+    let inner = global_amfi_inner();
+    let hit = inner.shards[amfi_trust_shard_index(cdhash)]
+        .0
+        .read()
+        .contains(cdhash);
+    hit
 }
 
 /// Performs full-file `LC_CODE_SIGNATURE` + `CS_CodeDirectory` all-page SHA-256 verification

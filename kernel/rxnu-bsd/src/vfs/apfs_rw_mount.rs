@@ -28,7 +28,7 @@ const DATA_VOL_DEFAULT_FSID0: i32 = 0x0100_0010;
 
 pub enum RwApfsBackend {
     Legacy {
-        vol: IrqSpinLock<ApfsVolume>,
+        vol: IrqRwLock<ApfsVolume>,
         dev: Option<Arc<dyn BlockDevice>>,
     },
     Native(Arc<IrqSpinLock<NativeApfsVolume>>),
@@ -52,7 +52,7 @@ impl MountedRwApfsDataVolume {
     pub fn telemetry_tuple(&self) -> (String, u64, u64, u64, u64, u64, u16) {
         match &self.backend {
             RwApfsBackend::Legacy { vol, .. } => {
-                let v = vol.lock();
+                let v = vol.read();
                 (
                     self.bsd_dev.clone(),
                     v.transaction_xid(),
@@ -244,7 +244,7 @@ impl RamFs {
         self.hydrate_data_xattrs(all_xattrs);
         *self.apfs_data_rw.lock() = Some(Arc::new(MountedRwApfsDataVolume {
             backend: RwApfsBackend::Legacy {
-                vol: IrqSpinLock::new(vol),
+                vol: IrqRwLock::new(vol),
                 dev,
             },
             bsd_dev: String::from(bsd_dev),

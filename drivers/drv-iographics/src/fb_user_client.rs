@@ -108,7 +108,7 @@ impl UserClient for IoFramebufferUserClient {
                 let mode = args.scalars_in[0] as i32;
                 let depth = args.scalars_in[1] as i32;
                 let _ = self.core.find_mode(mode).ok_or(KernReturn::IoBadArgument)?;
-                self.core.state.lock().startup_mode = (mode, depth);
+                self.core.state.write().startup_mode = (mode, depth);
                 Ok(())
             }
             K_IOFB_EXT_SET_DISPLAY_MODE => self.handle_set_display_mode(args),
@@ -149,7 +149,7 @@ impl UserClient for IoFramebufferUserClient {
                     return Err(KernReturn::IoBadArgument);
                 }
                 let mask = args.scalars_in.first().copied().unwrap_or(1);
-                self.core.state.lock().ack_notify_mask |= mask;
+                self.core.state.write().ack_notify_mask |= mask;
                 Ok(())
             }
             K_IOFB_EXT_SET_COLOR_CONVERT_TABLE => Err(KernReturn::IoUnsupported),
@@ -164,7 +164,7 @@ impl UserClient for IoFramebufferUserClient {
                 let val = self
                     .core
                     .state
-                    .lock()
+                    .read()
                     .attributes
                     .get(&attr)
                     .copied()
@@ -176,7 +176,7 @@ impl UserClient for IoFramebufferUserClient {
                 let attr = args.scalars_in[0] as u32;
                 let val = args.scalars_in[1];
                 let _ = self.core.backend.set_attribute(attr, val)?;
-                self.core.state.lock().attributes.insert(attr, val);
+                self.core.state.write().attributes.insert(attr, val);
                 Ok(())
             }
             K_IOFB_EXT_WS_START => {
@@ -211,7 +211,7 @@ impl UserClient for IoFramebufferUserClient {
             K_IOFB_CURSOR_MEMORY => {
                 let frames = {
                     let hw = self.core.backend.supports_hw_cursor();
-                    let mut st = self.core.state.lock();
+                    let mut st = self.core.state.write();
                     st.ensure_shmem(hw).phys_frames()
                 };
                 self.core.publish_window_server_once();
@@ -236,7 +236,7 @@ impl UserClient for IoFramebufferUserClient {
     ) -> Result<(), KernReturn> {
         self.core
             .state
-            .lock()
+            .write()
             .register_notify_port(notify_type, Arc::clone(&port), refcon);
         if notify_type == 0 {
             port.enqueue_message(MachMessage {
@@ -260,14 +260,14 @@ impl UserClient for IoFramebufferUserClient {
     fn add_client(&self, other: &Arc<dyn UserClient>) -> Result<(), KernReturn> {
         self.core
             .state
-            .lock()
+            .write()
             .linked_clients
             .push(other.client_class_name().to_string());
         Ok(())
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        self.core.state.lock().apply_properties(props)
+        self.core.state.write().apply_properties(props)
     }
 
     fn client_close(&self) {
@@ -278,7 +278,7 @@ impl UserClient for IoFramebufferUserClient {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                     Some(n.saturating_sub(1))
                 });
-            self.core.state.lock().notify_ports.clear();
+            self.core.state.write().notify_ports.clear();
             self.core.ws_started.store(false, Ordering::Release);
             self.core.server_open.store(false, Ordering::Release);
         }
@@ -317,7 +317,7 @@ impl UserClient for IoFramebufferSharedUserClient {
         match memory_type {
             K_IOFB_CURSOR_MEMORY => {
                 let hw = self.core.backend.supports_hw_cursor();
-                let frames = self.core.state.lock().ensure_shmem(hw).phys_frames();
+                let frames = self.core.state.write().ensure_shmem(hw).phys_frames();
                 if self.darwin_v3_rw {
                     self.core.publish_window_server_once();
                 }
@@ -325,7 +325,7 @@ impl UserClient for IoFramebufferSharedUserClient {
             }
             K_IOFB_SYSTEM_APERTURE if self.darwin_v3_rw => {
                 let hw = self.core.backend.supports_hw_cursor();
-                let frames = self.core.state.lock().ensure_shmem(hw).phys_frames();
+                let frames = self.core.state.write().ensure_shmem(hw).phys_frames();
                 self.core.publish_window_server_once();
                 Ok(SharedMemGrant::new(frames, true))
             }
@@ -352,13 +352,13 @@ impl UserClient for IoFramebufferSharedUserClient {
     ) -> Result<(), KernReturn> {
         self.core
             .state
-            .lock()
+            .write()
             .register_notify_port(notify_type, port, refcon);
         Ok(())
     }
 
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        self.core.state.lock().apply_properties(props)
+        self.core.state.write().apply_properties(props)
     }
 
     fn client_close(&self) {
@@ -371,7 +371,7 @@ impl UserClient for IoFramebufferSharedUserClient {
                 });
             self.core
                 .state
-                .lock()
+                .write()
                 .notify_ports
                 .retain(|(_, p, _)| p.is_active());
         }

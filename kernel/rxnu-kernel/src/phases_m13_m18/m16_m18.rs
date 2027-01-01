@@ -281,13 +281,18 @@ pub(crate) fn run_m17_verification_suite(
     let (cwnd_md, ssthresh_md) = stack.socket_congestion_info(cli).unwrap();
     assert_eq!(ssthresh_md, 2 * TCP_DEFAULT_MSS);
     assert_eq!(cwnd_md, TCP_DEFAULT_MSS + 15);
-    *LIVE_E1000E_STATE.lock() = Some((
-        Arc::clone(&e1000),
-        mac,
-        lease.yiaddr,
-        router_mac,
-        lease.router_ip,
-    ));
+    {
+        let mut g = LIVE_E1000E_STATE.write();
+        *g = Some((
+            Arc::clone(&e1000),
+            mac,
+            lease.yiaddr,
+            router_mac,
+            lease.router_ip,
+        ));
+        crate::phases_m19_m21::HAS_LIVE_E1000E_STATE
+            .store(true, core::sync::atomic::Ordering::Release);
+    }
     register_hw_network_hooks(Some(kernel_hw_ifconfig_report), Some(kernel_hw_e1000e_ping));
     kprintln!(
         "[M17 PASS 3/3] RFC 5681 TCP Congestion Control verified: Slow-Start cwnd={} -> AIMD cwnd={} -> RTO MD (ssthresh={}, cwnd={})",
@@ -344,10 +349,14 @@ pub(crate) fn run_m18_verification_suite(
         .expect("execve /bin/rxsh -c m18-tty-heap-suite");
     let m18_router = XnuSyscallRouter::new(Arc::clone(mig_server));
     m18_router.push_active_process(Arc::clone(&rxsh_proc));
-    *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+    {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        *g = Some(ActiveBsdProcessSession {
         router: Arc::clone(&m18_router),
         stats: SyscallStats::default(),
     });
+        crate::HAS_ACTIVE_BSD_SESSION.store(true, core::sync::atomic::Ordering::Release);
+    }
     register_syscall_handler(m4_bsd_process_syscall_dispatcher);
     register_page_fault_handler(Some(m4_bsd_process_page_fault_dispatcher));
 
@@ -362,7 +371,12 @@ pub(crate) fn run_m18_verification_suite(
     register_page_fault_handler(None);
     let _ = m18_router.pop_active_process();
     rxsh_proc.fds.lock().close_all();
-    let _ = ACTIVE_BSD_SESSION.lock().take();
+    let _ = {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        let taken = g.take();
+        crate::HAS_ACTIVE_BSD_SESSION.store(false, core::sync::atomic::Ordering::Release);
+        taken
+    };
     assert_eq!(rc, 0, "m18-tty-heap-suite must exit 0 (got {})", rc);
     assert_eq!(
         m18_vfs.captured_console_output().as_slice(),

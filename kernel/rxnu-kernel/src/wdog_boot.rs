@@ -22,13 +22,22 @@ use rxnu_bsd::hw_watchdog::{
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_WDOG_STATE: IrqSpinLock<Option<Arc<I6300EsbWatchdogController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_WDOG_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_WDOG_STATE: IrqRwLock<Option<Arc<I6300EsbWatchdogController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_wdog_state() -> Option<Arc<I6300EsbWatchdogController>> {
+    if !HAS_PROD_WDOG_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_WDOG_STATE.read().clone()
+}
 
 fn prod_hw_watchdog_hook(cmd: u32, arg: u32) -> Option<u32> {
-    let ctrl = PROD_WDOG_STATE.lock().clone()?;
+    let ctrl = get_prod_wdog_state()?;
     match cmd {
         WDOG_HW_CMD_SET_TIMEOUT => ctrl.set_timeout_secs(arg).ok(),
         WDOG_HW_CMD_PING_KEEPALIVE => ctrl.ping_keepalive().ok(),
@@ -48,7 +57,11 @@ pub(crate) fn init_i6300esb_watchdog_subsystem(
     if pci_mgr.register_driver(wdog_drv.clone()) > 0 {
         if let Some(ctrl) = wdog_drv.controller() {
             let fsts = vtd.fault_status().unwrap_or(0);
-            *PROD_WDOG_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_WDOG_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_WDOG_STATE.store(true, Ordering::Release);
+            }
             register_hw_watchdog_hook(Some(prod_hw_watchdog_hook));
             root_vfs.phase20.hw_watchdog.set_hw_attached(true, fsts);
             kprintln!(

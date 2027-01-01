@@ -8,7 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_vmxnet3_consts::*;
@@ -48,8 +49,9 @@ impl Vmxnet3HwHooks {
     }
 }
 
-static GLOBAL_PCI_VMXNET3_HW_HOOKS: IrqSpinLock<Vmxnet3HwHooks> =
-    IrqSpinLock::new(Vmxnet3HwHooks::empty());
+static HAS_PCI_VMXNET3_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_VMXNET3_HW_HOOKS: IrqRwLock<Vmxnet3HwHooks> =
+    IrqRwLock::new(Vmxnet3HwHooks::empty());
 
 /// Global static `/dev/vmxnet0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_VMXNET3: PciVmxnet3Subsystem = PciVmxnet3Subsystem::new();
@@ -61,17 +63,20 @@ pub fn register_pci_vmxnet3_hw_hooks(
     link_fn: Option<Vmxnet3HwLinkSpeedFn>,
     tx_fn: Option<Vmxnet3HwTxProbeFn>,
 ) {
-    *GLOBAL_PCI_VMXNET3_HW_HOOKS.lock() = Vmxnet3HwHooks {
+    let hooks = Vmxnet3HwHooks {
         mac_fn,
         link_fn,
         tx_fn,
     };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_VMXNET3_HW_HOOKS.write() = hooks;
+    HAS_PCI_VMXNET3_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `vmxnet3` hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_vmxnet3() -> bool {
-    GLOBAL_PCI_VMXNET3_HW_HOOKS.lock().is_present()
+    HAS_PCI_VMXNET3_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciVmxnet3Meta {
@@ -96,12 +101,12 @@ impl PciVmxnet3Meta {
     }
 }
 
-/// Kernel-wide `/dev/vmxnet0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/vmxnet0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live `vmxnet3` BAR0/BAR1 & Bus-Master TX-ring DMA bridge hooks, deterministic
 /// `10GbE` fallback state, and lock-free `SeqLock<PciVmxnet3BsdTelemetrySnapshot>` telemetry.
 pub struct PciVmxnet3Subsystem {
     telemetry_seqlock: SeqLock<PciVmxnet3BsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciVmxnet3Meta>,
+    meta: IrqRwLock<PciVmxnet3Meta>,
 }
 
 impl Default for PciVmxnet3Subsystem {
@@ -116,7 +121,7 @@ impl PciVmxnet3Subsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciVmxnet3BsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciVmxnet3Meta::new()),
+            meta: IrqRwLock::new(PciVmxnet3Meta::new()),
         }
     }
 
@@ -132,7 +137,7 @@ impl PciVmxnet3Subsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_vmxnet3();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.ver_mask = if ver_mask == 0 {
             VMXNET3_DEFAULT_VER_MASK
@@ -162,18 +167,22 @@ impl PciVmxnet3Subsystem {
     /// Returns `true` when PCIe `vmxnet3` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_vmxnet3()
+        self.meta.read().hw_attached || has_hw_pci_vmxnet3()
     }
 
     /// Samples live MAC and `(link_up, speed_mbps)` via registered `vmxnet3` hardware hooks when
     /// available, increments `info_queries` in `SeqLock`, and returns the 24-byte `Vmxnet3InfoWire`.
     pub fn query_nic_info_raw(&self) -> Vmxnet3InfoWire {
-        let hooks = *GLOBAL_PCI_VMXNET3_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VMXNET3_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VMXNET3_HW_HOOKS.read()
+        } else {
+            Vmxnet3HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_mac = hooks.mac_fn.and_then(|f| f());
         let hw_link = hooks.link_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some(mac) = hw_mac {
             if mac != [0u8; 6] {
                 m.snap.mac = mac;
@@ -210,13 +219,17 @@ impl PciVmxnet3Subsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_VMXNET3_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VMXNET3_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VMXNET3_HW_HOOKS.read()
+        } else {
+            Vmxnet3HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         if let Some(tx_fn) = hooks.tx_fn {
             let _ = tx_fn(frame);
         }
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.snap.tx_probes = m.snap.tx_probes.saturating_add(1);
         m.snap.tx_bytes = m.snap.tx_bytes.saturating_add(frame.len() as u64);
         let snap = m.sync_snapshot(hw_present);
@@ -311,7 +324,7 @@ impl PciVmxnet3Subsystem {
                     .map_err(Errno::from_kern_return)?;
                 let mut req = Vmxnet3TxProbeWire::decode(&raw).ok_or(Errno::Einval)?;
                 let frame_len = usize::try_from(req.frame_len).map_err(|_| Errno::Einval)?;
-                let src_mac = self.meta.lock().snap.mac;
+                let src_mac = self.meta.read().snap.mac;
                 let mut frame_buf = [0u8; VMXNET3_ETH_MAX_FRAME_LEN];
                 let frame = fill_vmxnet3_probe_frame(src_mac, frame_len, &mut frame_buf)
                     .ok_or(Errno::Einval)?;

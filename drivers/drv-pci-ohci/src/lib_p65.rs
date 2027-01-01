@@ -28,19 +28,28 @@ impl ServiceInstance for PciOhciController {
 /// `rio-kit` PCIe `Driver<PciBus>` wrapper binding Apple KeyLargo / Intrepid OHCI (`106b:003f`).
 pub struct PciOhciDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciOhciController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<PciOhciController>>>,
 }
 
 impl PciOhciDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
     pub fn controller(&self) -> Option<Arc<PciOhciController>> {
-        self.bound_ctrl.lock().clone()
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 
@@ -57,7 +66,8 @@ impl Driver<PciBus> for PciOhciDriver {
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciOhciController::probe_pci_device(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

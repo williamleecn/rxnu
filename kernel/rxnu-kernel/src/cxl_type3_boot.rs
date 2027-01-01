@@ -22,18 +22,27 @@ use rxnu_bsd::pci_cxl_type3::register_pci_cxl_type3_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_CXL_TYPE3_STATE: IrqSpinLock<Option<Arc<PciCxlType3Controller>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_CXL_TYPE3_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_CXL_TYPE3_STATE: IrqRwLock<Option<Arc<PciCxlType3Controller>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_cxl_type3_state() -> Option<Arc<PciCxlType3Controller>> {
+    if !HAS_PROD_CXL_TYPE3_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_CXL_TYPE3_STATE.read().clone()
+}
 
 fn prod_cxl_type3_info() -> Option<(u8, u32, u32, u64, u64)> {
-    let ctrl = PROD_CXL_TYPE3_STATE.lock().clone()?;
+    let ctrl = get_prod_cxl_type3_state()?;
     Some(ctrl.controller_info())
 }
 
 fn prod_cxl_type3_probe(opcode: u16, payload_in_len: u16) -> Option<(u32, u32, u64)> {
-    let ctrl = PROD_CXL_TYPE3_STATE.lock().clone()?;
+    let ctrl = get_prod_cxl_type3_state()?;
     ctrl.probe_mailbox_command(opcode, payload_in_len).ok()
 }
 
@@ -51,7 +60,11 @@ pub(crate) fn init_pci_cxl_type3_subsystem(
             let bdf = ctrl.bdf();
             let (pci_bus, total_mem_mb, lsa_size_kb, serial_number, iova) = ctrl.controller_info();
             let effective_bus = if bdf.bus != 0 { bdf.bus } else { pci_bus };
-            *PROD_CXL_TYPE3_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_CXL_TYPE3_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_CXL_TYPE3_STATE.store(true, Ordering::Release);
+            }
             register_pci_cxl_type3_hw_hooks(Some(prod_cxl_type3_info), Some(prod_cxl_type3_probe));
             root_vfs.phase35.pci_cxl_type3.attach_pci_presence(
                 true,

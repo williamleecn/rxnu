@@ -10,7 +10,8 @@
 #[path = "pci_mptsas_p63.rs"]
 mod pci_mptsas_p63;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_mptsas_consts::*;
@@ -46,8 +47,9 @@ impl MptsasHwHooks {
     }
 }
 
-static GLOBAL_PCI_MPTSAS_HW_HOOKS: IrqSpinLock<MptsasHwHooks> =
-    IrqSpinLock::new(MptsasHwHooks::empty());
+static HAS_PCI_MPTSAS_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_MPTSAS_HW_HOOKS: IrqRwLock<MptsasHwHooks> =
+    IrqRwLock::new(MptsasHwHooks::empty());
 
 /// Global static `/dev/mptsas0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_MPTSAS: PciMptsasSubsystem = PciMptsasSubsystem::new();
@@ -58,13 +60,16 @@ pub fn register_pci_mptsas_hw_hooks(
     info_fn: Option<MptsasHwInfoFn>,
     probe_fn: Option<MptsasHwProbeFn>,
 ) {
-    *GLOBAL_PCI_MPTSAS_HW_HOOKS.lock() = MptsasHwHooks { info_fn, probe_fn };
+    let hooks = MptsasHwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_MPTSAS_HW_HOOKS.write() = hooks;
+    HAS_PCI_MPTSAS_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `mptsas1068` (`1000:0054`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_mptsas() -> bool {
-    GLOBAL_PCI_MPTSAS_HW_HOOKS.lock().is_present()
+    HAS_PCI_MPTSAS_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciMptsasMeta {
@@ -114,13 +119,13 @@ impl PciMptsasMeta {
     }
 }
 
-/// Kernel-wide `/dev/mptsas0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/mptsas0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live LSI `SAS1068E` (`1000:0054`) secondary PCIe bus BAR1 MMIO & Fusion-MPT MPI
 /// DMA probe bridge hooks, deterministic MPI command counter fallback, and lock-free
 /// `SeqLock<PciMptsasBsdTelemetrySnapshot>` telemetry.
 pub struct PciMptsasSubsystem {
     telemetry_seqlock: SeqLock<PciMptsasBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciMptsasMeta>,
+    meta: IrqRwLock<PciMptsasMeta>,
 }
 
 impl Default for PciMptsasSubsystem {
@@ -137,7 +142,7 @@ impl PciMptsasSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciMptsasBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciMptsasMeta::new()),
+            meta: IrqRwLock::new(PciMptsasMeta::new()),
         }
     }
 
@@ -156,7 +161,7 @@ impl PciMptsasSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_mptsas();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.pci_bus = if pci_bus == 0 {
             MPTSAS_SECONDARY_BUS_DEFAULT
@@ -195,25 +200,29 @@ impl PciMptsasSubsystem {
     /// Returns `true` when PCI `mptsas1068` (`1000:0054`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_mptsas()
+        self.meta.read().hw_attached || has_hw_pci_mptsas()
     }
 
     /// Returns the cumulative completed Fusion-MPT MPI SCSI I/O operations tracked by the
     /// subsystem.
     #[inline]
     pub fn mpi_cmds_completed(&self) -> u32 {
-        self.meta.lock().mpi_cmds_completed
+        self.meta.read().mpi_cmds_completed
     }
 
     /// Samples `(pci_bus, sas_address, bar1_len_bytes, target0_blocks, dma_iova_base)` via
     /// `MptsasHwInfoFn` when registered, increments `info_queries` in `SeqLock`, and returns
     /// `MptsasInfoWire`.
     pub fn query_device_info_raw(&self) -> MptsasInfoWire {
-        let hooks = *GLOBAL_PCI_MPTSAS_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_MPTSAS_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_MPTSAS_HW_HOOKS.read()
+        } else {
+            MptsasHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, sas_address, bar1_len_bytes, target0_blocks, dma_iova_base)) = hw_info
         {
             if pci_bus != 0 {
@@ -285,13 +294,17 @@ impl PciMptsasSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_MPTSAS_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_MPTSAS_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_MPTSAS_HW_HOOKS.read()
+        } else {
+            MptsasHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_res = hooks
             .probe_fn
             .and_then(|f| f(op, target_id, probe_tag));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let (ioc_status, mpi_cmds_completed, product_or_blocks) = match hw_res {
             Some((status, completed, out_val)) => {
                 m.mpi_cmds_completed = completed;
@@ -316,7 +329,7 @@ impl PciMptsasSubsystem {
     /// recorded by the most recent `/dev/mptsas0` MPI DMA probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u32, u32, u64, u32, u32, u64) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_op,

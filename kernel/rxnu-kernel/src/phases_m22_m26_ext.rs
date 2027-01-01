@@ -157,7 +157,7 @@ pub(crate) fn run_m26_verification_suite(
 
     let (local_ip, gw_ip, gw_mac) = bind_vfs_net_stack_to_live_e1000e(macos_vfs)
         .expect("LIVE_E1000E_STATE must be initialized from Stage M17");
-    let (nic, _, _, _, _) = LIVE_E1000E_STATE.lock().clone().unwrap();
+    let (nic, _, _, _, _) = LIVE_E1000E_STATE.read().clone().unwrap();
     let (tx_before, rx_before) = nic.counters();
 
     // Seed Darwin `/private/etc/hosts` & `/private/etc/resolv.conf` into writable VFS overlay!

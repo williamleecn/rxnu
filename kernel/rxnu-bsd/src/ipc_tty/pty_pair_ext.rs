@@ -5,6 +5,7 @@
 
 use alloc::vec::Vec;
 
+use core::sync::atomic::Ordering;
 use crate::errno::{BsdResult, Errno};
 use crate::ipc_tty::{insert_holder_pid, DarwinTermios};
 use crate::tty_consts::*;
@@ -16,7 +17,7 @@ impl PtyPair {
         if dst.is_empty() {
             return Ok(0);
         }
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         if g.slave_to_master.is_empty() {
             if g.slave_ever_opened && g.slaves_open == 0 {
                 return Ok(0);
@@ -38,12 +39,12 @@ impl PtyPair {
     }
 
     pub fn drain_echo_bytes(&self) -> Vec<u8> {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         g.slave_to_master.drain(..).collect()
     }
 
     pub fn write_slave(&self, src: &[u8]) -> BsdResult<usize> {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         let onlcr = (g.termios.c_oflag & OPOST) != 0 && (g.termios.c_oflag & ONLCR) != 0;
         for &b in src {
             if b == b'\n' && onlcr {
@@ -58,7 +59,7 @@ impl PtyPair {
         if dst.is_empty() {
             return Ok(0);
         }
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         let icanon = (g.termios.c_lflag & ICANON) != 0;
         if g.master_to_slave.is_empty() {
             if g.pending_eof > 0 {
@@ -88,7 +89,7 @@ impl PtyPair {
     }
 
     pub fn flush_queues(&self, rw_flags: i32) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         if rw_flags == 0 || (rw_flags & 1) != 0 {
             g.canon_line_buf.clear();
             g.master_to_slave.clear();
@@ -98,22 +99,19 @@ impl PtyPair {
         }
     }
 
+    #[inline]
     pub fn raw_slave_unread_bytes(&self) -> usize {
-        self.inner.lock().master_to_slave.len()
+        self.raw_slave_unread_atomic.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn readable_slave_bytes(&self) -> usize {
-        let g = self.inner.lock();
-        let len = g.master_to_slave.len();
-        if len == 0 && g.pending_eof > 0 && !(g.master_ever_opened && g.masters_open == 0) {
-            1
-        } else {
-            len
-        }
+        self.slave_readable_atomic.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn readable_master_bytes(&self) -> usize {
-        self.inner.lock().slave_to_master.len()
+        self.master_readable_atomic.load(Ordering::Acquire)
     }
 
     pub fn winsize_bytes(&self) -> [u8; 8] {
@@ -164,7 +162,7 @@ impl PtyPair {
     }
 
     pub fn set_termios(&self, t: DarwinTermios, flush_input: bool) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         if (t.c_lflag & ICANON) == 0 && !g.canon_line_buf.is_empty() {
             let rem = core::mem::take(&mut g.canon_line_buf);
             g.master_to_slave.extend(rem);

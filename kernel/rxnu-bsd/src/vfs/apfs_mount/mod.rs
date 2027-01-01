@@ -26,11 +26,11 @@ impl RamFs {
 
     pub fn mount_streaming_apfs_volume(
         &self,
-        vol: Arc<IrqSpinLock<ApfsStreamingVolume>>,
+        vol: Arc<IrqRwLock<ApfsStreamingVolume>>,
         mount_as_root_overlay: bool,
     ) -> BsdResult<(usize, usize, usize)> {
         let (clean_vol, catalog) = {
-            let vg = vol.lock();
+            let vg = vol.read();
             let cv = vg.volume_name().replace(' ', "");
             let cat = vg.export_catalog_entries().map_err(|_| Errno::Eio)?;
             (cv, cat)

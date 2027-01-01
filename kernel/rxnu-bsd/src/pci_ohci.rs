@@ -8,7 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_ohci_consts::*;
@@ -47,8 +48,9 @@ impl OhciHwHooks {
     }
 }
 
-static GLOBAL_PCI_OHCI_HW_HOOKS: IrqSpinLock<OhciHwHooks> =
-    IrqSpinLock::new(OhciHwHooks::empty());
+static HAS_PCI_OHCI_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_OHCI_HW_HOOKS: IrqRwLock<OhciHwHooks> =
+    IrqRwLock::new(OhciHwHooks::empty());
 
 /// Global static `/dev/ohci0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_OHCI: PciOhciSubsystem = PciOhciSubsystem::new();
@@ -60,17 +62,20 @@ pub fn register_pci_ohci_hw_hooks(
     port_fn: Option<OhciHwPortStatusFn>,
     desc_fn: Option<OhciHwGetDevDescFn>,
 ) {
-    *GLOBAL_PCI_OHCI_HW_HOOKS.lock() = OhciHwHooks {
+    let hooks = OhciHwHooks {
         frame_fn,
         port_fn,
         desc_fn,
     };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_OHCI_HW_HOOKS.write() = hooks;
+    HAS_PCI_OHCI_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `pci-ohci` hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_ohci() -> bool {
-    GLOBAL_PCI_OHCI_HW_HOOKS.lock().is_present()
+    HAS_PCI_OHCI_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciOhciMeta {
@@ -95,12 +100,12 @@ impl PciOhciMeta {
     }
 }
 
-/// Kernel-wide `/dev/ohci0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/ohci0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live OHCI BAR0 & Bus-Master ED/TD DMA bridge hooks, deterministic USB 1.1
 /// Apple root-hub fallback, and lock-free `SeqLock<PciOhciBsdTelemetrySnapshot>` telemetry.
 pub struct PciOhciSubsystem {
     telemetry_seqlock: SeqLock<PciOhciBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciOhciMeta>,
+    meta: IrqRwLock<PciOhciMeta>,
 }
 
 impl Default for PciOhciSubsystem {
@@ -115,7 +120,7 @@ impl PciOhciSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciOhciBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciOhciMeta::new()),
+            meta: IrqRwLock::new(PciOhciMeta::new()),
         }
     }
 
@@ -130,7 +135,7 @@ impl PciOhciSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_ohci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.revision = if revision == 0 { OHCI_REV_1_0 } else { revision };
         m.snap.num_ports = if num_ports == 0 {
@@ -151,17 +156,21 @@ impl PciOhciSubsystem {
     /// Returns `true` when PCIe `pci-ohci` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_ohci()
+        self.meta.read().hw_attached || has_hw_pci_ohci()
     }
 
     /// Samples hardware frame number via `OhciHwFrameNumFn` when registered (else monotonic
     /// counter `& 0xFFFF`), increments `frame_queries` in `SeqLock`, and returns `OhciHcInfoWire`.
     pub fn query_hc_info_raw(&self) -> OhciHcInfoWire {
-        let hooks = *GLOBAL_PCI_OHCI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_OHCI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_OHCI_HW_HOOKS.read()
+        } else {
+            OhciHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_frame = hooks.frame_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.fallback_frame_counter = m.fallback_frame_counter.wrapping_add(1);
         let frame_number = hw_frame.unwrap_or((m.fallback_frame_counter & 0xFFFF) as u16);
         m.snap.frame_queries = m.snap.frame_queries.saturating_add(1);
@@ -184,12 +193,16 @@ impl PciOhciSubsystem {
     /// delegating to `OhciHwPortStatusFn` when registered (else `0x0103` powered+connected on
     /// port `0`, `0x0100` powered on others) and incrementing `port_probes` in `SeqLock`.
     pub fn query_port_status_raw(&self, port_idx: u8) -> BsdResult<u32> {
-        let num_ports = self.meta.lock().snap.num_ports;
+        let num_ports = self.meta.read().snap.num_ports;
         if port_idx >= num_ports {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_OHCI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_OHCI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_OHCI_HW_HOOKS.read()
+        } else {
+            OhciHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let fallback_st = if port_idx == 0 {
             OHCI_RH_PORT_POWERED_CONNECTED
@@ -201,7 +214,7 @@ impl PciOhciSubsystem {
             .and_then(|f| f(port_idx))
             .unwrap_or(fallback_st);
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if port_idx >= m.snap.num_ports {
             return Err(Errno::Einval);
         }
@@ -219,19 +232,23 @@ impl PciOhciSubsystem {
         &self,
         port_idx: u8,
     ) -> BsdResult<[u8; OHCI_USB_DEV_DESC_LEN]> {
-        let num_ports = self.meta.lock().snap.num_ports;
+        let num_ports = self.meta.read().snap.num_ports;
         if port_idx >= num_ports {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_OHCI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_OHCI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_OHCI_HW_HOOKS.read()
+        } else {
+            OhciHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let desc = hooks
             .desc_fn
             .and_then(|f| f(port_idx))
             .unwrap_or(OHCI_FALLBACK_APPLE_DEV_DESC);
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if port_idx >= m.snap.num_ports {
             return Err(Errno::Einval);
         }

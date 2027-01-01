@@ -146,7 +146,7 @@ impl UserClient for IoHidUserClient {
         let mut ports_to_wake = Vec::new();
         let mut updated_hid_bounds: Option<(u32, u32)> = None;
         {
-            let mut st = self.core.state.lock();
+            let mut st = self.core.state.write();
             match selector {
                 K_IOHID_UC_EXT_OPEN => {
                     st.server_opened = true;
@@ -356,7 +356,7 @@ impl UserClient for IoHidUserClient {
         if memory_type != K_IOHID_GLOBAL_MEMORY {
             return Err(KernReturn::IoUnsupported);
         }
-        let frames = self.core.state.lock().ev_globals.phys_frames();
+        let frames = self.core.state.read().ev_globals.phys_frames();
         Ok(SharedMemGrant::new(frames, true))
     }
 
@@ -370,7 +370,7 @@ impl UserClient for IoHidUserClient {
         port: Arc<IpcPort>,
         refcon: u64,
     ) -> Result<(), KernReturn> {
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         st.notify_ports.retain(|e| e.client_id != self.client_id);
         st.notify_ports.push(HidNotifyEntry {
             client_id: self.client_id,
@@ -385,7 +385,7 @@ impl UserClient for IoHidUserClient {
         let OsValue::Dict(entries) = props else {
             return Err(KernReturn::IoBadArgument);
         };
-        let mut st = self.core.state.lock();
+        let mut st = self.core.state.write();
         for (k, v) in entries {
             st.set_param(k.clone(), v.clone());
         }
@@ -395,7 +395,7 @@ impl UserClient for IoHidUserClient {
     fn client_close(&self) {
         self.core
             .state
-            .lock()
+            .write()
             .notify_ports
             .retain(|e| e.client_id != self.client_id);
     }

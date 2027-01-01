@@ -13,8 +13,9 @@ use crate::errno::{BsdResult, Errno};
 pub use crate::tty_consts::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, IrqSpinGuard};
 
 const PTY_HANDLE_SHARDS: usize = 16;
 
@@ -239,10 +240,56 @@ struct PipeInner {
 pub struct PipeBuffer {
     handle_id: u64,
     inner: IrqSpinLock<PipeInner>,
+    readable_bytes_atomic: AtomicUsize,
+    open_writers_atomic: AtomicUsize,
+    open_readers_atomic: AtomicUsize,
+}
+
+struct PipeInnerGuard<'a> {
+    pipe: &'a PipeBuffer,
+    guard: IrqSpinGuard<'a, PipeInner>,
+}
+
+impl Deref for PipeInnerGuard<'_> {
+    type Target = PipeInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for PipeInnerGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for PipeInnerGuard<'_> {
+    fn drop(&mut self) {
+        self.pipe
+            .readable_bytes_atomic
+            .store(self.guard.buf.len(), Ordering::Release);
+        self.pipe
+            .open_writers_atomic
+            .store(self.guard.writers_open, Ordering::Release);
+        self.pipe
+            .open_readers_atomic
+            .store(self.guard.readers_open, Ordering::Release);
+    }
 }
 
 impl PipeBuffer {
     pub const MAX_PIPE_BUFFER_BYTES: usize = 256 * 1024;
+
+    #[inline]
+    fn lock_inner_mut(&self) -> PipeInnerGuard<'_> {
+        PipeInnerGuard {
+            pipe: self,
+            guard: self.inner.lock(),
+        }
+    }
 
     #[inline]
     pub fn kernel_handle_id(&self) -> u64 {
@@ -260,6 +307,9 @@ impl PipeBuffer {
                 writer_pids: [0; 4],
                 pid_overflow: false,
             }),
+            readable_bytes_atomic: AtomicUsize::new(0),
+            open_writers_atomic: AtomicUsize::new(0),
+            open_readers_atomic: AtomicUsize::new(0),
         })
     }
 
@@ -274,15 +324,18 @@ impl PipeBuffer {
                 writer_pids: [0; 4],
                 pid_overflow: false,
             }),
+            readable_bytes_atomic: AtomicUsize::new(0),
+            open_writers_atomic: AtomicUsize::new(1),
+            open_readers_atomic: AtomicUsize::new(1),
         })
     }
 
     pub fn add_reader(&self) {
-        self.inner.lock().readers_open += 1;
+        self.lock_inner_mut().readers_open += 1;
     }
 
     pub fn remove_reader(&self) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         g.readers_open = g.readers_open.saturating_sub(1);
         if g.readers_open == 0 {
             g.reader_pids = [0; 4];
@@ -290,11 +343,11 @@ impl PipeBuffer {
     }
 
     pub fn add_writer(&self) {
-        self.inner.lock().writers_open += 1;
+        self.lock_inner_mut().writers_open += 1;
     }
 
     pub fn remove_writer(&self) {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         g.writers_open = g.writers_open.saturating_sub(1);
         if g.writers_open == 0 {
             g.writer_pids = [0; 4];
@@ -338,7 +391,7 @@ impl PipeBuffer {
     }
 
     pub fn write(&self, src: &[u8]) -> BsdResult<usize> {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         if g.readers_open == 0 {
             return Err(Errno::Epipe);
         }
@@ -357,7 +410,7 @@ impl PipeBuffer {
     }
 
     pub fn read(&self, dst: &mut [u8]) -> BsdResult<usize> {
-        let mut g = self.inner.lock();
+        let mut g = self.lock_inner_mut();
         if g.buf.is_empty() {
             if g.writers_open == 0 {
                 return Ok(0);
@@ -375,15 +428,18 @@ impl PipeBuffer {
         Ok(n)
     }
 
+    #[inline]
     pub fn readable_bytes(&self) -> usize {
-        self.inner.lock().buf.len()
+        self.readable_bytes_atomic.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn has_open_writers(&self) -> bool {
-        self.inner.lock().writers_open > 0
+        self.open_writers_atomic.load(Ordering::Acquire) > 0
     }
 
+    #[inline]
     pub fn has_open_readers(&self) -> bool {
-        self.inner.lock().readers_open > 0
+        self.open_readers_atomic.load(Ordering::Acquire) > 0
     }
 }

@@ -23,13 +23,22 @@ use rxnu_bsd::pci_virtio_9p::register_pci_virtio_9p_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VIRTIO_9P_STATE: IrqSpinLock<Option<Arc<PciVirtio9pController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_VIRTIO_9P_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VIRTIO_9P_STATE: IrqRwLock<Option<Arc<PciVirtio9pController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_virtio_9p_state() -> Option<Arc<PciVirtio9pController>> {
+    if !HAS_PROD_VIRTIO_9P_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VIRTIO_9P_STATE.read().clone()
+}
 
 fn prod_virtio_9p_info() -> Option<(u8, [u8; 16], u8, u32, u64, u64)> {
-    let ctrl = PROD_VIRTIO_9P_STATE.lock().clone()?;
+    let ctrl = get_prod_virtio_9p_state()?;
     Some(ctrl.controller_info())
 }
 
@@ -38,7 +47,7 @@ fn prod_virtio_9p_rpc_probe(
     requested_msize: u32,
     probe_cookie: u64,
 ) -> Option<(u32, u32, u64)> {
-    let ctrl = PROD_VIRTIO_9P_STATE.lock().clone()?;
+    let ctrl = get_prod_virtio_9p_state()?;
     ctrl.submit_rpc_probe(op, requested_msize, probe_cookie).ok()
 }
 
@@ -57,7 +66,11 @@ pub(crate) fn init_pci_virtio_9p_subsystem(
             let (pci_bus, mount_tag, mount_tag_len, negotiated_msize, bar4_len_bytes, iova) =
                 ctrl.controller_info();
             let effective_bus = if bdf.bus != 0 { bdf.bus } else { pci_bus };
-            *PROD_VIRTIO_9P_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VIRTIO_9P_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VIRTIO_9P_STATE.store(true, Ordering::Release);
+            }
             register_pci_virtio_9p_hw_hooks(
                 Some(prod_virtio_9p_info),
                 Some(prod_virtio_9p_rpc_probe),

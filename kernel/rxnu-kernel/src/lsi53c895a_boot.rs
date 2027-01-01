@@ -21,13 +21,22 @@ use rxnu_bsd::pci_lsi53c895a::register_pci_lsi53c895a_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_LSI53C_STATE: IrqSpinLock<Option<Arc<PciLsi53c895aController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_LSI53C_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_LSI53C_STATE: IrqRwLock<Option<Arc<PciLsi53c895aController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_lsi53c_state() -> Option<Arc<PciLsi53c895aController>> {
+    if !HAS_PROD_LSI53C_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_LSI53C_STATE.read().clone()
+}
 
 fn prod_lsi53c_info() -> Option<(u8, u32, u32)> {
-    let ctrl = PROD_LSI53C_STATE.lock().clone()?;
+    let ctrl = get_prod_lsi53c_state()?;
     Some((
         ctrl.initiator_id(),
         ctrl.scratcha_signature(),
@@ -36,7 +45,7 @@ fn prod_lsi53c_info() -> Option<(u8, u32, u32)> {
 }
 
 fn prod_lsi53c_scripts(opcode: u8) -> Option<u32> {
-    let ctrl = PROD_LSI53C_STATE.lock().clone()?;
+    let ctrl = get_prod_lsi53c_state()?;
     ctrl.stage_scripts_probe(opcode).ok()
 }
 
@@ -54,7 +63,11 @@ pub(crate) fn init_pci_lsi53c895a_subsystem(
             let initiator = ctrl.initiator_id();
             let scratcha = ctrl.scratcha_signature();
             let sram_bytes = ctrl.scripts_ram_bytes();
-            *PROD_LSI53C_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_LSI53C_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_LSI53C_STATE.store(true, Ordering::Release);
+            }
             register_pci_lsi53c895a_hw_hooks(Some(prod_lsi53c_info), Some(prod_lsi53c_scripts));
             root_vfs.phase32.pci_lsi53c895a.attach_pci_presence(
                 true,

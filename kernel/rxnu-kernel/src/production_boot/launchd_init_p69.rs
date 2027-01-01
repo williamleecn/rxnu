@@ -148,7 +148,11 @@ pub(crate) fn finalize_mounted_root(
         mounted_root_outer_disk,
         ahci_test_tools_uc,
     ) {
-        *PROD_GOP_VT0.lock() = None;
+        {
+            let mut g = PROD_GOP_VT0.write();
+            *g = None;
+            HAS_PROD_GOP_VT0.store(false, Ordering::Release);
+        }
         render_gop_boot_splash(gop_backend, ctx.boot_info().framebuffer, 75, false);
     } else {
         init_gop_vt0_console_sink(ctx.boot_info().framebuffer);

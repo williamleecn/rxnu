@@ -20,21 +20,31 @@ use rxnu_bsd::sdhci_mmc::register_sdhci_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 const SDHCI_DEFAULT_QEMU_SECTORS: u64 = 32_768; // 16 MiB (`32,768` x `512B`)
 
-static PROD_SDHCI_STATE: IrqSpinLock<Option<Arc<SdhciPciController>>> = IrqSpinLock::new(None);
+static HAS_PROD_SDHCI_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_SDHCI_STATE: IrqRwLock<Option<Arc<SdhciPciController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_sdhci_state() -> Option<Arc<SdhciPciController>> {
+    if !HAS_PROD_SDHCI_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_SDHCI_STATE.read().clone()
+}
 
 fn prod_sdhci_read_sector(lba: u32, dst: &mut [u8; 512]) -> bool {
-    let Some(ctrl) = PROD_SDHCI_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_sdhci_state() else {
         return false;
     };
     ctrl.read_sector_512(lba, dst).is_ok()
 }
 
 fn prod_sdhci_write_sector(lba: u32, src: &[u8; 512]) -> bool {
-    let Some(ctrl) = PROD_SDHCI_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_sdhci_state() else {
         return false;
     };
     ctrl.write_sector_512(lba, src).is_ok()
@@ -54,7 +64,11 @@ pub(crate) fn init_sdhci_pci_subsystem(
             let spec_ver = ctrl.spec_version();
             let caps = ctrl.capabilities();
             let card_ready = ctrl.is_card_ready();
-            *PROD_SDHCI_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_SDHCI_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_SDHCI_STATE.store(true, Ordering::Release);
+            }
             if card_ready {
                 register_sdhci_hw_hooks(
                     Some(prod_sdhci_read_sector),

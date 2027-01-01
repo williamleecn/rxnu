@@ -31,6 +31,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(feature = "ktest", feature = "interactive-shell"))]
+use core::sync::atomic::AtomicBool;
 
 use bus_pcie::{enable_pcie_msi_for_device, enumerate_pcie_ecam, PciBus, PciRkextKernelApi};
 use bus_xhci::{XhciDriver, XHCI_IOVA_BASE, XHCI_MSIX_VECTOR};
@@ -91,7 +93,7 @@ use rxnu_hal::kmod::{default_kernel_symbol_allowlist, RKEXT_DYNAMIC_WINDOW_START
 use rxnu_hal::mm::{
     alloc_frame, allocated_frame_count, dealloc_frame, kernel_heap_stats, PagePerms,
 };
-use rxnu_hal::sync::{IrqSpinLock, Revocable, SleepMutex};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SleepMutex};
 use rxnu_hal::time::{monotonic_ns, snapshot_commpage_time};
 use rxnu_hal::{kprintln, rxnu_entry, HalContext, HalError};
 use rxnu_mach::vm::{MachTaskContext, SharedCowFrame, VmProt};
@@ -129,7 +131,9 @@ struct ActiveRing3Session {
 }
 
 #[cfg(any(feature = "ktest", feature = "interactive-shell"))]
-static ACTIVE_RING3_SESSION: IrqSpinLock<Option<ActiveRing3Session>> = IrqSpinLock::new(None);
+static HAS_ACTIVE_RING3_SESSION: AtomicBool = AtomicBool::new(false);
+#[cfg(any(feature = "ktest", feature = "interactive-shell"))]
+static ACTIVE_RING3_SESSION: IrqRwLock<Option<ActiveRing3Session>> = IrqRwLock::new(None);
 
 #[cfg(any(feature = "ktest", feature = "interactive-shell"))]
 struct ActiveBsdProcessSession {
@@ -138,7 +142,9 @@ struct ActiveBsdProcessSession {
 }
 
 #[cfg(any(feature = "ktest", feature = "interactive-shell"))]
-static ACTIVE_BSD_SESSION: IrqSpinLock<Option<ActiveBsdProcessSession>> = IrqSpinLock::new(None);
+static HAS_ACTIVE_BSD_SESSION: AtomicBool = AtomicBool::new(false);
+#[cfg(any(feature = "ktest", feature = "interactive-shell"))]
+static ACTIVE_BSD_SESSION: IrqRwLock<Option<ActiveBsdProcessSession>> = IrqRwLock::new(None);
 
 #[cfg(any(feature = "ktest", feature = "interactive-shell"))]
 fn m3_ring3_syscall_dispatcher(frame: &SyscallFrame) -> SyscallAction {
@@ -147,7 +153,10 @@ fn m3_ring3_syscall_dispatcher(frame: &SyscallFrame) -> SyscallAction {
         XnuSyscall::UnixBsd(1) => SyscallAction::ExitRing3Session(frame.arg0_rdi as i64),
         XnuSyscall::IokitUserClientTrap => {
             let (srv, task) = {
-                let mut g = ACTIVE_RING3_SESSION.lock();
+                if !HAS_ACTIVE_RING3_SESSION.load(Ordering::Acquire) {
+                    return SyscallAction::ReturnToUser(KernReturn::Failure.code() as i64);
+                }
+                let mut g = ACTIVE_RING3_SESSION.write();
                 let Some(sess) = g.as_mut() else {
                     return SyscallAction::ReturnToUser(KernReturn::Failure.code() as i64);
                 };
@@ -173,7 +182,10 @@ fn m3_ring3_syscall_dispatcher(frame: &SyscallFrame) -> SyscallAction {
         }
         XnuSyscall::MachTrap(n) if n == MACH_TRAP_MACH_MSG || n == MACH_TRAP_MACH_MSG2 => {
             let (srv, task) = {
-                let mut g = ACTIVE_RING3_SESSION.lock();
+                if !HAS_ACTIVE_RING3_SESSION.load(Ordering::Acquire) {
+                    return SyscallAction::ReturnToUser(KernReturn::Failure.code() as i64);
+                }
+                let mut g = ACTIVE_RING3_SESSION.write();
                 let Some(sess) = g.as_mut() else {
                     return SyscallAction::ReturnToUser(KernReturn::Failure.code() as i64);
                 };
@@ -210,8 +222,11 @@ fn m3_ring3_syscall_dispatcher(frame: &SyscallFrame) -> SyscallAction {
 
 #[cfg(any(feature = "ktest", feature = "interactive-shell"))]
 fn m4_bsd_process_page_fault_dispatcher(cr2: u64, err_code: u64, cr3_phys: u64) -> bool {
+    if !HAS_ACTIVE_BSD_SESSION.load(Ordering::Acquire) {
+        return false;
+    }
     let router = {
-        let g = ACTIVE_BSD_SESSION.lock();
+        let g = ACTIVE_BSD_SESSION.read();
         let Some(sess) = g.as_ref() else {
             return false;
         };
@@ -222,8 +237,11 @@ fn m4_bsd_process_page_fault_dispatcher(cr2: u64, err_code: u64, cr3_phys: u64) 
 
 #[cfg(any(feature = "ktest", feature = "interactive-shell"))]
 fn m4_bsd_process_syscall_dispatcher(frame: &SyscallFrame) -> SyscallAction {
+    if !HAS_ACTIVE_BSD_SESSION.load(Ordering::Acquire) {
+        return SyscallAction::ReturnBsdError(Errno::Esrch.code());
+    }
     let router = {
-        let g = ACTIVE_BSD_SESSION.lock();
+        let g = ACTIVE_BSD_SESSION.read();
         let Some(sess) = g.as_ref() else {
             return SyscallAction::ReturnBsdError(Errno::Esrch.code());
         };
@@ -231,7 +249,7 @@ fn m4_bsd_process_syscall_dispatcher(frame: &SyscallFrame) -> SyscallAction {
     };
     let mut local_stats = SyscallStats::default();
     let action = router.dispatch_active(frame, &mut local_stats);
-    if let Some(sess) = ACTIVE_BSD_SESSION.lock().as_mut() {
+    if let Some(sess) = ACTIVE_BSD_SESSION.write().as_mut() {
         sess.stats.mach_traps += local_stats.mach_traps;
         sess.stats.bsd_syscalls += local_stats.bsd_syscalls;
         sess.stats.mdep_traps += local_stats.mdep_traps;

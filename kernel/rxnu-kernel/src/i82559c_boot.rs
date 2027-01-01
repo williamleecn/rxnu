@@ -22,18 +22,27 @@ use rxnu_bsd::pci_i82559c::register_pci_i82559c_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_I82559C_STATE: IrqSpinLock<Option<Arc<PciI82559cController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_I82559C_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_I82559C_STATE: IrqRwLock<Option<Arc<PciI82559cController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_i82559c_state() -> Option<Arc<PciI82559cController>> {
+    if !HAS_PROD_I82559C_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_I82559C_STATE.read().clone()
+}
 
 fn prod_i82559c_info() -> Option<(u8, [u8; 6], u16, u64, u64)> {
-    let ctrl = PROD_I82559C_STATE.lock().clone()?;
+    let ctrl = get_prod_i82559c_state()?;
     Some(ctrl.controller_info())
 }
 
 fn prod_i82559c_dma_probe(op: u32, payload_len: u32, probe_cookie: u64) -> Option<(u32, u32, u64)> {
-    let ctrl = PROD_I82559C_STATE.lock().clone()?;
+    let ctrl = get_prod_i82559c_state()?;
     ctrl.submit_dma_probe(op, payload_len, probe_cookie).ok()
 }
 
@@ -51,7 +60,11 @@ pub(crate) fn init_pci_i82559c_subsystem(
             let bdf = ctrl.bdf();
             let (pci_bus, mac, speed_mbps, bar0_len_bytes, iova) = ctrl.controller_info();
             let effective_bus = if bdf.bus != 0 { bdf.bus } else { pci_bus };
-            *PROD_I82559C_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_I82559C_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_I82559C_STATE.store(true, Ordering::Release);
+            }
             register_pci_i82559c_hw_hooks(
                 Some(prod_i82559c_info),
                 Some(prod_i82559c_dma_probe),

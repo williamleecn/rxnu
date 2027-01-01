@@ -266,11 +266,15 @@ pub(crate) fn run_m3_verification_suite(
     ];
 
     register_syscall_handler(m3_ring3_syscall_dispatcher);
-    *ACTIVE_RING3_SESSION.lock() = Some(ActiveRing3Session {
+    {
+        let mut g = ACTIVE_RING3_SESSION.write();
+        *g = Some(ActiveRing3Session {
         mig_server: Arc::clone(&mig_server),
         task: Arc::clone(&task),
         syscalls_handled: 0,
     });
+        crate::HAS_ACTIVE_RING3_SESSION.store(true, core::sync::atomic::Ordering::Release);
+    }
 
     let ring3_exit = execute_ring3_trampoline(
         &RING3_PROGRAM,
@@ -283,9 +287,12 @@ pub(crate) fn run_m3_verification_suite(
     .expect("CPL=3 Ring 3 trampoline execution");
     assert_eq!(ring3_exit, 0x33);
 
-    let syscalls_dispatched = ACTIVE_RING3_SESSION
-        .lock()
-        .take()
+    let syscalls_dispatched = {
+        let mut g = ACTIVE_RING3_SESSION.write();
+        let taken = g.take();
+        crate::HAS_ACTIVE_RING3_SESSION.store(false, core::sync::atomic::Ordering::Release);
+        taken
+        }
         .expect("active session")
         .syscalls_handled;
     assert_eq!(syscalls_dispatched, 2);

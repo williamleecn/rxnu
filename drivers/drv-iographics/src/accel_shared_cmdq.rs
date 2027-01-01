@@ -14,7 +14,7 @@ use core::sync::atomic::Ordering;
 
 use rio_kit::{MemCacheMode, MethodArgs, MethodSpec, RegistryEntry, SharedMemGrant, UserClient};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use super::{any_method, read_le_u32};
@@ -68,7 +68,7 @@ pub(crate) struct SharedClientState {
 /// `IoSurfaceSharedRegistry::surface_phys_frames`, shmem, MTLEvent, KBL `0x100..=0x107`, TGL `0x14..=0x1C`).
 pub struct IoAccelSharedUserClient {
     pub(crate) core: Arc<AccelCore>,
-    pub(crate) state: IrqSpinLock<SharedClientState>,
+    pub(crate) state: IrqRwLock<SharedClientState>,
 }
 
 impl IoAccelSharedUserClient {
@@ -199,7 +199,7 @@ impl IoAccelSharedUserClient {
         let gpu_va = desc.gpu_va;
         let actual_size = desc.size_bytes;
         let iosurf_flag = u32::from(desc.iosurface_id.is_some());
-        self.state.lock().resources.insert(
+        self.state.write().resources.insert(
             resource_id,
             StoredResource {
                 desc,
@@ -232,7 +232,7 @@ impl IoAccelSharedUserClient {
         let buf = SharedPageBuffer::new(pages);
         let actual_len = buf.len() as u64;
         let shmem_id = self.core.next_shmem_id.fetch_add(1, Ordering::Relaxed);
-        self.state.lock().shmems.insert(shmem_id, buf);
+        self.state.write().shmems.insert(shmem_id, buf);
         args.scalars_out.push(shmem_id as u64);
         args.scalars_out.push(actual_len);
         args.struct_out.extend_from_slice(&shmem_id.to_le_bytes());
@@ -263,7 +263,7 @@ impl UserClient for IoAccelSharedUserClient {
                     .map(|v| v as u32)
                     .or_else(|| read_le_u32(args.struct_in, 0))
                     .ok_or(KernReturn::IoBadArgument)?;
-                if self.state.lock().resources.remove(&res_id).is_none() {
+                if self.state.write().resources.remove(&res_id).is_none() {
                     return Err(KernReturn::IoNotFound);
                 }
                 self.core.backend.free_resource(res_id)
@@ -276,7 +276,7 @@ impl UserClient for IoAccelSharedUserClient {
                     .map(|v| v as u32)
                     .or_else(|| read_le_u32(args.struct_in, 0))
                     .ok_or(KernReturn::IoBadArgument)?;
-                let mut st = self.state.lock();
+                let mut st = self.state.write();
                 st.resources
                     .get_mut(&res_id)
                     .ok_or(KernReturn::IoNotFound)?
@@ -284,7 +284,7 @@ impl UserClient for IoAccelSharedUserClient {
                 Ok(())
             }
             K_IOACCEL_SHARED_GET_STATE => {
-                let st = self.state.lock();
+                let st = self.state.read();
                 args.scalars_out.push(st.resources.len() as u64);
                 args.scalars_out.push(st.shmems.len() as u64);
                 args.scalars_out.push(st.mtl_events.len() as u64);
@@ -300,7 +300,7 @@ impl UserClient for IoAccelSharedUserClient {
                     .or_else(|| read_le_u32(args.struct_in, 0))
                     .ok_or(KernReturn::IoBadArgument)?;
                 self.state
-                    .lock()
+                    .write()
                     .shmems
                     .remove(&shmem_id)
                     .ok_or(KernReturn::IoNotFound)?;
@@ -308,7 +308,7 @@ impl UserClient for IoAccelSharedUserClient {
             }
             K_IOACCEL_SHARED_CREATE_MTLEVENT => {
                 let event_id = self.core.next_event_id.fetch_add(1, Ordering::Relaxed);
-                self.state.lock().mtl_events.insert(event_id, 0);
+                self.state.write().mtl_events.insert(event_id, 0);
                 args.scalars_out.push(event_id as u64);
                 args.struct_out.extend_from_slice(&event_id.to_le_bytes());
                 Ok(())
@@ -322,7 +322,7 @@ impl UserClient for IoAccelSharedUserClient {
                     .or_else(|| read_le_u32(args.struct_in, 0))
                     .ok_or(KernReturn::IoBadArgument)?;
                 self.state
-                    .lock()
+                    .write()
                     .mtl_events
                     .remove(&event_id)
                     .ok_or(KernReturn::IoNotFound)?;
@@ -331,7 +331,7 @@ impl UserClient for IoAccelSharedUserClient {
             K_IOACCEL_TGL_EXT_0..=K_IOACCEL_TGL_EXT_8
             | K_IOACCEL_KBL_EXT_0..=K_IOACCEL_KBL_EXT_7 => {
                 let caps = self.core.backend.caps();
-                self.state.lock().last_ext_selector = selector;
+                self.state.write().last_ext_selector = selector;
                 args.scalars_out.push(selector as u64);
                 args.scalars_out.push(caps.device_id as u64);
                 Ok(())
@@ -345,7 +345,7 @@ impl UserClient for IoAccelSharedUserClient {
         memory_type: u32,
         _flags: u32,
     ) -> Result<SharedMemGrant, KernReturn> {
-        let st = self.state.lock();
+        let st = self.state.read();
         if let Some(buf) = st.shmems.get(&memory_type) {
             return Ok(SharedMemGrant::new(buf.phys_frames(), true));
         }
@@ -366,7 +366,7 @@ impl UserClient for IoAccelSharedUserClient {
 
     fn client_close(&self) {
         let (resources, shmems) = {
-            let mut st = self.state.lock();
+            let mut st = self.state.write();
             st.mtl_events.clear();
             (
                 core::mem::take(&mut st.resources),

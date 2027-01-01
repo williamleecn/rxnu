@@ -19,16 +19,26 @@ use rxnu_hal::kprintln;
 use rxnu_hal::smp_tlb::{
     any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_osserialize::{OsValue, PropMap};
 
-static PROD_VNET_STATE: IrqSpinLock<Option<Arc<VirtioNetController>>> = IrqSpinLock::new(None);
+static HAS_PROD_VNET_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VNET_STATE: IrqRwLock<Option<Arc<VirtioNetController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_vnet_state() -> Option<Arc<VirtioNetController>> {
+    if !HAS_PROD_VNET_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VNET_STATE.read().clone()
+}
 
 const EN1_PROBE_SRC_IP: [u8; 4] = [10, 0, 4, 15];
 const EN1_PROBE_GW_IP: [u8; 4] = [10, 0, 4, 2];
 
 fn prod_hw_skywalk_en1_bridge_hook(eth_frame: &[u8]) -> Option<Vec<u8>> {
-    let ctrl = PROD_VNET_STATE.lock().clone()?;
+    let ctrl = get_prod_vnet_state()?;
     if ctrl.transmit_ethernet_frame(eth_frame).is_err() {
         return None;
     }
@@ -47,7 +57,7 @@ fn prod_hw_skywalk_en1_bridge_hook(eth_frame: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn prod_hw_vnet_probe_hook() -> bool {
-    let Some(ctrl) = PROD_VNET_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_vnet_state() else {
         return false;
     };
     ctrl.run_arp_ring_probe(EN1_PROBE_SRC_IP, EN1_PROBE_GW_IP)
@@ -55,7 +65,7 @@ fn prod_hw_vnet_probe_hook() -> bool {
 }
 
 fn prod_hw_vnet_summary_hook() -> String {
-    let Some(ctrl) = PROD_VNET_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_vnet_state() else {
         return String::from("online=0 bsd_name=en1 vtd_domain=0");
     };
     let t = ctrl.telemetry();
@@ -117,7 +127,11 @@ pub(crate) fn init_virtio_net_subsystem(
                 t.rx_packets,
                 fsts
             );
-            *PROD_VNET_STATE.lock() = Some(ctrl);
+            {
+                let mut g = PROD_VNET_STATE.write();
+                *g = Some(ctrl);
+                HAS_PROD_VNET_STATE.store(true, Ordering::Release);
+            }
         }
     }
     register_hw_vnet_hooks(Some(prod_hw_vnet_summary_hook), Some(prod_hw_vnet_probe_hook));

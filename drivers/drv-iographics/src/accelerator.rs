@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rio_kit::{RegistryEntry, ServiceInstance, TaskCredentials, UserClient};
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -275,7 +275,7 @@ impl ServiceInstance for IoAcceleratorService {
         match connect_type {
             K_IOACCEL_CONNECT_SURFACE => Ok(Arc::new(IoAccelSurfaceClient {
                 core: Arc::clone(&self.core),
-                state: IrqSpinLock::new(SurfaceState::default()),
+                state: IrqRwLock::new(SurfaceState::default()),
             })),
             K_IOACCEL_CONNECT_GL_CONTEXT => Ok(Arc::new(IoAccelContextClient {
                 core: Arc::clone(&self.core),
@@ -305,7 +305,7 @@ impl ServiceInstance for IoAcceleratorService {
             })),
             K_IOACCEL_CONNECT_SHARED => Ok(Arc::new(IoAccelSharedUserClient {
                 core: Arc::clone(&self.core),
-                state: IrqSpinLock::new(SharedClientState::default()),
+                state: IrqRwLock::new(SharedClientState::default()),
             })),
             K_IOACCEL_CONNECT_COMMAND_QUEUE => Ok(Arc::new(IoAccelCommandQueueClient {
                 core: Arc::clone(&self.core),

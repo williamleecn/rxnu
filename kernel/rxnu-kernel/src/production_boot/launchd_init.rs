@@ -226,7 +226,7 @@ pub(crate) fn boot_production_system(ctx: &HalContext) -> ! {
         let _ = populate_standard_system_ramfs(&root_vfs);
     }
 
-    if mounted_root && PROD_GOP_VT0.lock().is_none() {
+    if mounted_root && !HAS_PROD_GOP_VT0.load(Ordering::Acquire) {
         render_gop_boot_splash(
             gfx_core.gop_backend.as_deref(),
             ctx.boot_info().framebuffer,

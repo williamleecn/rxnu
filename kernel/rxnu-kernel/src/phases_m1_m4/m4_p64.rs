@@ -76,10 +76,14 @@ pub(crate) fn run_m4_verification_suite(
     let router = XnuSyscallRouter::new(Arc::clone(mig_server));
     register_syscall_handler(m4_bsd_process_syscall_dispatcher);
     router.push_active_process(Arc::clone(&proc));
-    *ACTIVE_BSD_SESSION.lock() = Some(ActiveBsdProcessSession {
+    {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        *g = Some(ActiveBsdProcessSession {
         router: Arc::clone(&router),
         stats: SyscallStats::default(),
     });
+        crate::HAS_ACTIVE_BSD_SESSION.store(true, core::sync::atomic::Ordering::Release);
+    }
 
     let exit_code = run_mapped_ring3_process(
         launch.entry_rip,
@@ -89,9 +93,12 @@ pub(crate) fn run_m4_verification_suite(
     .expect("run /usr/lib/dyld -> /sbin/iokit_diag in CPL=3 Ring 3");
 
     let _ = router.pop_active_process();
-    let final_stats = ACTIVE_BSD_SESSION
-        .lock()
-        .take()
+    let final_stats = {
+        let mut g = ACTIVE_BSD_SESSION.write();
+        let taken = g.take();
+        crate::HAS_ACTIVE_BSD_SESSION.store(false, core::sync::atomic::Ordering::Release);
+        taken
+        }
         .expect("BSD session")
         .stats;
     assert_eq!(

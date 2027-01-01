@@ -13,9 +13,11 @@ use drv_iographics::{
 use rio_kit::{BusManager, IoRegistry, ServiceInstance};
 use rxnu_hal::boot_proto::FramebufferInfo;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_INTEL_GPU_STATE: IrqSpinLock<Option<Arc<IntelGpuController>>> = IrqSpinLock::new(None);
+static HAS_PROD_INTEL_GPU_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_INTEL_GPU_STATE: IrqRwLock<Option<Arc<IntelGpuController>>> = IrqRwLock::new(None);
 
 /// Shared `IOGraphics` core handles initialized once during production boot before PCI drivers.
 pub(crate) struct GraphicsCoreHandles {
@@ -124,6 +126,10 @@ pub(crate) fn init_experimental_intel_gpu_subsystem(
             stolen.stolen_base,
             stolen.ggtt_size_bytes / (1024 * 1024)
         );
-        *PROD_INTEL_GPU_STATE.lock() = Some(ctrl);
+        {
+            let mut g = PROD_INTEL_GPU_STATE.write();
+            *g = Some(ctrl);
+            HAS_PROD_INTEL_GPU_STATE.store(true, Ordering::Release);
+        }
     }
 }

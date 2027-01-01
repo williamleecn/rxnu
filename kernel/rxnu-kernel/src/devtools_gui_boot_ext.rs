@@ -231,12 +231,22 @@ pub(crate) fn bootstrap_external_disks_and_launchd(
     gui_mode
 }
 
-static PROD_TAHOE_HOOK_CTX: rxnu_hal::sync::IrqSpinLock<
+static HAS_PROD_TAHOE_HOOK_CTX: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static PROD_TAHOE_HOOK_CTX: rxnu_hal::sync::IrqRwLock<
     Option<(Arc<rio_kit::IoRegistry>, Arc<RamFs>)>,
-> = rxnu_hal::sync::IrqSpinLock::new(None);
+> = rxnu_hal::sync::IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_tahoe_hook_ctx() -> Option<(Arc<rio_kit::IoRegistry>, Arc<RamFs>)> {
+    if !HAS_PROD_TAHOE_HOOK_CTX.load(core::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    PROD_TAHOE_HOOK_CTX.read().clone()
+}
 
 fn prod_hdix_attach_hook(req: rio_kit::HdixRamDiskRequest) -> Result<u32, rxnu_mach::KernReturn> {
-    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let ctx_opt = get_prod_tahoe_hook_ctx();
     let Some((reg, vfs)) = ctx_opt else {
         return Err(rxnu_mach::KernReturn::Failure);
     };
@@ -263,7 +273,7 @@ fn prod_hdix_attach_hook(req: rio_kit::HdixRamDiskRequest) -> Result<u32, rxnu_m
 }
 
 fn prod_dirhelper_mkdir_hook(uid: u32, subdir: &str) {
-    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let ctx_opt = get_prod_tahoe_hook_ctx();
     let Some((_reg, vfs)) = ctx_opt else {
         return;
     };
@@ -289,7 +299,7 @@ fn prod_dirhelper_mkdir_hook(uid: u32, subdir: &str) {
 fn prod_di2_connect_hook(
     req: rio_kit::DiskImages2ConnectRequest,
 ) -> Result<rio_kit::DiskImages2AttachResult, rxnu_mach::KernReturn> {
-    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let ctx_opt = get_prod_tahoe_hook_ctx();
     let Some((_reg, vfs)) = ctx_opt else {
         return Err(rxnu_mach::KernReturn::Failure);
     };
@@ -302,7 +312,7 @@ fn prod_di2_probe_hook(
     unit: u32,
     session: &Arc<rio_kit::DiskImages2Session>,
 ) -> Result<(), rxnu_mach::KernReturn> {
-    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let ctx_opt = get_prod_tahoe_hook_ctx();
     let Some((_r, vfs)) = ctx_opt else {
         return Err(rxnu_mach::KernReturn::Failure);
     };
@@ -316,7 +326,7 @@ fn prod_di2_close_hook(
     dev_entry: &Arc<rio_kit::RegistryEntry>,
     unit: u32,
 ) {
-    let ctx_opt = PROD_TAHOE_HOOK_CTX.lock().clone();
+    let ctx_opt = get_prod_tahoe_hook_ctx();
     let Some((_r, vfs)) = ctx_opt else {
         return;
     };
@@ -327,7 +337,11 @@ pub(crate) fn register_tahoe_hdix_and_dirhelper_hooks(
     registry: &Arc<rio_kit::IoRegistry>,
     vfs: &Arc<RamFs>,
 ) {
-    *PROD_TAHOE_HOOK_CTX.lock() = Some((Arc::clone(registry), Arc::clone(vfs)));
+    {
+        let mut g = PROD_TAHOE_HOOK_CTX.write();
+        *g = Some((Arc::clone(registry), Arc::clone(vfs)));
+        HAS_PROD_TAHOE_HOOK_CTX.store(true, core::sync::atomic::Ordering::Release);
+    }
     rio_kit::register_mach_port_wake_hook(rxnu_bsd::sched::ap_preempt::wake_hid_mach_port);
     let _ = rio_kit::publish_io_hdix_controller(registry);
     rio_kit::register_hdix_attach_hook(prod_hdix_attach_hook);

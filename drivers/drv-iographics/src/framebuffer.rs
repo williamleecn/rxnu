@@ -8,9 +8,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -23,8 +23,8 @@ use crate::wire::{
 };
 
 pub(crate) static NEXT_DEPENDENT_ID: AtomicU64 = AtomicU64::new(0x0000_0001_0000_0001);
-static ACTIVE_FRAMEBUFFERS: IrqSpinLock<Vec<Weak<IoFramebufferService>>> =
-    IrqSpinLock::new(Vec::new());
+static ACTIVE_FB_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_FRAMEBUFFERS: IrqRwLock<Vec<Weak<IoFramebufferService>>> = IrqRwLock::new(Vec::new());
 static HAS_DISPLAY_BOUNDS_CHANGE_HOOK: AtomicBool = AtomicBool::new(false);
 static DISPLAY_BOUNDS_CHANGE_HOOK: IrqRwLock<Option<fn(u32, u32)>> = IrqRwLock::new(None);
 static HAS_HID_QUEUE_BOUNDS_CHANGE_HOOK: AtomicBool = AtomicBool::new(false);
@@ -84,7 +84,7 @@ pub fn display_activity_seq() -> u64 {
 
 /// Registers `fb` in the global 60Hz VBL ticker list (pruning dropped weak references).
 pub fn register_active_framebuffer(fb: &Arc<IoFramebufferService>) {
-    let mut g = ACTIVE_FRAMEBUFFERS.lock();
+    let mut g = ACTIVE_FRAMEBUFFERS.write();
     g.retain(|w| w.strong_count() > 0);
     let dep_id = fb.dependent_id();
     let already_present = g
@@ -94,32 +94,40 @@ pub fn register_active_framebuffer(fb: &Arc<IoFramebufferService>) {
     if !already_present {
         g.push(Arc::downgrade(fb));
     }
+    ACTIVE_FB_COUNT.store(g.len(), Ordering::Release);
 }
 
 /// Returns the number of currently live `IoFramebufferService` instances in the global VBL registry.
+#[inline]
 pub fn active_framebuffer_count() -> usize {
-    let mut g = ACTIVE_FRAMEBUFFERS.lock();
-    g.retain(|w| w.strong_count() > 0);
-    g.len()
+    ACTIVE_FB_COUNT.load(Ordering::Acquire)
 }
 
 /// Pumps one 60Hz vertical-blanking interval across all active `IoFramebufferService` instances,
 /// updating `StdFBShmem_t`, delivering `OSNotificationHeader64` (`msgh_id = 53`) VBL notifications,
 /// and triggering backend scanout flushes (e.g. `VirtioFramebufferBackend` software VRAM flush).
 pub fn tick_all_framebuffers_vblank(now_ns: u64) -> usize {
-    let live: Vec<Arc<IoFramebufferService>> = {
-        let mut g = ACTIVE_FRAMEBUFFERS.lock();
+    if ACTIVE_FB_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let (live, needs_prune): (Vec<Arc<IoFramebufferService>>, bool) = {
+        let g = ACTIVE_FRAMEBUFFERS.read();
         let mut upgraded = Vec::with_capacity(g.len());
-        g.retain(|w| {
+        let mut dead = false;
+        for w in g.iter() {
             if let Some(arc) = w.upgrade() {
                 upgraded.push(arc);
-                true
             } else {
-                false
+                dead = true;
             }
-        });
-        upgraded
+        }
+        (upgraded, dead)
     };
+    if needs_prune {
+        let mut g = ACTIVE_FRAMEBUFFERS.write();
+        g.retain(|w| w.strong_count() > 0);
+        ACTIVE_FB_COUNT.store(g.len(), Ordering::Release);
+    }
     let ts = if now_ns == 0 { monotonic_ns() } else { now_ns };
     for fb in &live {
         fb.notify_vblank_at(ts);

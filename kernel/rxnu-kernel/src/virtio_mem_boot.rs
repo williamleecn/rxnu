@@ -22,13 +22,22 @@ use rxnu_bsd::pci_virtio_mem::register_pci_virtio_mem_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VIRTIO_MEM_STATE: IrqSpinLock<Option<Arc<PciVirtioMemController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_VIRTIO_MEM_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VIRTIO_MEM_STATE: IrqRwLock<Option<Arc<PciVirtioMemController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_virtio_mem_state() -> Option<Arc<PciVirtioMemController>> {
+    if !HAS_PROD_VIRTIO_MEM_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VIRTIO_MEM_STATE.read().clone()
+}
 
 fn prod_virtio_mem_info() -> Option<(u8, u64, u64, u32, u32, u64)> {
-    let ctrl = PROD_VIRTIO_MEM_STATE.lock().clone()?;
+    let ctrl = get_prod_virtio_mem_state()?;
     Some(ctrl.controller_info())
 }
 
@@ -37,7 +46,7 @@ fn prod_virtio_mem_probe(
     nb_blocks: u16,
     block_offset_idx: u32,
 ) -> Option<(u32, u32, u64, u64)> {
-    let ctrl = PROD_VIRTIO_MEM_STATE.lock().clone()?;
+    let ctrl = get_prod_virtio_mem_state()?;
     ctrl.submit_plug_request(req_type, nb_blocks, block_offset_idx).ok()
 }
 
@@ -63,7 +72,11 @@ pub(crate) fn init_pci_virtio_mem_subsystem(
             ) = ctrl.controller_info();
             let effective_bus = if bdf.bus != 0 { bdf.bus } else { pci_bus };
             let requested_mb = ctrl.requested_mb();
-            *PROD_VIRTIO_MEM_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VIRTIO_MEM_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VIRTIO_MEM_STATE.store(true, Ordering::Release);
+            }
             register_pci_virtio_mem_hw_hooks(
                 Some(prod_virtio_mem_info),
                 Some(prod_virtio_mem_probe),

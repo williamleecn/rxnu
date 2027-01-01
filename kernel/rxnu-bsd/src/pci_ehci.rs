@@ -9,7 +9,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_ehci_consts::*;
@@ -48,8 +49,9 @@ impl EhciHwHooks {
     }
 }
 
-static GLOBAL_PCI_EHCI_HW_HOOKS: IrqSpinLock<EhciHwHooks> =
-    IrqSpinLock::new(EhciHwHooks::empty());
+static HAS_PCI_EHCI_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_EHCI_HW_HOOKS: IrqRwLock<EhciHwHooks> =
+    IrqRwLock::new(EhciHwHooks::empty());
 
 /// Global static `/dev/ehci0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_EHCI: PciEhciSubsystem = PciEhciSubsystem::new();
@@ -61,17 +63,20 @@ pub fn register_pci_ehci_hw_hooks(
     port_fn: Option<EhciHwPortStatusFn>,
     desc_fn: Option<EhciHwGetDevDescFn>,
 ) {
-    *GLOBAL_PCI_EHCI_HW_HOOKS.lock() = EhciHwHooks {
+    let hooks = EhciHwHooks {
         uframe_fn,
         port_fn,
         desc_fn,
     };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_EHCI_HW_HOOKS.write() = hooks;
+    HAS_PCI_EHCI_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `ich9-usb-ehci1` hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_ehci() -> bool {
-    GLOBAL_PCI_EHCI_HW_HOOKS.lock().is_present()
+    HAS_PCI_EHCI_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciEhciMeta {
@@ -96,12 +101,12 @@ impl PciEhciMeta {
     }
 }
 
-/// Kernel-wide `/dev/ehci0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/ehci0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live EHCI BAR0 & Bus-Master Async QH+qTD DMA bridge hooks, deterministic
 /// USB 2.0 High-Speed root-hub fallback, and lock-free `SeqLock<PciEhciBsdTelemetrySnapshot>` telemetry.
 pub struct PciEhciSubsystem {
     telemetry_seqlock: SeqLock<PciEhciBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciEhciMeta>,
+    meta: IrqRwLock<PciEhciMeta>,
 }
 
 impl Default for PciEhciSubsystem {
@@ -116,7 +121,7 @@ impl PciEhciSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciEhciBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciEhciMeta::new()),
+            meta: IrqRwLock::new(PciEhciMeta::new()),
         }
     }
 
@@ -131,7 +136,7 @@ impl PciEhciSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_ehci();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.hci_version = if hci_version == 0 {
             EHCI_SPEC_VERSION_1_0
@@ -156,17 +161,21 @@ impl PciEhciSubsystem {
     /// Returns `true` when PCIe `ich9-usb-ehci1` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_ehci()
+        self.meta.read().hw_attached || has_hw_pci_ehci()
     }
 
     /// Samples hardware microframe index via `EhciHwUframeFn` when registered (else monotonic
     /// counter `& 0x3FFF`), increments `uframe_queries` in `SeqLock`, and returns `EhciHcInfoWire`.
     pub fn query_hc_info_raw(&self) -> EhciHcInfoWire {
-        let hooks = *GLOBAL_PCI_EHCI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EHCI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EHCI_HW_HOOKS.read()
+        } else {
+            EhciHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_uframe = hooks.uframe_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.fallback_uframe_counter = m.fallback_uframe_counter.wrapping_add(1);
         let uframe_index = hw_uframe.unwrap_or((m.fallback_uframe_counter & 0x3FFF) as u16);
         m.snap.uframe_queries = m.snap.uframe_queries.saturating_add(1);
@@ -190,14 +199,18 @@ impl PciEhciSubsystem {
     /// on connected ports, `0x1000` powered on others) and incrementing `port_probes` in `SeqLock`.
     pub fn query_port_status_raw(&self, port_idx: u8) -> BsdResult<u32> {
         let (num_ports, connected_mask) = {
-            let m = self.meta.lock();
+            let m = self.meta.read();
             (m.snap.num_ports, m.snap.connected_mask)
         };
         if port_idx >= num_ports {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_EHCI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EHCI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EHCI_HW_HOOKS.read()
+        } else {
+            EhciHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let bit = 1u8.checked_shl(u32::from(port_idx)).unwrap_or(0);
         let fallback_st = if (connected_mask & bit) != 0 || (connected_mask == 0 && port_idx == 0) {
@@ -210,7 +223,7 @@ impl PciEhciSubsystem {
             .and_then(|f| f(port_idx))
             .unwrap_or(fallback_st);
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if port_idx >= m.snap.num_ports {
             return Err(Errno::Einval);
         }
@@ -228,19 +241,23 @@ impl PciEhciSubsystem {
         &self,
         port_idx: u8,
     ) -> BsdResult<[u8; EHCI_USB2_DEV_DESC_LEN]> {
-        let num_ports = self.meta.lock().snap.num_ports;
+        let num_ports = self.meta.read().snap.num_ports;
         if port_idx >= num_ports {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_EHCI_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EHCI_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EHCI_HW_HOOKS.read()
+        } else {
+            EhciHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let desc = hooks
             .desc_fn
             .and_then(|f| f(port_idx))
             .unwrap_or(EHCI_FALLBACK_USB2_DEV_DESC);
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if port_idx >= m.snap.num_ports {
             return Err(Errno::Einval);
         }

@@ -6,8 +6,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KObjectOps, KernReturn, KernelObject};
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -100,7 +101,9 @@ impl ServiceInstance for IoResourcesService {
 /// Thread-safe cursor over a snapshot of matching `RegistryEntry` items (`io_iterator_t`),
 /// supporting hierarchical `io_registry_iterator_enter_entry` / `exit_entry` traversal.
 pub struct RegistryIterator {
-    state: IrqSpinLock<RegistryIteratorState>,
+    state: IrqRwLock<RegistryIteratorState>,
+    is_valid_atomic: AtomicBool,
+    exhausted_atomic: AtomicBool,
 }
 
 struct RegistryIteratorState {
@@ -120,7 +123,7 @@ impl RegistryIterator {
     pub fn new_notification(items: Vec<Arc<RegistryEntry>>) -> Arc<Self> {
         let initial = items.clone();
         Arc::new(Self {
-            state: IrqSpinLock::new(RegistryIteratorState {
+            state: IrqRwLock::new(RegistryIteratorState {
                 initial_items: initial,
                 recursive: false,
                 stack: alloc::vec![(items, 0)],
@@ -128,13 +131,17 @@ impl RegistryIterator {
                 is_notification: true,
                 armed: false,
             }),
+            is_valid_atomic: AtomicBool::new(true),
+            // Leave false on empty notification iterator so first next()/next_entry() arms it.
+            exhausted_atomic: AtomicBool::new(false),
         })
     }
 
     pub fn new_tree(items: Vec<Arc<RegistryEntry>>, recursive: bool) -> Arc<Self> {
+        let is_empty = items.is_empty();
         let initial = items.clone();
         Arc::new(Self {
-            state: IrqSpinLock::new(RegistryIteratorState {
+            state: IrqRwLock::new(RegistryIteratorState {
                 initial_items: initial,
                 recursive,
                 stack: alloc::vec![(items, 0)],
@@ -142,19 +149,43 @@ impl RegistryIterator {
                 is_notification: false,
                 armed: false,
             }),
+            is_valid_atomic: AtomicBool::new(true),
+            exhausted_atomic: AtomicBool::new(is_empty),
         })
+    }
+
+    /// Returns whether this iterator handle is still valid in **0 locks**.
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.is_valid_atomic.load(Ordering::Acquire)
+    }
+
+    /// Returns whether this iterator cursor is currently exhausted in **0 locks**.
+    #[inline]
+    pub fn is_exhausted(&self) -> bool {
+        self.exhausted_atomic.load(Ordering::Acquire)
+    }
+
+    /// Advances the iterator, returning `None` in **0 locks** when already exhausted.
+    #[inline]
+    pub fn next_entry(&self) -> Option<Arc<RegistryEntry>> {
+        if self.exhausted_atomic.load(Ordering::Acquire) {
+            return None;
+        }
+        self.next()
     }
 
     /// Appends a live matched/terminated `RegistryEntry` to a notification iterator.
     /// Returns `true` if the iterator was armed and empty (so caller must deliver a Mach ping).
     pub fn push_live(&self, entry: Arc<RegistryEntry>) -> bool {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.stack.is_empty() {
             st.stack.push((Vec::new(), 0));
         }
         let top = &mut st.stack[0];
         let had_unread = top.1 < top.0.len();
         top.0.push(entry);
+        self.exhausted_atomic.store(false, Ordering::Release);
         if st.is_notification && st.armed && !had_unread {
             st.armed = false;
             true
@@ -164,10 +195,16 @@ impl RegistryIterator {
     }
 
     pub fn next(&self) -> Option<Arc<RegistryEntry>> {
-        let mut st = self.state.lock();
+        if self.exhausted_atomic.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut st = self.state.write();
         loop {
             let (items_len, cur_idx) = {
-                let top = st.stack.last()?;
+                let Some(top) = st.stack.last() else {
+                    self.exhausted_atomic.store(true, Ordering::Release);
+                    return None;
+                };
                 (top.0.len(), top.1)
             };
             if cur_idx < items_len {
@@ -189,24 +226,30 @@ impl RegistryIterator {
                 if st.is_notification {
                     st.armed = true;
                 }
+                self.exhausted_atomic.store(true, Ordering::Release);
                 return None;
             }
         }
     }
 
     pub fn enter_entry(&self) {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if let Some(ref last) = st.last_yielded {
             let children = last.children();
+            let has_children = !children.is_empty();
             st.stack.push((children, 0));
+            if has_children {
+                self.exhausted_atomic.store(false, Ordering::Release);
+            }
         }
     }
 
     pub fn exit_entry(&self) -> bool {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.stack.len() > 1 {
             st.stack.pop();
             st.last_yielded = None;
+            self.exhausted_atomic.store(false, Ordering::Release);
             true
         } else {
             false
@@ -214,16 +257,18 @@ impl RegistryIterator {
     }
 
     pub fn reset(&self) {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let init = st.initial_items.clone();
+        let is_empty = init.is_empty();
         st.stack.clear();
         st.stack.push((init, 0));
         st.last_yielded = None;
+        self.exhausted_atomic.store(is_empty, Ordering::Release);
     }
 
     pub fn len(&self) -> usize {
         self.state
-            .lock()
+            .read()
             .stack
             .first()
             .map(|(v, _)| v.len())

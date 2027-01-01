@@ -10,6 +10,7 @@ use crate::errno::Errno;
 #[allow(unused_imports)]
 use self::helpers_p69::add_safe_console_write_exceptions;
 mod sbpl_eval;
+mod sharded_tables;
 
 pub use self::helpers_p69::{
     canonicalize_seatbelt_path, compile_named_seatbelt_profile,
@@ -21,18 +22,19 @@ pub use self::sbpl_eval::{
     check_posix_spawn_allowed, compile_sbpl_profile, inherit_sandbox_to_child,
 };
 pub(crate) use self::sbpl_eval::{check_proc_op, parse_op_token};
+pub use self::sharded_tables::{sandbox_pid_shard_align_bytes, SANDBOX_PID_SHARDS};
+use self::sharded_tables::{ShardedPidMap, TrackedRwMap, TrackedRwSet};
 pub use crate::sandbox_consts::*;
 pub use crate::sandbox_darwin24::*;
 pub use crate::sandbox_mac::*;
 
 use crate::proc::BsdProcess;
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxOpKind {
@@ -94,13 +96,16 @@ pub(crate) struct GlobalSandboxTelemetry {
     pub(crate) extensions_issued: AtomicU64,
     pub(crate) extensions_consumed: AtomicU64,
     pub(crate) asp_assessments: AtomicU64,
-    pub(crate) pid_table: IrqSpinLock<BTreeMap<u32, SandboxProcessState>>,
-    pub(crate) pid_signing_ids: IrqSpinLock<BTreeMap<u32, String>>,
-    pub(crate) signing_id_containers: IrqSpinLock<BTreeMap<String, String>>,
-    pub(crate) protected_app_containers: IrqSpinLock<BTreeSet<String>>,
+    pub(crate) pid_table: ShardedPidMap<SandboxProcessState>,
+    pub(crate) pid_signing_ids: ShardedPidMap<String>,
+    pub(crate) signing_id_containers: TrackedRwMap<String, String>,
+    pub(crate) protected_app_containers: TrackedRwSet<String>,
 }
 
 static HAS_GLOBAL_SANDBOX: AtomicBool = AtomicBool::new(false);
+static SANDBOX_ACTIVE_PID_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static SANDBOX_ACTIVE_SIGNING_IDS: AtomicUsize = AtomicUsize::new(0);
+static SANDBOX_ACTIVE_SIGNING_CONTAINERS: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_SANDBOX: IrqRwLock<Option<Arc<GlobalSandboxTelemetry>>> = IrqRwLock::new(None);
 
 pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
@@ -120,10 +125,10 @@ pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
         extensions_issued: AtomicU64::new(0),
         extensions_consumed: AtomicU64::new(0),
         asp_assessments: AtomicU64::new(0),
-        pid_table: IrqSpinLock::new(BTreeMap::new()),
-        pid_signing_ids: IrqSpinLock::new(BTreeMap::new()),
-        signing_id_containers: IrqSpinLock::new(BTreeMap::new()),
-        protected_app_containers: IrqSpinLock::new(BTreeSet::new()),
+        pid_table: ShardedPidMap::new(&SANDBOX_ACTIVE_PID_ENTRIES),
+        pid_signing_ids: ShardedPidMap::new(&SANDBOX_ACTIVE_SIGNING_IDS),
+        signing_id_containers: TrackedRwMap::new(&SANDBOX_ACTIVE_SIGNING_CONTAINERS),
+        protected_app_containers: TrackedRwSet::new(),
     });
     *g = Some(Arc::clone(&created));
     HAS_GLOBAL_SANDBOX.store(true, Ordering::Release);
@@ -131,24 +136,25 @@ pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
 }
 
 pub fn clear_sandbox_pid_entry(pid: u32) {
-    if !HAS_GLOBAL_SANDBOX.load(Ordering::Acquire) {
+    if !HAS_GLOBAL_SANDBOX.load(Ordering::Acquire)
+        || (SANDBOX_ACTIVE_PID_ENTRIES.load(Ordering::Acquire) == 0
+            && SANDBOX_ACTIVE_SIGNING_IDS.load(Ordering::Acquire) == 0)
+    {
         return;
     }
     let existing_opt = { GLOBAL_SANDBOX.read().as_ref().cloned() };
     if let Some(existing) = existing_opt {
-        existing.pid_table.lock().remove(&pid);
-        existing.pid_signing_ids.lock().remove(&pid);
+        existing.pid_table.remove(pid);
+        existing.pid_signing_ids.remove(pid);
     }
 }
 
 pub fn register_sandbox_pid_signing_id(pid: u32, signing_id: &str) {
     let g = global_sandbox();
     if signing_id.is_empty() {
-        g.pid_signing_ids.lock().remove(&pid);
+        g.pid_signing_ids.remove(pid);
     } else {
-        g.pid_signing_ids
-            .lock()
-            .insert(pid, String::from(signing_id));
+        g.pid_signing_ids.insert(pid, String::from(signing_id));
     }
 }
 
@@ -159,29 +165,38 @@ pub fn resolve_container_path_for_pid(proc: &BsdProcess, eff_pid: u32) -> Option
             return local_cp;
         }
     }
+    let has_pid_tbl = SANDBOX_ACTIVE_PID_ENTRIES.load(Ordering::Acquire) > 0;
+    let has_sid_tbl = SANDBOX_ACTIVE_SIGNING_IDS.load(Ordering::Acquire) > 0;
+    let has_sc_tbl = SANDBOX_ACTIVE_SIGNING_CONTAINERS.load(Ordering::Acquire) > 0;
+    if !has_pid_tbl && !has_sc_tbl {
+        return None;
+    }
     let g = global_sandbox();
-    let tbl_cp = {
-        g.pid_table
-            .lock()
-            .get(&eff_pid)
-            .and_then(|s| s.container_path.clone())
-    };
-    if tbl_cp.is_some() {
-        return tbl_cp;
+    if has_pid_tbl {
+        let tbl_cp = g.pid_table.get_cloned(eff_pid).and_then(|s| s.container_path);
+        if tbl_cp.is_some() {
+            return tbl_cp;
+        }
+    }
+    if !has_sc_tbl {
+        return None;
     }
     let sid = if eff_pid == proc.pid {
         let local_id = proc.code_sig.lock().identity.clone();
         if !local_id.is_empty() {
             Some(local_id)
+        } else if has_sid_tbl {
+            g.pid_signing_ids.get_cloned(eff_pid)
         } else {
-            g.pid_signing_ids.lock().get(&eff_pid).cloned()
+            None
         }
+    } else if has_sid_tbl {
+        g.pid_signing_ids.get_cloned(eff_pid)
     } else {
-        g.pid_signing_ids.lock().get(&eff_pid).cloned()
+        None
     };
     let sid = sid.filter(|s| !s.is_empty())?;
-    let found = g.signing_id_containers.lock().get(&sid).cloned();
-    found
+    g.signing_id_containers.get_cloned(&sid)
 }
 
 pub fn sandbox_telemetry_summary() -> String {

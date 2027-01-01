@@ -11,7 +11,8 @@
 #[path = "pci_virtio_mem_ext.rs"]
 mod pci_virtio_mem_ext;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_virtio_mem_consts::*;
@@ -46,8 +47,9 @@ impl VirtioMemHwHooks {
     }
 }
 
-static GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS: IrqSpinLock<VirtioMemHwHooks> =
-    IrqSpinLock::new(VirtioMemHwHooks::empty());
+static HAS_PCI_VIRTIO_MEM_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS: IrqRwLock<VirtioMemHwHooks> =
+    IrqRwLock::new(VirtioMemHwHooks::empty());
 
 /// Global static `/dev/vmem0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_VIRTIO_MEM: PciVirtioMemSubsystem = PciVirtioMemSubsystem::new();
@@ -58,13 +60,16 @@ pub fn register_pci_virtio_mem_hw_hooks(
     info_fn: Option<VirtioMemHwInfoFn>,
     probe_fn: Option<VirtioMemHwProbeFn>,
 ) {
-    *GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS.lock() = VirtioMemHwHooks { info_fn, probe_fn };
+    let hooks = VirtioMemHwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS.write() = hooks;
+    HAS_PCI_VIRTIO_MEM_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `virtio-mem-pci` (`1af4:1058`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_virtio_mem() -> bool {
-    GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS.lock().is_present()
+    HAS_PCI_VIRTIO_MEM_HW_HOOKS.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -186,13 +191,13 @@ impl PciVirtioMemMeta {
     }
 }
 
-/// Kernel-wide `/dev/vmem0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/vmem0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live VirtIO-mem (`1af4:1058`) secondary PCIe bus MMIO & virtqueue request probe
 /// bridge hooks, deterministic 32-bit sub-block bitmap fallback (`32 x 2 MiB = 64 MiB`,
 /// `16 MiB` requested quota), and lock-free `SeqLock<PciVirtioMemBsdTelemetrySnapshot>` telemetry.
 pub struct PciVirtioMemSubsystem {
     telemetry_seqlock: SeqLock<PciVirtioMemBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciVirtioMemMeta>,
+    meta: IrqRwLock<PciVirtioMemMeta>,
 }
 
 impl Default for PciVirtioMemSubsystem {
@@ -209,7 +214,7 @@ impl PciVirtioMemSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciVirtioMemBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciVirtioMemMeta::new()),
+            meta: IrqRwLock::new(PciVirtioMemMeta::new()),
         }
     }
 
@@ -229,7 +234,7 @@ impl PciVirtioMemSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_virtio_mem();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.pci_bus = if pci_bus == 0 { VMEM_SECONDARY_BUS_DEFAULT } else { pci_bus };
         m.snap.region_base_pa =
@@ -253,24 +258,28 @@ impl PciVirtioMemSubsystem {
     /// Returns `true` when PCI `virtio-mem-pci` (`1af4:1058`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_virtio_mem()
+        self.meta.read().hw_attached || has_hw_pci_virtio_mem()
     }
 
     /// Returns the deterministic 32-bit sub-block bitmap tracked when no hardware probe hook is set.
     #[inline]
     pub fn plugged_bitmap(&self) -> u32 {
-        self.meta.lock().plugged_bitmap
+        self.meta.read().plugged_bitmap
     }
 
     /// Samples `(pci_bus, region_base_pa, region_size_bytes, block_size_bytes, plugged_mb, dma_iova_base)`
     /// via `VirtioMemHwInfoFn` when registered, increments `info_queries` in `SeqLock`, and returns
     /// `VirtioMemInfoWire`.
     pub fn query_device_info_raw(&self) -> VirtioMemInfoWire {
-        let hooks = *GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VIRTIO_MEM_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS.read()
+        } else {
+            VirtioMemHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, base_pa, size_bytes, block_bytes, plugged_mb, iova_base)) = hw_info {
             if pci_bus != 0 {
                 m.snap.pci_bus = pci_bus;
@@ -343,13 +352,17 @@ impl PciVirtioMemSubsystem {
             }
         }
 
-        let hooks = *GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_VIRTIO_MEM_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_VIRTIO_MEM_HW_HOOKS.read()
+        } else {
+            VirtioMemHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_res = hooks
             .probe_fn
             .and_then(|f| f(req_type, nb_blocks, block_offset_idx));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let (resp_type, state, plugged_bytes, requested_bytes) = match hw_res {
             Some(res) => res,
             None => m.eval_fallback_probe(req_type, nb_blocks, block_offset_idx),
@@ -373,7 +386,7 @@ impl PciVirtioMemSubsystem {
     /// recorded by the most recent VirtIO-mem plug/unplug/state probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u16, u16, u32, u32, u32, u64, u64) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_req_type,

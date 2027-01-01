@@ -12,27 +12,37 @@ use rio_kit::{BusManager, IoRegistry, RegistryEntry};
 use rxnu_bsd::vfs::audio_dsp::register_hw_audio_hooks;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_osserialize::{OsValue, PropMap};
 
-static PROD_HDA_STATE: IrqSpinLock<Option<Arc<IntelHdaController>>> = IrqSpinLock::new(None);
+static HAS_PROD_HDA_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_HDA_STATE: IrqRwLock<Option<Arc<IntelHdaController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_hda_state() -> Option<Arc<IntelHdaController>> {
+    if !HAS_PROD_HDA_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_HDA_STATE.read().clone()
+}
 
 fn prod_hw_audio_write_hook(pcm: &[u8]) -> usize {
-    let Some(ctrl) = PROD_HDA_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_hda_state() else {
         return pcm.len();
     };
     ctrl.write_pcm_samples(pcm).unwrap_or(0)
 }
 
 fn prod_hw_audio_config_hook(rate_hz: u32, bits: u8, channels: u8) -> bool {
-    let Some(ctrl) = PROD_HDA_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_hda_state() else {
         return false;
     };
     ctrl.configure_pcm_format(rate_hz, bits, channels).is_ok()
 }
 
 fn prod_hw_audio_position_hook() -> (u64, u32) {
-    let Some(ctrl) = PROD_HDA_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_hda_state() else {
         return (0, 0);
     };
     let t = ctrl.telemetry();
@@ -40,7 +50,7 @@ fn prod_hw_audio_position_hook() -> (u64, u32) {
 }
 
 fn prod_hw_audio_summary_hook() -> String {
-    let Some(ctrl) = PROD_HDA_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_hda_state() else {
         return String::from("online=0 vtd_domain=0");
     };
     let t = ctrl.telemetry();
@@ -100,7 +110,11 @@ pub(crate) fn init_intel_hda_audio_subsystem(
                 t.last_hw_lpib,
                 fsts
             );
-            *PROD_HDA_STATE.lock() = Some(ctrl);
+            {
+                let mut g = PROD_HDA_STATE.write();
+                *g = Some(ctrl);
+                HAS_PROD_HDA_STATE.store(true, Ordering::Release);
+            }
         }
     }
     register_hw_audio_hooks(

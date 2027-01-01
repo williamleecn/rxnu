@@ -21,12 +21,22 @@ use rxnu_bsd::pci_ehci2::register_pci_ehci2_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_EHCI2_STATE: IrqSpinLock<Option<Arc<PciEhci2Controller>>> = IrqSpinLock::new(None);
+static HAS_PROD_EHCI2_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_EHCI2_STATE: IrqRwLock<Option<Arc<PciEhci2Controller>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_ehci2_state() -> Option<Arc<PciEhci2Controller>> {
+    if !HAS_PROD_EHCI2_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_EHCI2_STATE.read().clone()
+}
 
 fn prod_ehci2_ports() -> Option<(u16, u8, u32)> {
-    let ctrl = PROD_EHCI2_STATE.lock().clone()?;
+    let ctrl = get_prod_ehci2_state()?;
     Some((
         ctrl.hci_version(),
         ctrl.num_ports(),
@@ -35,7 +45,7 @@ fn prod_ehci2_ports() -> Option<(u16, u8, u32)> {
 }
 
 fn prod_ehci2_poll_periodic() -> Option<u32> {
-    let ctrl = PROD_EHCI2_STATE.lock().clone()?;
+    let ctrl = get_prod_ehci2_state()?;
     ctrl.poll_periodic_schedule().ok()
 }
 
@@ -53,7 +63,11 @@ pub(crate) fn init_pci_ehci2_subsystem(
             let hci_ver = ctrl.hci_version();
             let ports = ctrl.num_ports();
             let connected = ctrl.connected_port_mask();
-            *PROD_EHCI2_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_EHCI2_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_EHCI2_STATE.store(true, Ordering::Release);
+            }
             register_pci_ehci2_hw_hooks(Some(prod_ehci2_ports), Some(prod_ehci2_poll_periodic));
             root_vfs.phase30.pci_ehci2.attach_pci_presence(
                 true,

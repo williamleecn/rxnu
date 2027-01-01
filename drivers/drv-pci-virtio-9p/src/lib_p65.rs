@@ -37,17 +37,31 @@ impl ServiceInstance for PciVirtio9pController {
 /// (`1af4:1049`) and publishing `AppleVirtIO9PTransport` in `IoRegistry`.
 pub struct PciVirtio9pDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciVirtio9pController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<PciVirtio9pController>>>,
 }
 
 pub type Virtio9pPciDriver = PciVirtio9pDriver;
 
 impl PciVirtio9pDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
-        Arc::new(Self { vtd, bound_ctrl: IrqSpinLock::new(None) })
+        Arc::new(Self {
+            vtd,
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
+        })
     }
 
-    pub fn controller(&self) -> Option<Arc<PciVirtio9pController>> { self.bound_ctrl.lock().clone() }
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    pub fn controller(&self) -> Option<Arc<PciVirtio9pController>> {
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
+    }
 }
 
 impl Driver<PciBus> for PciVirtio9pDriver {
@@ -57,7 +71,8 @@ impl Driver<PciBus> for PciVirtio9pDriver {
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciVirtio9pController::probe_and_init_virtio_9p(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

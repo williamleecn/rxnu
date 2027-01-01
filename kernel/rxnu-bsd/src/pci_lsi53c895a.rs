@@ -8,7 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_lsi53c895a_consts::*;
@@ -42,8 +43,9 @@ impl Lsi53cHwHooks {
     }
 }
 
-static GLOBAL_PCI_LSI53C895A_HW_HOOKS: IrqSpinLock<Lsi53cHwHooks> =
-    IrqSpinLock::new(Lsi53cHwHooks::empty());
+static HAS_PCI_LSI53C895A_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_LSI53C895A_HW_HOOKS: IrqRwLock<Lsi53cHwHooks> =
+    IrqRwLock::new(Lsi53cHwHooks::empty());
 
 /// Global static `/dev/lsi0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_LSI53C895A: PciLsi53c895aSubsystem = PciLsi53c895aSubsystem::new();
@@ -54,16 +56,19 @@ pub fn register_pci_lsi53c895a_hw_hooks(
     info_fn: Option<Lsi53cHwInfoFn>,
     scripts_fn: Option<Lsi53cHwScriptsFn>,
 ) {
-    *GLOBAL_PCI_LSI53C895A_HW_HOOKS.lock() = Lsi53cHwHooks {
+    let hooks = Lsi53cHwHooks {
         info_fn,
         scripts_fn,
     };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_LSI53C895A_HW_HOOKS.write() = hooks;
+    HAS_PCI_LSI53C895A_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `53C895A` (`1000:0012`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_lsi53c895a() -> bool {
-    GLOBAL_PCI_LSI53C895A_HW_HOOKS.lock().is_present()
+    HAS_PCI_LSI53C895A_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciLsi53c895aMeta {
@@ -90,13 +95,13 @@ impl PciLsi53c895aMeta {
     }
 }
 
-/// Kernel-wide `/dev/lsi0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/lsi0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live LSI / Symbios `53C895A` (`1000:0012`) MMIO & Bus-Master SCRIPTS SRAM DMA
 /// bridge hooks, deterministic Ultra2 Wide SCSI fallback, and lock-free
 /// `SeqLock<PciLsi53c895aBsdTelemetrySnapshot>` telemetry.
 pub struct PciLsi53c895aSubsystem {
     telemetry_seqlock: SeqLock<PciLsi53c895aBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciLsi53c895aMeta>,
+    meta: IrqRwLock<PciLsi53c895aMeta>,
 }
 
 impl Default for PciLsi53c895aSubsystem {
@@ -112,7 +117,7 @@ impl PciLsi53c895aSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciLsi53c895aBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciLsi53c895aMeta::new()),
+            meta: IrqRwLock::new(PciLsi53c895aMeta::new()),
         }
     }
 
@@ -127,7 +132,7 @@ impl PciLsi53c895aSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_lsi53c895a();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.initiator_id = if initiator_id == 0 {
             LSI53C_DEFAULT_INITIATOR_ID
@@ -156,17 +161,21 @@ impl PciLsi53c895aSubsystem {
     /// Returns `true` when PCI `53C895A` (`1000:0012`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_lsi53c895a()
+        self.meta.read().hw_attached || has_hw_pci_lsi53c895a()
     }
 
     /// Samples `(initiator_id, scratcha_sig, sram_bytes)` via `Lsi53cHwInfoFn` when registered,
     /// increments `info_queries` in `SeqLock`, and returns the 20-byte `Lsi53cInfoWire`.
     pub fn query_hba_info_raw(&self) -> Lsi53cInfoWire {
-        let hooks = *GLOBAL_PCI_LSI53C895A_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_LSI53C895A_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_LSI53C895A_HW_HOOKS.read()
+        } else {
+            Lsi53cHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((initiator_id, scratcha_sig, sram_bytes)) = hw_info {
             if initiator_id != 0 {
                 m.snap.initiator_id = initiator_id;
@@ -203,11 +212,15 @@ impl PciLsi53c895aSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_LSI53C895A_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_LSI53C895A_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_LSI53C895A_HW_HOOKS.read()
+        } else {
+            Lsi53cHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_sig = hooks.scripts_fn.and_then(|f| f(scsi_opcode));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some(sig) = hw_sig {
             if sig != 0 {
                 m.snap.scratcha_sig = sig;
@@ -225,7 +238,7 @@ impl PciLsi53c895aSubsystem {
     /// Returns `(last_scsi_opcode, last_scratcha_sig)` recorded by the most recent SCRIPTS probe.
     #[inline]
     pub fn last_scripts_record(&self) -> (u8, u32) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (m.last_scsi_opcode, m.last_scratcha_sig)
     }
 

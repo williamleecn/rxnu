@@ -23,7 +23,7 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    vol.lock()
+                    vol.write()
                         .commit_write_file_with_mode_cow(
                             &rel,
                             mode & 0o7777,
@@ -57,7 +57,7 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    vol.lock()
+                    vol.write()
                         .commit_mkdir_cow(&rel, 0o755, dev.as_deref())
                         .map_err(map_apfs_err)?;
                 }
@@ -86,7 +86,7 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    vol.lock()
+                    vol.write()
                         .commit_symlink_cow(&rel, target, dev.as_deref())
                         .map_err(map_apfs_err)?;
                 }
@@ -155,7 +155,7 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let _ = vol.lock().commit_unlink_any_cow(&rel, dev.as_deref());
+                    let _ = vol.write().commit_unlink_any_cow(&rel, dev.as_deref());
                 }
                 RwApfsBackend::Native(vol) => {
                     let _ = vol.lock().unlink_cow(&rel);
@@ -181,7 +181,7 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let mut v = vol.lock();
+                    let mut v = vol.write();
                     if v.stat_path(&rel).is_ok() {
                         v.commit_rmdir_cow(&rel, dev.as_deref())
                             .map_err(map_apfs_err)?;
@@ -232,7 +232,7 @@ impl RamFs {
                 }
                 match &m1.backend {
                     RwApfsBackend::Legacy { vol, dev } => {
-                        let mut v = vol.lock();
+                        let mut v = vol.write();
                         if v.stat_path(&r1).is_ok() {
                             v.commit_rename_cow(&r1, &r2, dev.as_deref())
                                 .map_err(map_apfs_err)?;
@@ -281,7 +281,7 @@ impl RamFs {
                 if r1 != "/" {
                     match &m1.backend {
                         RwApfsBackend::Legacy { vol, dev } => {
-                            let _ = vol.lock().commit_unlink_any_cow(&r1, dev.as_deref());
+                            let _ = vol.write().commit_unlink_any_cow(&r1, dev.as_deref());
                         }
                         RwApfsBackend::Native(vol) => {
                             let _ = vol.lock().unlink_cow(&r1);
@@ -319,7 +319,7 @@ impl RamFs {
             }
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
-                    let mut v = vol.lock();
+                    let mut v = vol.write();
                     if v.stat_path(&rel).is_ok() {
                         v.commit_set_xattr_cow(&rel, attr_name, value.to_vec(), dev.as_deref())
                             .map_err(map_apfs_err)?;
@@ -349,7 +349,7 @@ impl RamFs {
             match &mnt.backend {
                 RwApfsBackend::Legacy { vol, dev } => {
                     let _ = vol
-                        .lock()
+                        .write()
                         .commit_remove_xattr_cow(&rel, attr_name, dev.as_deref());
                 }
                 RwApfsBackend::Native(vol) => {

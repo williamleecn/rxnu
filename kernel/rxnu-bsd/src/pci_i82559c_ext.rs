@@ -235,7 +235,7 @@ impl PciI82559cSubsystem {
     /// initial defaults while preserving monotonic even-parity `SeqLock` updates.
     pub fn reset_for_test(&self) {
         let hw_present = has_hw_pci_i82559c();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         *m = PciI82559cMeta::new();
         let snap = m.sync_snapshot(hw_present);
         self.telemetry_seqlock.write(snap);

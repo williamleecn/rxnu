@@ -125,12 +125,17 @@ free > /tmp/m19_ws/free.txt
 }
 
 pub(crate) type LiveE1000eTuple = (Arc<E1000eController>, [u8; 6], [u8; 4], [u8; 6], [u8; 4]);
-pub(crate) static LIVE_E1000E_STATE: IrqSpinLock<Option<LiveE1000eTuple>> = IrqSpinLock::new(None);
-pub(crate) static BOUND_E1000E_SOCKET_BRIDGE: IrqSpinLock<Option<(Arc<E1000eController>, Arc<rxnu_net::NetStack>, u64)>> =
-    IrqSpinLock::new(None);
+pub(crate) static HAS_LIVE_E1000E_STATE: AtomicBool = AtomicBool::new(false);
+pub(crate) static LIVE_E1000E_STATE: IrqRwLock<Option<LiveE1000eTuple>> = IrqRwLock::new(None);
+static HAS_BOUND_E1000E_SOCKET_BRIDGE: AtomicBool = AtomicBool::new(false);
+pub(crate) static BOUND_E1000E_SOCKET_BRIDGE: IrqRwLock<Option<(Arc<E1000eController>, Arc<rxnu_net::NetStack>, u64)>> =
+    IrqRwLock::new(None);
 
 pub(crate) fn kernel_hw_e1000e_socket_pump() {
-    let Some((nic, stack, last_rto_us)) = BOUND_E1000E_SOCKET_BRIDGE.lock().clone() else {
+    if !HAS_BOUND_E1000E_SOCKET_BRIDGE.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((nic, stack, last_rto_us)) = BOUND_E1000E_SOCKET_BRIDGE.read().clone() else {
         return;
     };
     let now_us = monotonic_ns() / 1_000;
@@ -147,7 +152,7 @@ pub(crate) fn kernel_hw_e1000e_socket_pump() {
     }
     if now_us >= last_rto_us.saturating_add(25_000) {
         let _ = stack.poll_retransmit_timers(now_us);
-        if let Some(ref mut slot) = *BOUND_E1000E_SOCKET_BRIDGE.lock() {
+        if let Some(ref mut slot) = *BOUND_E1000E_SOCKET_BRIDGE.write() {
             slot.2 = now_us;
         }
     }
@@ -169,7 +174,10 @@ pub(crate) fn bind_vfs_net_stack_to_live_e1000e(vfs: &Arc<RamFs>) -> Option<([u8
     use rxnu_bsd::vfs::register_hw_net_pump_hook;
     use rxnu_net::DhcpLease;
 
-    let (nic, mac, local_ip, gw_mac, gw_ip) = LIVE_E1000E_STATE.lock().clone()?;
+    if !HAS_LIVE_E1000E_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    let (nic, mac, local_ip, gw_mac, gw_ip) = LIVE_E1000E_STATE.read().clone()?;
     let now_us = monotonic_ns() / 1_000;
     vfs.net_stack.set_local_mac(mac);
     vfs.net_stack.configure_dhcp_lease(&DhcpLease {
@@ -185,13 +193,22 @@ pub(crate) fn bind_vfs_net_stack_to_live_e1000e(vfs: &Arc<RamFs>) -> Option<([u8
         .insert_arp_entry([gw_ip[0], gw_ip[1], gw_ip[2], 3], gw_mac);
     vfs.net_stack.sync_clock_us(now_us);
 
-    *BOUND_E1000E_SOCKET_BRIDGE.lock() = Some((Arc::clone(&nic), Arc::clone(&vfs.net_stack), now_us));
+    {
+        let mut g = BOUND_E1000E_SOCKET_BRIDGE.write();
+        *g = Some((Arc::clone(&nic), Arc::clone(&vfs.net_stack), now_us));
+        HAS_BOUND_E1000E_SOCKET_BRIDGE.store(true, Ordering::Release);
+    }
     register_hw_net_pump_hook(Some(kernel_hw_e1000e_socket_pump));
     Some((local_ip, gw_ip, gw_mac))
 }
 
 pub(crate) fn kernel_hw_ifconfig_report() -> alloc::string::String {
-    if let Some((ref nic, mac, ip, _, gw)) = *LIVE_E1000E_STATE.lock() {
+    if !HAS_LIVE_E1000E_STATE.load(Ordering::Acquire) {
+        return alloc::string::String::from(
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING> mtu 65536 inet 127.0.0.1 netmask 0xff000000\n",
+        );
+    }
+    if let Some((ref nic, mac, ip, _, gw)) = *LIVE_E1000E_STATE.read() {
         let (tx, rx) = nic.counters();
         alloc::format!(
             "lo0: flags=8049<UP,LOOPBACK,RUNNING> mtu 65536 inet 127.0.0.1 netmask 0xff000000\n\
@@ -209,7 +226,10 @@ pub(crate) fn kernel_hw_ifconfig_report() -> alloc::string::String {
 
 pub(crate) fn kernel_hw_e1000e_ping(target_ip: [u8; 4], seq: u16) -> Option<u64> {
     use rxnu_net::{build_ethernet_icmp_echo_request, parse_ethernet_frame, ParsedEthEvent};
-    let (nic, mac, src_ip, gw_mac, _) = LIVE_E1000E_STATE.lock().clone()?;
+    if !HAS_LIVE_E1000E_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    let (nic, mac, src_ip, gw_mac, _) = LIVE_E1000E_STATE.read().clone()?;
     let t0 = monotonic_ns();
     let pkt = build_ethernet_icmp_echo_request(
         mac,

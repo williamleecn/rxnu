@@ -11,7 +11,8 @@
 #[path = "pci_e1000_82545em_ext.rs"]
 mod pci_e1000_82545em_ext;
 
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_e1000_82545em_consts::*;
@@ -47,8 +48,9 @@ impl Em82545HwHooks {
     }
 }
 
-static GLOBAL_PCI_E1000_82545EM_HW_HOOKS: IrqSpinLock<Em82545HwHooks> =
-    IrqSpinLock::new(Em82545HwHooks::empty());
+static HAS_PCI_E1000_82545EM_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_E1000_82545EM_HW_HOOKS: IrqRwLock<Em82545HwHooks> =
+    IrqRwLock::new(Em82545HwHooks::empty());
 
 /// Global static `/dev/em0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_E1000_82545EM: PciE100082545emSubsystem = PciE100082545emSubsystem::new();
@@ -59,13 +61,16 @@ pub fn register_pci_e1000_82545em_hw_hooks(
     info_fn: Option<Em82545HwInfoFn>,
     probe_fn: Option<Em82545HwProbeFn>,
 ) {
-    *GLOBAL_PCI_E1000_82545EM_HW_HOOKS.lock() = Em82545HwHooks { info_fn, probe_fn };
+    let hooks = Em82545HwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_E1000_82545EM_HW_HOOKS.write() = hooks;
+    HAS_PCI_E1000_82545EM_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `e1000-82545em` (`8086:100F`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_e1000_82545em() -> bool {
-    GLOBAL_PCI_E1000_82545EM_HW_HOOKS.lock().is_present()
+    HAS_PCI_E1000_82545EM_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciE100082545emMeta {
@@ -114,13 +119,13 @@ impl PciE100082545emMeta {
     }
 }
 
-/// Kernel-wide `/dev/em0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/em0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live Intel `82545EM` (`8086:100F`) secondary PCIe bus `07:00.0` CSR MMIO &
 /// EEPROM/PHY + TX ring DMA probe bridge hooks, deterministic DMA operation counter fallback, and
 /// lock-free `SeqLock<PciE100082545emBsdTelemetrySnapshot>` telemetry.
 pub struct PciE100082545emSubsystem {
     telemetry_seqlock: SeqLock<PciE100082545emBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciE100082545emMeta>,
+    meta: IrqRwLock<PciE100082545emMeta>,
 }
 
 impl Default for PciE100082545emSubsystem {
@@ -137,7 +142,7 @@ impl PciE100082545emSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciE100082545emBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciE100082545emMeta::new()),
+            meta: IrqRwLock::new(PciE100082545emMeta::new()),
         }
     }
 
@@ -156,7 +161,7 @@ impl PciE100082545emSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_e1000_82545em();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.pci_bus = if pci_bus == 0 {
             EM82545_SECONDARY_BUS_DEFAULT
@@ -195,24 +200,28 @@ impl PciE100082545emSubsystem {
     /// Returns `true` when PCI `e1000-82545em` (`8086:100F`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_e1000_82545em()
+        self.meta.read().hw_attached || has_hw_pci_e1000_82545em()
     }
 
     /// Returns the cumulative completed `82545EM` DMA/PHY probe operations tracked by `/dev/em0`.
     #[inline]
     pub fn dma_ops_completed(&self) -> u32 {
-        self.meta.lock().dma_ops_completed
+        self.meta.read().dma_ops_completed
     }
 
     /// Samples `(pci_bus, mac, speed_mbps, bar0_len_bytes, dma_iova_base)` via
     /// `Em82545HwInfoFn` when registered, increments `info_queries` in `SeqLock`, and returns
     /// `Em82545InfoWire`.
     pub fn query_device_info_raw(&self) -> Em82545InfoWire {
-        let hooks = *GLOBAL_PCI_E1000_82545EM_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_E1000_82545EM_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_E1000_82545EM_HW_HOOKS.read()
+        } else {
+            Em82545HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((pci_bus, mac, speed_mbps, bar0_len_bytes, dma_iova_base)) = hw_info {
             if pci_bus != 0 {
                 m.snap.pci_bus = pci_bus;
@@ -290,13 +299,17 @@ impl PciE100082545emSubsystem {
             _ => return Err(Errno::Einval),
         }
 
-        let hooks = *GLOBAL_PCI_E1000_82545EM_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_E1000_82545EM_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_E1000_82545EM_HW_HOOKS.read()
+        } else {
+            Em82545HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_res = hooks
             .probe_fn
             .and_then(|f| f(op, frame_len, probe_tag));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         let (out_status, out_dma_ops_completed, out_digest_or_phy) = match hw_res {
             Some((status, completed, digest)) => {
                 m.dma_ops_completed = completed;
@@ -321,7 +334,7 @@ impl PciE100082545emSubsystem {
     /// recorded by the most recent `/dev/em0` DMA probe.
     #[inline]
     pub fn last_probe_record(&self) -> (u32, u32, u32, u64, u32, u32, u64) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (
             m.last_caller_pid,
             m.last_op,

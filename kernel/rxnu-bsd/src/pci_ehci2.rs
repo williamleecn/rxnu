@@ -9,7 +9,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_ehci2_consts::*;
@@ -43,8 +44,9 @@ impl Ehci2HwHooks {
     }
 }
 
-static GLOBAL_PCI_EHCI2_HW_HOOKS: IrqSpinLock<Ehci2HwHooks> =
-    IrqSpinLock::new(Ehci2HwHooks::empty());
+static HAS_PCI_EHCI2_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_EHCI2_HW_HOOKS: IrqRwLock<Ehci2HwHooks> =
+    IrqRwLock::new(Ehci2HwHooks::empty());
 
 /// Global static `/dev/ehci1` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_EHCI2: PciEhci2Subsystem = PciEhci2Subsystem::new();
@@ -55,13 +57,16 @@ pub fn register_pci_ehci2_hw_hooks(
     ports_fn: Option<Ehci2HwPortsFn>,
     poll_fn: Option<Ehci2HwPollFn>,
 ) {
-    *GLOBAL_PCI_EHCI2_HW_HOOKS.lock() = Ehci2HwHooks { ports_fn, poll_fn };
+    let hooks = Ehci2HwHooks { ports_fn, poll_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_EHCI2_HW_HOOKS.write() = hooks;
+    HAS_PCI_EHCI2_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCIe `ich9-usb-ehci2` hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_ehci2() -> bool {
-    GLOBAL_PCI_EHCI2_HW_HOOKS.lock().is_present()
+    HAS_PCI_EHCI2_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciEhci2Meta {
@@ -84,13 +89,13 @@ impl PciEhci2Meta {
     }
 }
 
-/// Kernel-wide `/dev/ehci1` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/ehci1` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live `ich9-usb-ehci2` BAR0 & Bus-Master Periodic Schedule DMA bridge hooks,
 /// deterministic USB 2.0 High-Speed root-hub fallback, and lock-free
 /// `SeqLock<PciEhci2BsdTelemetrySnapshot>` telemetry.
 pub struct PciEhci2Subsystem {
     telemetry_seqlock: SeqLock<PciEhci2BsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciEhci2Meta>,
+    meta: IrqRwLock<PciEhci2Meta>,
 }
 
 impl Default for PciEhci2Subsystem {
@@ -106,7 +111,7 @@ impl PciEhci2Subsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciEhci2BsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciEhci2Meta::new()),
+            meta: IrqRwLock::new(PciEhci2Meta::new()),
         }
     }
 
@@ -121,7 +126,7 @@ impl PciEhci2Subsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_ehci2();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.hci_version = if hci_version == 0 {
             EHCI2_DEFAULT_HCI_VERSION
@@ -146,17 +151,21 @@ impl PciEhci2Subsystem {
     /// Returns `true` when PCIe `ich9-usb-ehci2` hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_ehci2()
+        self.meta.read().hw_attached || has_hw_pci_ehci2()
     }
 
     /// Samples `(hci_version, num_ports, connected_mask)` via `Ehci2HwPortsFn` when registered,
     /// increments `info_queries` in `SeqLock`, and returns the 20-byte `Ehci2InfoWire`.
     pub fn query_controller_info_raw(&self) -> Ehci2InfoWire {
-        let hooks = *GLOBAL_PCI_EHCI2_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EHCI2_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EHCI2_HW_HOOKS.read()
+        } else {
+            Ehci2HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_ports = hooks.ports_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((hci_version, num_ports, connected_mask)) = hw_ports {
             if hci_version != 0 {
                 m.snap.hci_version = hci_version;
@@ -191,11 +200,15 @@ impl PciEhci2Subsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_EHCI2_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_EHCI2_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_EHCI2_HW_HOOKS.read()
+        } else {
+            Ehci2HwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_mask = hooks.poll_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some(mask) = hw_mask {
             m.snap.connected_mask = mask;
         }

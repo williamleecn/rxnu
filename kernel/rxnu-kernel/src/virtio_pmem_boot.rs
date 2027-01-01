@@ -24,13 +24,22 @@ use rxnu_bsd::pci_virtio_pmem::register_pci_virtio_pmem_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_VIRTIO_PMEM_STATE: IrqSpinLock<Option<Arc<PciVirtioPmemController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_VIRTIO_PMEM_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_VIRTIO_PMEM_STATE: IrqRwLock<Option<Arc<PciVirtioPmemController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_virtio_pmem_state() -> Option<Arc<PciVirtioPmemController>> {
+    if !HAS_PROD_VIRTIO_PMEM_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_VIRTIO_PMEM_STATE.read().clone()
+}
 
 fn prod_virtio_pmem_info() -> Option<(u8, u64, u64, u64)> {
-    let ctrl = PROD_VIRTIO_PMEM_STATE.lock().clone()?;
+    let ctrl = get_prod_virtio_pmem_state()?;
     Some(ctrl.controller_info())
 }
 
@@ -39,7 +48,7 @@ fn prod_virtio_pmem_flush_probe(
     window_offset_4k: u32,
     write_pattern: u64,
 ) -> Option<(u32, u32, u64)> {
-    let ctrl = PROD_VIRTIO_PMEM_STATE.lock().clone()?;
+    let ctrl = get_prod_virtio_pmem_state()?;
     ctrl.submit_flush_probe(op, window_offset_4k, write_pattern).ok()
 }
 
@@ -58,7 +67,11 @@ pub(crate) fn init_pci_virtio_pmem_subsystem(
             let (pci_bus, region_base_pa, region_size_bytes, iova) = ctrl.controller_info();
             let effective_bus = if bdf.bus != 0 { bdf.bus } else { pci_bus };
             let flushes_completed = ctrl.flushes_completed();
-            *PROD_VIRTIO_PMEM_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_VIRTIO_PMEM_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_VIRTIO_PMEM_STATE.store(true, Ordering::Release);
+            }
             register_pci_virtio_pmem_hw_hooks(
                 Some(prod_virtio_pmem_info),
                 Some(prod_virtio_pmem_flush_probe),

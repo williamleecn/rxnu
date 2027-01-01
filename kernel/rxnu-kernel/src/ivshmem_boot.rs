@@ -20,25 +20,34 @@ use rxnu_bsd::ivshmem::register_ivshmem_hw_hooks;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
-static PROD_IVSHMEM_STATE: IrqSpinLock<Option<Arc<IvshmemPciController>>> =
-    IrqSpinLock::new(None);
+static HAS_PROD_IVSHMEM_STATE: AtomicBool = AtomicBool::new(false);
+static PROD_IVSHMEM_STATE: IrqRwLock<Option<Arc<IvshmemPciController>>> = IrqRwLock::new(None);
+
+#[inline]
+fn get_prod_ivshmem_state() -> Option<Arc<IvshmemPciController>> {
+    if !HAS_PROD_IVSHMEM_STATE.load(Ordering::Acquire) {
+        return None;
+    }
+    PROD_IVSHMEM_STATE.read().clone()
+}
 
 fn prod_ivshmem_doorbell(peer_id: u16, vector: u16) -> bool {
-    let Some(ctrl) = PROD_IVSHMEM_STATE.lock().clone() else {
+    let Some(ctrl) = get_prod_ivshmem_state() else {
         return false;
     };
     ctrl.ring_doorbell(peer_id, vector).is_ok()
 }
 
 fn prod_ivshmem_read_shm(offset: usize, dst: &mut [u8]) -> Option<usize> {
-    let ctrl = PROD_IVSHMEM_STATE.lock().clone()?;
+    let ctrl = get_prod_ivshmem_state()?;
     ctrl.read_shm_at(offset, dst).ok()
 }
 
 fn prod_ivshmem_write_shm(offset: usize, src: &[u8]) -> Option<usize> {
-    let ctrl = PROD_IVSHMEM_STATE.lock().clone()?;
+    let ctrl = get_prod_ivshmem_state()?;
     ctrl.write_shm_at(offset, src).ok()
 }
 
@@ -55,7 +64,11 @@ pub(crate) fn init_ivshmem_pci_subsystem(
             let fsts = vtd.fault_status().unwrap_or(0);
             let ivpos = ctrl.ivposition();
             let shm_bytes = ctrl.shm_size_bytes();
-            *PROD_IVSHMEM_STATE.lock() = Some(Arc::clone(&ctrl));
+            {
+                let mut g = PROD_IVSHMEM_STATE.write();
+                *g = Some(Arc::clone(&ctrl));
+                HAS_PROD_IVSHMEM_STATE.store(true, Ordering::Release);
+            }
             register_ivshmem_hw_hooks(
                 Some(prod_ivshmem_doorbell),
                 Some(prod_ivshmem_read_shm),

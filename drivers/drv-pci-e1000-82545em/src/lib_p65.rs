@@ -44,7 +44,8 @@ impl ServiceInstance for PciE100082545emController {
 /// `rio-kit` PCIe `Driver<PciBus>` wrapper binding Intel `82545EM` Copper GbE (`8086:100f`).
 pub struct PciE100082545emDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<PciE100082545emController>>>,
+    bound_count: AtomicUsize,
+    bound_ctrl: IrqRwLock<Option<Arc<PciE100082545emController>>>,
 }
 
 pub type Em82545Driver = PciE100082545emDriver;
@@ -52,10 +53,23 @@ pub type E100082545emDriver = PciE100082545emDriver;
 
 impl PciE100082545emDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
-        Arc::new(Self { vtd, bound_ctrl: IrqSpinLock::new(None) })
+        Arc::new(Self {
+            vtd,
+            bound_count: AtomicUsize::new(0),
+            bound_ctrl: IrqRwLock::new(None),
+        })
     }
 
-    pub fn controller(&self) -> Option<Arc<PciE100082545emController>> { self.bound_ctrl.lock().clone() }
+    pub fn bound_count(&self) -> usize {
+        self.bound_count.load(Ordering::Acquire)
+    }
+
+    pub fn controller(&self) -> Option<Arc<PciE100082545emController>> {
+        if self.bound_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
+    }
 }
 
 impl Driver<PciBus> for PciE100082545emDriver {
@@ -65,7 +79,8 @@ impl Driver<PciBus> for PciE100082545emDriver {
 
     fn probe(&self, dev: &Arc<PciDevice>) -> Result<Arc<dyn ServiceInstance>, KernReturn> {
         let ctrl = PciE100082545emController::probe_and_init_e1000_82545em(dev, &self.vtd)?;
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.bound_count.store(1, Ordering::Release);
         Ok(ctrl)
     }
 }

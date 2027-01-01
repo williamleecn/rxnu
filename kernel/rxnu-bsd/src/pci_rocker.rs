@@ -8,7 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use rxnu_hal::sync::{IrqSpinLock, SeqLock};
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::pci_rocker_consts::*;
@@ -42,8 +43,9 @@ impl RockerHwHooks {
     }
 }
 
-static GLOBAL_PCI_ROCKER_HW_HOOKS: IrqSpinLock<RockerHwHooks> =
-    IrqSpinLock::new(RockerHwHooks::empty());
+static HAS_PCI_ROCKER_HW_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_PCI_ROCKER_HW_HOOKS: IrqRwLock<RockerHwHooks> =
+    IrqRwLock::new(RockerHwHooks::empty());
 
 /// Global static `/dev/rocker0` subsystem instance for callers without an owned `RamFs` handle.
 pub static GLOBAL_PCI_ROCKER: PciRockerSubsystem = PciRockerSubsystem::new();
@@ -54,13 +56,16 @@ pub fn register_pci_rocker_hw_hooks(
     info_fn: Option<RockerHwInfoFn>,
     probe_fn: Option<RockerHwProbeFn>,
 ) {
-    *GLOBAL_PCI_ROCKER_HW_HOOKS.lock() = RockerHwHooks { info_fn, probe_fn };
+    let hooks = RockerHwHooks { info_fn, probe_fn };
+    let present = hooks.is_present();
+    *GLOBAL_PCI_ROCKER_HW_HOOKS.write() = hooks;
+    HAS_PCI_ROCKER_HW_HOOKS.store(present, Ordering::Release);
 }
 
 /// Returns `true` when live PCI `Rocker` (`1b36:0006`) hardware callbacks are registered.
 #[inline]
 pub fn has_hw_pci_rocker() -> bool {
-    GLOBAL_PCI_ROCKER_HW_HOOKS.lock().is_present()
+    HAS_PCI_ROCKER_HW_HOOKS.load(Ordering::Acquire)
 }
 
 struct PciRockerMeta {
@@ -87,13 +92,13 @@ impl PciRockerMeta {
     }
 }
 
-/// Kernel-wide `/dev/rocker0` character device subsystem backed by `IrqSpinLock` writer
+/// Kernel-wide `/dev/rocker0` character device subsystem backed by `IrqRwLock` writer
 /// serialization, live QEMU `Rocker` (`1b36:0006`) MMIO & Bus-Master OF-DPA TLV command ring DMA
 /// bridge hooks, deterministic switch fallback, and lock-free
 /// `SeqLock<PciRockerBsdTelemetrySnapshot>` telemetry.
 pub struct PciRockerSubsystem {
     telemetry_seqlock: SeqLock<PciRockerBsdTelemetrySnapshot>,
-    meta: IrqSpinLock<PciRockerMeta>,
+    meta: IrqRwLock<PciRockerMeta>,
 }
 
 impl Default for PciRockerSubsystem {
@@ -109,7 +114,7 @@ impl PciRockerSubsystem {
     pub const fn new() -> Self {
         Self {
             telemetry_seqlock: SeqLock::new(PciRockerBsdTelemetrySnapshot::initial()),
-            meta: IrqSpinLock::new(PciRockerMeta::new()),
+            meta: IrqRwLock::new(PciRockerMeta::new()),
         }
     }
 
@@ -124,7 +129,7 @@ impl PciRockerSubsystem {
         vtd_domain: u16,
     ) {
         let hw_hook_present = has_hw_pci_rocker();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.hw_attached = online;
         m.snap.bogus_magic = if bogus_magic == 0 {
             ROCKER_BOGUS_MAGIC
@@ -153,17 +158,21 @@ impl PciRockerSubsystem {
     /// Returns `true` when PCI `Rocker` (`1b36:0006`) hardware is attached or registered.
     #[inline]
     pub fn hw_attached(&self) -> bool {
-        self.meta.lock().hw_attached || has_hw_pci_rocker()
+        self.meta.read().hw_attached || has_hw_pci_rocker()
     }
 
     /// Samples `(bogus_magic, switch_id, phys_ports)` via `RockerHwInfoFn` when registered,
     /// increments `info_queries` in `SeqLock`, and returns the 24-byte `RockerInfoWire`.
     pub fn query_switch_info_raw(&self) -> RockerInfoWire {
-        let hooks = *GLOBAL_PCI_ROCKER_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_ROCKER_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_ROCKER_HW_HOOKS.read()
+        } else {
+            RockerHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_info = hooks.info_fn.and_then(|f| f());
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some((bogus_magic, switch_id, phys_ports)) = hw_info {
             if bogus_magic != 0 {
                 m.snap.bogus_magic = bogus_magic;
@@ -201,11 +210,15 @@ impl PciRockerSubsystem {
             return Err(Errno::Einval);
         }
 
-        let hooks = *GLOBAL_PCI_ROCKER_HW_HOOKS.lock();
+        let hooks = if HAS_PCI_ROCKER_HW_HOOKS.load(Ordering::Acquire) {
+            *GLOBAL_PCI_ROCKER_HW_HOOKS.read()
+        } else {
+            RockerHwHooks::empty()
+        };
         let hw_present = hooks.is_present();
         let hw_magic = hooks.probe_fn.and_then(|f| f(cmd_type));
 
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         if let Some(magic) = hw_magic {
             if magic != 0 {
                 m.snap.bogus_magic = magic;
@@ -232,7 +245,7 @@ impl PciRockerSubsystem {
     /// Returns `(last_cmd_type, last_bogus_magic)` recorded by the most recent OF-DPA TLV probe.
     #[inline]
     pub fn last_ofdpa_record(&self) -> (u16, u32) {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         (m.last_cmd_type, m.last_bogus_magic)
     }
 

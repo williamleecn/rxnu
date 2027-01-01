@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rio_kit::{CountSpec, MethodArgs, MethodSpec, RegistryEntry, SizeSpec, UserClient};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::accelerator::{AccelCommandSubmission, AccelCore, AccelDisplayPipeFlip};
@@ -72,7 +72,7 @@ pub(crate) struct SurfaceState {
 /// Connect type `0`: `IOAccelSurface`.
 pub struct IoAccelSurfaceClient {
     pub(crate) core: Arc<AccelCore>,
-    pub(crate) state: IrqSpinLock<SurfaceState>,
+    pub(crate) state: IrqRwLock<SurfaceState>,
 }
 
 impl UserClient for IoAccelSurfaceClient {
@@ -86,9 +86,9 @@ impl UserClient for IoAccelSurfaceClient {
         self.core.service_entry()
     }
     fn call_sync(&self, selector: u32, args: &mut MethodArgs<'_>) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
         match selector {
             K_IOACCEL_SURF_SET_ID_MODE => {
+                let mut st = self.state.write();
                 if let Some(&sid) = args.scalars_in.first() {
                     st.surface_id = sid as u32;
                 }
@@ -98,15 +98,17 @@ impl UserClient for IoAccelSurfaceClient {
                 Ok(())
             }
             K_IOACCEL_SURF_SET_SHAPE => {
-                st.shape = args.struct_in.to_vec();
+                self.state.write().shape = args.struct_in.to_vec();
                 Ok(())
             }
             K_IOACCEL_SURF_FLUSH => {
+                let mut st = self.state.write();
                 st.flush_count = st.flush_count.saturating_add(1);
                 args.scalars_out.push(st.flush_count);
                 Ok(())
             }
             K_IOACCEL_SURF_READ_LOCK_OPTIONS => {
+                let st = self.state.read();
                 args.scalars_out.push(st.surface_id as u64);
                 args.scalars_out.push(st.mode as u64);
                 Ok(())
