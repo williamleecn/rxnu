@@ -55,6 +55,31 @@ pub(crate) fn encode_statfs_legacy_336(s64: &[u8; 2168]) -> [u8; 336] {
     out
 }
 
+/// Writes Darwin 25 `statfs64.f_flags_ext` at offset `2136..2140` (`f_reserved[7]` remains zeroed).
+#[inline]
+pub(crate) fn apply_statfs64_extflags(
+    s64: &mut [u8; 2168],
+    mnton: &str,
+    fstype_name: &[u8],
+    extra_extflags: u32,
+) {
+    let ext = crate::fh_mac_mount_consts::compute_mount_extflags(mnton, fstype_name, extra_extflags);
+    let off = crate::vfs::consts::STATFS64_F_FLAGS_EXT_OFFSET;
+    s64[off..off + 4].copy_from_slice(&ext.to_le_bytes());
+}
+
+/// Serializes a `VfsMountStatEntry` into a 2168-byte Darwin LP64 `struct statfs64` with `f_flags_ext`.
+#[inline]
+pub(crate) fn encode_statfs64_entry_with_extflags(
+    entry: &crate::vfs::xattr_firmlink::VfsMountStatEntry,
+    extra_extflags: u32,
+) -> [u8; 2168] {
+    let mut s64 = entry.encode_statfs64();
+    apply_statfs64_extflags(&mut s64, &entry.mnton, entry.fstype_name, extra_extflags);
+    s64
+}
+
+
 /// Transcodes a `direntry64` page (`21`-byte header) into legacy `struct dirent` records (`8`-byte header, 4-byte aligned).
 pub(crate) fn transcode_direntries64_to_legacy(d64: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(d64.len());

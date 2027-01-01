@@ -15,10 +15,11 @@ pub use iommu_dmar::{parse_dmar_bytes, probe_acpi_dmar, AcpiDmarInfo, DmarDrhdUn
 
 use crate::io::IoMem;
 use crate::mm::{alloc_frame, PhysFrame};
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqRwLock;
 use crate::HalError;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use iommu_dmar::PTE_ADDR_MASK;
 use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
 
@@ -53,9 +54,11 @@ pub struct IntelVtdEngine {
     ecap: u64,
     slpt_levels: usize,
     root_table: PhysFrame,
-    ctx_tables: IrqSpinLock<Vec<BusContextTable>>,
+    context_table_count: AtomicUsize,
+    attached_domain_count: AtomicUsize,
+    ctx_tables: IrqRwLock<Vec<BusContextTable>>,
     #[allow(clippy::type_complexity)]
-    attached_domains: IrqSpinLock<Vec<((u8, u8, u8), Arc<IrqSpinLock<Vec<PhysFrame>>>)>>,
+    attached_domains: IrqRwLock<Vec<((u8, u8, u8), Arc<IrqRwLock<Vec<PhysFrame>>>)>>,
 }
 
 impl IntelVtdEngine {
@@ -83,8 +86,10 @@ impl IntelVtdEngine {
             ecap,
             slpt_levels,
             root_table,
-            ctx_tables: IrqSpinLock::new(Vec::new()),
-            attached_domains: IrqSpinLock::new(Vec::new()),
+            context_table_count: AtomicUsize::new(0),
+            attached_domain_count: AtomicUsize::new(0),
+            ctx_tables: IrqRwLock::new(Vec::new()),
+            attached_domains: IrqRwLock::new(Vec::new()),
         })
     }
 
@@ -99,8 +104,10 @@ impl IntelVtdEngine {
             ecap: 0,
             slpt_levels: 4,
             root_table,
-            ctx_tables: IrqSpinLock::new(Vec::new()),
-            attached_domains: IrqSpinLock::new(Vec::new()),
+            context_table_count: AtomicUsize::new(0),
+            attached_domain_count: AtomicUsize::new(0),
+            ctx_tables: IrqRwLock::new(Vec::new()),
+            attached_domains: IrqRwLock::new(Vec::new()),
         })
     }
 
@@ -124,6 +131,59 @@ impl IntelVtdEngine {
         self.reg_base_phys
     }
 
+    #[inline]
+    pub fn domain_count(&self) -> usize {
+        self.attached_domain_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn context_table_count(&self) -> usize {
+        self.context_table_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_device_attached(&self, bus: u8, device: u8, function: u8) -> bool {
+        if self.attached_domain_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.attached_domains
+            .read()
+            .iter()
+            .any(|(bdf, _)| *bdf == (bus, device, function))
+    }
+
+    #[inline]
+    pub fn has_context_table(&self, bus: u8) -> bool {
+        if self.context_table_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.ctx_tables.read().iter().any(|c| c.bus == bus)
+    }
+
+    /// Returns owned SLPT frame count for `(bus, device, function)` (0-lock when empty, shared `.read()` when populated).
+    #[inline]
+    pub fn lookup_domain(&self, bus: u8, device: u8, function: u8) -> Option<usize> {
+        if self.attached_domain_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let attached = self.attached_domains.read();
+        let (_, frames) = attached.iter().find(|(bdf, _)| *bdf == (bus, device, function))?;
+        let count = frames.read().len();
+        Some(count)
+    }
+
+    /// Snapshots attached PCIe `(bus, device, function)` tuples (0-lock when empty, shared `.read()` when populated).
+    pub fn attached_devices(&self) -> Vec<(u8, u8, u8)> {
+        if self.attached_domain_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.attached_domains
+            .read()
+            .iter()
+            .map(|(bdf, _)| *bdf)
+            .collect()
+    }
+
     pub fn create_domain(&self, domain_id: u16) -> Result<VtdDomain, HalError> {
         VtdDomain::new(domain_id, self.slpt_levels)
     }
@@ -142,13 +202,15 @@ impl IntelVtdEngine {
         if device >= 32 || function >= 8 {
             return Err(HalError::InvalidArgument);
         }
-        let mut ctx_list = self.ctx_tables.lock();
+        let mut ctx_list = self.ctx_tables.write();
         let ctx_pa = if let Some(existing) = ctx_list.iter().find(|c| c.bus == bus) {
             existing.frame.phys_addr()
         } else {
             let cf = alloc_frame()?;
             let cpa = cf.phys_addr();
             ctx_list.push(BusContextTable { bus, frame: cf });
+            self.context_table_count
+                .store(ctx_list.len(), Ordering::Release);
 
             let root_entry_va =
                 PHYS_DIRECT_MAP_BASE + self.root_table.phys_addr() + (bus as u64) * 16;
@@ -169,11 +231,13 @@ impl IntelVtdEngine {
         }
         drop(ctx_list);
         {
-            let mut attached = self.attached_domains.lock();
+            let mut attached = self.attached_domains.write();
             if let Some(slot) = attached.iter_mut().find(|(bdf, _)| *bdf == (bus, device, function)) {
                 slot.1 = Arc::clone(&domain.owned_frames);
             } else {
                 attached.push(((bus, device, function), Arc::clone(&domain.owned_frames)));
+                self.attached_domain_count
+                    .store(attached.len(), Ordering::Release);
             }
         }
         if self.is_translation_enabled().unwrap_or(false) {

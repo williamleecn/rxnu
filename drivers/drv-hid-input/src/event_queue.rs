@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use drv_iographics::{IoGBounds, IoHidSystemService};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinGuard, IrqSpinLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 use rxnu_hal::time::monotonic_ns;
 
 use crate::consts::*;
@@ -64,12 +64,12 @@ impl HidEventWire {
 
 struct HidEventRing {
     pending_count: AtomicUsize,
-    inner: IrqSpinLock<VecDeque<HidEventWire>>,
+    inner: IrqRwLock<VecDeque<HidEventWire>>,
 }
 
 struct HidEventRingGuard<'a> {
     pending_count: &'a AtomicUsize,
-    guard: IrqSpinGuard<'a, VecDeque<HidEventWire>>,
+    guard: IrqRwWriteGuard<'a, VecDeque<HidEventWire>>,
 }
 
 impl Deref for HidEventRingGuard<'_> {
@@ -91,7 +91,7 @@ impl DerefMut for HidEventRingGuard<'_> {
 impl Drop for HidEventRingGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        // Synchronize `pending_count` strictly while `self.guard` still holds the spinlock.
+        // Synchronize `pending_count` strictly while `self.guard` still holds the write lock.
         self.pending_count
             .store(self.guard.len(), Ordering::Release);
     }
@@ -101,13 +101,13 @@ impl HidEventRing {
     const fn new() -> Self {
         Self {
             pending_count: AtomicUsize::new(0),
-            inner: IrqSpinLock::new(VecDeque::new()),
+            inner: IrqRwLock::new(VecDeque::new()),
         }
     }
 
     #[inline]
     fn lock(&self) -> HidEventRingGuard<'_> {
-        let guard = self.inner.lock();
+        let guard = self.inner.write();
         HidEventRingGuard {
             pending_count: &self.pending_count,
             guard,

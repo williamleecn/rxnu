@@ -353,4 +353,146 @@ impl GuardedFdSubsystem {
             self.last_exc_code.load(Ordering::Acquire),
         )
     }
+
+    /// Returns the number of active `vnguard` vnode guards across all 16 shards.
+    #[inline]
+    pub fn active_vnguard_count(&self) -> usize {
+        self.active_vnguards.load(Ordering::Acquire)
+    }
+
+    /// Returns the total number of recorded `vnguard` policy violations.
+    #[inline]
+    pub fn vnguard_violation_count(&self) -> u64 {
+        self.vnguard_violations.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn vnguard_shard_for(&self, key: &str) -> &VnodeGuardShard {
+        &self.vnguard_shards[vnguard_shard_index(key)]
+    }
+
+    /// Darwin 25 `vng_policy_syscall` (`xnu/bsd/kern/kern_guarded.c`):
+    /// - `VNG_SYSC_PING` -> `Ok(0)`
+    /// - `VNG_SYSC_SET_GUARD` -> validates `(vng_flags & !VNG_ALL) == 0`; when `vng_flags != 0`,
+    ///   requires `guard_value != 0` (`EINVAL` otherwise) and inserts/updates the guard (requiring
+    ///   matching `guard_value` if already guarded, else `EPERM`). When `vng_flags == 0`, clears
+    ///   the guard if `guard_value` matches (else `EPERM`).
+    /// - `VNG_SYSC_GET_ATTR` -> returns current `vng_flags` under shared `.read()` (0 locks if empty).
+    pub fn vnguard_syscall(
+        &self,
+        pid: u32,
+        call: u32,
+        path_or_fd: &str,
+        vng_flags: u32,
+        guard_value: u64,
+    ) -> BsdResult<u32> {
+        match call {
+            VNG_SYSC_PING => Ok(0),
+            VNG_SYSC_SET_GUARD => {
+                if (vng_flags & !VNG_ALL) != 0 {
+                    return Err(Errno::Einval);
+                }
+                if vng_flags != 0 && guard_value == 0 {
+                    return Err(Errno::Einval);
+                }
+                let mut m = self.vnguard_shard_for(path_or_fd).map.write();
+                if vng_flags == 0 {
+                    match m.get(path_or_fd) {
+                        Some(existing) if existing.guard_value == guard_value => {
+                            let _ = m.remove(path_or_fd);
+                            self.active_vnguards.fetch_sub(1, Ordering::AcqRel);
+                            Ok(0)
+                        }
+                        Some(existing) => {
+                            let expected = existing.guard_value;
+                            drop(m);
+                            self.vnguard_violations.fetch_add(1, Ordering::Relaxed);
+                            self.record_violation(pid, -1, KGUARD_EXC_MISMATCH, expected, guard_value);
+                            Err(Errno::Eperm)
+                        }
+                        None => Ok(0),
+                    }
+                } else {
+                    if let Some(existing) = m.get(path_or_fd) {
+                        if existing.guard_value != guard_value {
+                            let expected = existing.guard_value;
+                            drop(m);
+                            self.vnguard_violations.fetch_add(1, Ordering::Relaxed);
+                            self.record_violation(pid, -1, KGUARD_EXC_MISMATCH, expected, guard_value);
+                            return Err(Errno::Eperm);
+                        }
+                    }
+                    let prev = m.insert(
+                        String::from(path_or_fd),
+                        VnodeGuardEntry {
+                            owner_pid: pid,
+                            guard_value,
+                            vng_flags,
+                        },
+                    );
+                    if prev.is_none() {
+                        self.active_vnguards.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Ok(vng_flags)
+                }
+            }
+            VNG_SYSC_GET_ATTR => {
+                if self.active_vnguards.load(Ordering::Acquire) == 0 {
+                    return Ok(0);
+                }
+                let flags = self
+                    .vnguard_shard_for(path_or_fd)
+                    .map
+                    .read()
+                    .get(path_or_fd)
+                    .map(|e| e.vng_flags)
+                    .unwrap_or(0);
+                Ok(flags)
+            }
+            _ => Err(Errno::Einval),
+        }
+    }
+
+    /// Enforces Darwin 25 `vnguard` protection on `path` for operation `op_flag`.
+    /// Takes 0 locks on the fast path when `active_vnguards == 0`.
+    #[inline]
+    pub fn check_vnode_guard(&self, caller_pid: u32, path: &str, op_flag: u32) -> BsdResult<()> {
+        if self.active_vnguards.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let entry = self.vnguard_shard_for(path).map.read().get(path).copied();
+        let Some(e) = entry else {
+            return Ok(());
+        };
+        let masked = e.vng_flags & op_flag;
+        if masked == 0 {
+            return Ok(());
+        }
+        let is_other_only = (masked & (VNG_WRITE_OTHER | VNG_TRUNC_OTHER)) != 0
+            && (masked & !(VNG_WRITE_OTHER | VNG_TRUNC_OTHER)) == 0;
+        if is_other_only && caller_pid == e.owner_pid {
+            return Ok(());
+        }
+        self.vnguard_violations.fetch_add(1, Ordering::Relaxed);
+        self.record_violation(caller_pid, -1, masked, e.guard_value, 0);
+        Err(Errno::Eperm)
+    }
+
+    /// Removes all `vnguard` entries owned by `pid`.
+    /// Takes 0 locks when `active_vnguards == 0`.
+    pub fn on_process_exit(&self, pid: u32) {
+        if self.active_vnguards.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut removed = 0usize;
+        for shard in &self.vnguard_shards {
+            let mut m = shard.map.write();
+            let before = m.len();
+            m.retain(|_, e| e.owner_pid != pid);
+            removed += before - m.len();
+        }
+        if removed > 0 {
+            self.active_vnguards.fetch_sub(removed, Ordering::AcqRel);
+        }
+    }
 }

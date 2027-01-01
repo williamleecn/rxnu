@@ -90,6 +90,7 @@ impl RamFs {
         crate::macos_cli_clang_git::drop_shared_file_mmaps_for_pid(pid);
         crate::syscall::rlimit_rusage_p66::cleanup_darwin_nonui(pid);
         crate::syscall::timer_cred_pgrp_p67::clear_proc_itimers(pid);
+        crate::posix_spawn_abi::clear_spawn_policy_for_pid(pid);
         self.broadcast_proc_kevent(pid, NOTE_EXIT, wstatus as i64);
     }
 

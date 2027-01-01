@@ -58,7 +58,7 @@ impl TaskVmSpace {
         file_offset: u64,
         phys_addrs: Arc<Vec<u64>>,
         keep_alive_frames: Option<Arc<Vec<Arc<SharedCowFrame>>>>,
-        sim_rw_pages: Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>>,
     ) -> Result<u64, KernReturn> {
         let (perms, aligned_size, base_index, needed_pages) = self.validate_shared_slice_bounds(
             size_bytes,
@@ -93,7 +93,7 @@ impl TaskVmSpace {
         file_offset: u64,
         phys_addrs: Arc<Vec<u64>>,
         keep_alive_frames: Option<Arc<Vec<Arc<SharedCowFrame>>>>,
-        sim_rw_pages: Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>>,
     ) -> Result<u64, KernReturn> {
         let (perms, aligned_size, base_index, needed_pages) = self.validate_shared_slice_bounds(
             size_bytes,

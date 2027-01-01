@@ -16,6 +16,19 @@ pub const WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID: u32 = 0x0000_000B;
 pub const WORK_INTERVAL_NAME_MAX: usize = 32;
 pub const WORK_INTERVAL_WORKLOAD_ID_NAME_MAX: usize = 64;
 
+/// Flags passed in `work_interval_workload_id_params::wlidp_flags` (`xnu/bsd/sys/work_interval.h`).
+pub const WORK_INTERVAL_WORKLOAD_ID_HAS_ID: u32 = 1 << 0;
+pub const WORK_INTERVAL_WORKLOAD_ID_RT_ALLOWED: u32 = 1 << 1;
+pub const WORK_INTERVAL_WORKLOAD_ID_RT_CRITICAL: u32 = 1 << 2;
+/// Work interval is allowed to provide complexity values per frame as part of `{start, update, finish}`.
+pub const WORK_INTERVAL_WORKLOAD_ID_COMPLEXITY_ALLOWED: u32 = 1 << 3;
+/// Flags allowed to be passed in from userspace as part of `kern_work_interval_set_workload_id()`.
+pub const WORK_INTERVAL_SET_WORKLOAD_ID_FLAGS_MASK: u32 = WORK_INTERVAL_WORKLOAD_ID_RT_CRITICAL
+    | WORK_INTERVAL_WORKLOAD_ID_RT_ALLOWED
+    | WORK_INTERVAL_WORKLOAD_ID_COMPLEXITY_ALLOWED;
+/// Marker that work interval was joined before workload ID was set (`XNU_KERNEL_PRIVATE`).
+pub const WORK_INTERVAL_WORKLOAD_ID_ALREADY_JOINED: u32 = 1 << 31;
+
 pub const WORK_INTERVAL_FLAG_JOINABLE: u32 = 0x0000_0001;
 pub const WORK_INTERVAL_FLAG_GROUP: u32 = 0x0000_0002;
 pub const WORK_INTERVAL_FLAG_UNRESTRICTED: u32 = 0x0000_0004;

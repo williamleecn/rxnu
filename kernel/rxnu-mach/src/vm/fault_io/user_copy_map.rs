@@ -72,7 +72,7 @@ impl TaskVmSpace {
             } else if let Some(ResidentPage::SimulatedSharedRw(ref sp)) =
                 self.resident.get(&page_va)
             {
-                sp.lock()[page_off..page_off + chunk].copy_from_slice(src_slice);
+                sp.write()[page_off..page_off + chunk].copy_from_slice(src_slice);
             } else {
                 return Err(KernReturn::ProtectionFailure);
             }
@@ -116,7 +116,7 @@ impl TaskVmSpace {
                     Ok(())
                 }
                 Some(ResidentPage::SimulatedSharedRw(sp)) => {
-                    dst.copy_from_slice(&sp.lock()[page_off..page_off + dst.len()]);
+                    dst.copy_from_slice(&sp.read()[page_off..page_off + dst.len()]);
                     Ok(())
                 }
                 _ => Err(KernReturn::InvalidAddress),

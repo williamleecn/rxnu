@@ -6,14 +6,14 @@
 //! and configure RXNU VirtIO Mouse/Tablet and Keyboard HID services natively.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use drv_iographics::shmem_wire::SharedPageBuffer;
 use rio_kit::{
     CountSpec, MemCacheMode, MethodArgs, MethodSpec, ServiceInstance, SharedMemGrant, SizeSpec,
     TaskCredentials, UserClient,
 };
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KernReturn};
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -62,15 +62,19 @@ static HID_EVENT_SERVICE_UC_METHODS: [MethodSpec; 6] = [
 /// Merges dictionary entries from `props` into `dst`, and best-effort forwards HID tuning
 /// parameters (`HIDMouseAcceleration`, `HIDPointerButtonMode`, etc.) to `IOHIDSystem`.
 pub(crate) fn apply_hid_service_properties(
-    extra_props: &IrqSpinLock<PropMap>,
+    extra_props: &IrqRwLock<PropMap>,
+    extra_prop_count: Option<&AtomicUsize>,
     hid_queue: &HidEventQueue,
     creds: &TaskCredentials,
     props: &OsValue,
 ) -> Result<(), KernReturn> {
     if let OsValue::Dict(entries) = props {
-        let mut guard = extra_props.lock();
+        let mut guard = extra_props.write();
         for (k, v) in entries {
             guard.insert(k.as_str(), v.clone());
+        }
+        if let Some(count) = extra_prop_count {
+            count.store(guard.entries().len(), Ordering::Release);
         }
     }
     if let Some(svc) = hid_queue.attached_hid_system() {
@@ -82,14 +86,29 @@ pub(crate) fn apply_hid_service_properties(
 /// Safe Rust `IOHIDEventServiceUserClient` backing `IOHIDEventServicePlugin.plugin` inside `hidd`.
 pub struct IoHidEventServiceUserClient {
     hid_queue: Arc<HidEventQueue>,
-    extra_props: Arc<IrqSpinLock<PropMap>>,
-    queue_buf: IrqSpinLock<SharedPageBuffer>,
+    extra_props: Arc<IrqRwLock<PropMap>>,
+    extra_prop_count: Arc<AtomicUsize>,
+    queue_buf: IrqRwLock<SharedPageBuffer>,
+    queue_mapped: AtomicBool,
     has_notify_port: AtomicBool,
     notify_port: IrqRwLock<Option<Arc<IpcPort>>>,
 }
 
 impl IoHidEventServiceUserClient {
-    pub fn new(hid_queue: Arc<HidEventQueue>, extra_props: Arc<IrqSpinLock<PropMap>>) -> Self {
+    pub fn new(hid_queue: Arc<HidEventQueue>, extra_props: Arc<IrqRwLock<PropMap>>) -> Self {
+        let initial_count = extra_props.read().entries().len();
+        Self::new_with_prop_count(
+            hid_queue,
+            extra_props,
+            Arc::new(AtomicUsize::new(initial_count)),
+        )
+    }
+
+    pub fn new_with_prop_count(
+        hid_queue: Arc<HidEventQueue>,
+        extra_props: Arc<IrqRwLock<PropMap>>,
+        extra_prop_count: Arc<AtomicUsize>,
+    ) -> Self {
         let mut buf = SharedPageBuffer::new(HID_EVENT_SERVICE_QUEUE_PAGES);
         // Initialize authentic `IODataQueueMemory` header:
         // offset 0: `queueSize`, offset 4: `head = 0`, offset 8: `tail = 0`.
@@ -99,10 +118,35 @@ impl IoHidEventServiceUserClient {
         Self {
             hid_queue,
             extra_props,
-            queue_buf: IrqSpinLock::new(buf),
+            extra_prop_count,
+            queue_buf: IrqRwLock::new(buf),
+            queue_mapped: AtomicBool::new(false),
             has_notify_port: AtomicBool::new(false),
             notify_port: IrqRwLock::new(None),
         }
+    }
+
+    #[inline]
+    pub fn extra_prop_count(&self) -> usize {
+        self.extra_prop_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_queue_mapped(&self) -> bool {
+        self.queue_mapped.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn get_property(&self, key: &str) -> Option<OsValue> {
+        if self.extra_prop_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.extra_props.read().get(key).cloned()
+    }
+
+    #[inline]
+    pub fn queue_header_u32(&self, offset: usize) -> Option<u32> {
+        self.queue_buf.read().read_u32(offset)
     }
 
     #[inline]
@@ -148,7 +192,8 @@ impl UserClient for IoHidEventServiceUserClient {
         if memory_type != 0 {
             return Err(KernReturn::IoUnsupported);
         }
-        let frames = self.queue_buf.lock().phys_frames();
+        let frames = self.queue_buf.read().phys_frames();
+        self.queue_mapped.store(true, Ordering::Release);
         Ok(SharedMemGrant::new(frames, true))
     }
 
@@ -168,6 +213,12 @@ impl UserClient for IoHidEventServiceUserClient {
     }
 
     fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        apply_hid_service_properties(&self.extra_props, &self.hid_queue, creds, props)
+        apply_hid_service_properties(
+            &self.extra_props,
+            Some(&self.extra_prop_count),
+            &self.hid_queue,
+            creds,
+            props,
+        )
     }
 }

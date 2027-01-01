@@ -148,6 +148,27 @@ pub fn apply_darwin24_posix_spawn_to_child(
         child.task.set_suspended(true);
     }
 
+    let pcontrol = crate::posix_spawn_abi::validate_spawn_pcontrol(desc.attr.pcontrol)?;
+    let sched_policy = if (desc.attr.flags & POSIX_SPAWN_SETSCHEDULER) != 0 {
+        Some(desc.attr.apptype)
+    } else {
+        None
+    };
+    let sched_priority = if (desc.attr.flags & (POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER)) != 0 {
+        Some(0)
+    } else {
+        None
+    };
+    crate::posix_spawn_abi::record_spawn_policy_for_pid(
+        child.pid,
+        crate::posix_spawn_abi::SpawnPolicyRecord {
+            pcontrol,
+            panic_flags: 0,
+            sched_policy,
+            sched_priority,
+        },
+    )?;
+
     let mut inherited_keep = BTreeSet::new();
     for act in &desc.file_actions {
         match act {

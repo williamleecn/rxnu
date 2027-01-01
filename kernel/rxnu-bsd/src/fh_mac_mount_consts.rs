@@ -72,6 +72,39 @@ pub const MAX_FH_MAC_PATH_LEN: usize = 1024;
 /// Byte length of each LP64 `struct statfs64` record emitted by `#426 __mac_getfsstat` (`2168` bytes).
 pub const STATFS64_WIRE_LEN: usize = 2168;
 
+pub use crate::vfs::consts::{
+    MNT_ASYNC, MNT_AUTOMOUNTED, MNT_CMDFLAGS, MNT_CPROTECT, MNT_DEFWRITE, MNT_DONTBROWSE,
+    MNT_DOVOLFS, MNT_DWAIT, MNT_EXPORTED, MNT_EXT_FSKIT, MNT_EXT_ROOT_DATA_VOL, MNT_EXT_VALID_MASK,
+    MNT_FORCE, MNT_IGNORE_OWNERSHIP, MNT_IMGSRC_BY_INDEX, MNT_JOURNALED, MNT_LOCAL, MNT_MULTILABEL,
+    MNT_NOATIME, MNT_NOBLOCK, MNT_NODEV, MNT_NOEXEC, MNT_NOFOLLOW, MNT_NOSUID, MNT_NOUSERXATTR,
+    MNT_NOWAIT, MNT_QUARANTINE, MNT_QUOTA, MNT_RDONLY, MNT_RELOAD, MNT_REMOVABLE, MNT_ROOTFS,
+    MNT_SNAPSHOT, MNT_STRICTATIME, MNT_SYNCHRONOUS, MNT_UNION, MNT_UNKNOWNPERMISSIONS, MNT_UPDATE,
+    MNT_VISFLAGMASK, MNT_WAIT, STATFS64_F_FLAGS_EXT_OFFSET, STATFS64_F_FLAGS_OFFSET,
+    STATFS64_F_RESERVED_LEN, STATFS64_F_RESERVED_OFFSET,
+};
+
+/// Returns `true` when `flags` is an accepted `getfsstat` / `getfsstat64` / `__mac_getfsstat`
+/// wait mode (`0`, `MNT_WAIT = 1`, `MNT_NOWAIT = 2`, or `MNT_DWAIT = 4`).
+#[inline]
+pub const fn is_valid_getfsstat_flags(flags: i32) -> bool {
+    matches!(flags, 0 | MNT_WAIT | MNT_NOWAIT | MNT_DWAIT)
+}
+
+/// Computes `statfs64.f_flags_ext` (`MNT_EXT_*`) for a mountpoint from its mount path,
+/// filesystem type name, and any explicitly tracked per-mount extended flags.
+#[inline]
+pub fn compute_mount_extflags(mnton: &str, fstype_name: &[u8], extra_extflags: u32) -> u32 {
+    let mut ext = extra_extflags & MNT_EXT_VALID_MASK;
+    if mnton == "/System/Volumes/Data" {
+        ext |= MNT_EXT_ROOT_DATA_VOL;
+    }
+    if fstype_name == b"fskit" || fstype_name.starts_with(b"fskit") {
+        ext |= MNT_EXT_FSKIT;
+    }
+    ext
+}
+
+
 /// POSIX `st_mode` file-type mask (`S_IFMT = 0o170000`) and directory mode (`S_IFDIR = 0o040000`).
 pub const S_IFMT_MASK: u16 = 0o170000;
 pub const S_IFDIR_MODE: u16 = 0o040000;

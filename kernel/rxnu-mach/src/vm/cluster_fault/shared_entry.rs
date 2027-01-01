@@ -93,7 +93,7 @@ impl TaskVmSpace {
         let page_count = span / PAGE_SIZE;
         let mut phys_addrs = Vec::with_capacity(page_count);
         let mut pinned_frames: Vec<Arc<SharedCowFrame>> = Vec::new();
-        let mut sim_pages: Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>> =
+        let mut sim_pages: Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>> =
             if is_hw { Vec::new() } else { Vec::with_capacity(page_count) };
 
         for i in 0..page_count {
@@ -129,7 +129,7 @@ impl TaskVmSpace {
                     let sim_pa = existing_pa.unwrap_or_else(|| {
                         NEXT_PINNED_SIM_PA.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed)
                     });
-                    let cell = Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE]));
+                    let cell = Arc::new(IrqRwLock::new([0u8; PAGE_SIZE]));
                     phys_addrs.push(sim_pa);
                     sim_pages.push(Arc::clone(&cell));
                     self.resident.insert(page_va, ResidentPage::SimulatedSharedRw(cell));
@@ -180,9 +180,9 @@ impl TaskVmSpace {
                         NEXT_PINNED_SIM_PA.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed)
                     });
                     let cell = match entry {
-                        ResidentPage::SimulatedPrivate(boxed) => Arc::new(IrqSpinLock::new(*boxed)),
+                        ResidentPage::SimulatedPrivate(boxed) => Arc::new(IrqRwLock::new(*boxed)),
                         ResidentPage::SimulatedShared { bytes, .. } => {
-                            Arc::new(IrqSpinLock::new(*bytes))
+                            Arc::new(IrqRwLock::new(*bytes))
                         }
                         ResidentPage::SimulatedSharedRw(existing_cell) => existing_cell,
                         ResidentPage::ExternalPhys { phys_addr, .. } => {
@@ -215,7 +215,7 @@ impl TaskVmSpace {
                         .ok_or(KernReturn::Failure)?;
                     let _ = self.pmap_mode.unmap_4k_no_shootdown(page_va);
                     self.borrowed_ro_pages = self.borrowed_ro_pages.saturating_sub(1);
-                    let cell = Arc::new(IrqSpinLock::new(*copied));
+                    let cell = Arc::new(IrqRwLock::new(*copied));
                     phys_addrs.push(sim_pa);
                     sim_pages.push(Arc::clone(&cell));
                     self.resident.insert(page_va, ResidentPage::SimulatedSharedRw(cell));
@@ -280,7 +280,7 @@ impl TaskVmSpace {
                 for _ in 0..pages {
                     phys_addrs
                         .push(NEXT_PINNED_SIM_PA.fetch_add(PAGE_SIZE as u64, Ordering::Relaxed));
-                    sim_pages.push(Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE])));
+                    sim_pages.push(Arc::new(IrqRwLock::new([0u8; PAGE_SIZE])));
                 }
                 (None, Some(Arc::new(sim_pages)))
             };

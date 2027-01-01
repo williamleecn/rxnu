@@ -6,11 +6,12 @@
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
 use crate::vfs::resolve_cwd_path;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::TaskVmSpace;
 use rxnu_mach::{IpcPort, PortName};
 
@@ -18,13 +19,43 @@ pub const POSIX_SPAWN_RESETIDS: u16 = 0x0001;
 pub const POSIX_SPAWN_SETPGROUP: u16 = 0x0002;
 pub const POSIX_SPAWN_SETSIGDEF: u16 = 0x0004;
 pub const POSIX_SPAWN_SETSIGMASK: u16 = 0x0008;
+pub const POSIX_SPAWN_SETSCHEDPARAM: u16 = 0x0010;
+pub const POSIX_SPAWN_SETSCHEDULER: u16 = 0x0020;
 pub const POSIX_SPAWN_SETEXEC: u16 = 0x0040;
 pub const POSIX_SPAWN_START_SUSPENDED: u16 = 0x0080;
 pub const _POSIX_SPAWN_DISABLE_ASLR: u16 = 0x0100;
+pub const POSIX_SPAWN_DISABLE_ASLR: u16 = _POSIX_SPAWN_DISABLE_ASLR;
 pub const _POSIX_SPAWN_NANO_ALLOCATOR: u16 = 0x0200;
+pub const POSIX_SPAWN_NANO_ALLOCATOR: u16 = _POSIX_SPAWN_NANO_ALLOCATOR;
 pub const POSIX_SPAWN_SETSID: u16 = 0x0400;
+pub const _POSIX_SPAWN_RESLIDE: u16 = 0x0800;
+pub const _POSIX_SPAWN_FORCE_4K_PAGES: u16 = 0x1000;
 pub const _POSIX_SPAWN_ALLOW_DATA_EXEC: u16 = 0x2000;
 pub const POSIX_SPAWN_CLOEXEC_DEFAULT: u16 = 0x4000;
+pub const _POSIX_SPAWN_HIGH_BITS_ASLR: u16 = 0x8000;
+pub const POSIX_SPAWN_HIGH_BITS_ASLR: u16 = _POSIX_SPAWN_HIGH_BITS_ASLR;
+
+/// Darwin `bsd/sys/spawn.h` process control actions on resource starvation (`psa_pcontrol`).
+pub const POSIX_SPAWN_PCONTROL_NONE: i32 = 0x0000;
+pub const POSIX_SPAWN_PCONTROL_THROTTLE: i32 = 0x0001;
+pub const POSIX_SPAWN_PCONTROL_SUSPEND: i32 = 0x0002;
+pub const POSIX_SPAWN_PCONTROL_KILL: i32 = 0x0003;
+
+/// Darwin 25 `bsd/sys/spawn.h` panic-on-exit/crash/spawn-fail flags (`psa_crash_behavior`).
+pub const POSIX_SPAWN_PANIC_ON_CRASH: u32 = 0x1;
+pub const POSIX_SPAWN_PANIC_ON_NON_ZERO_EXIT: u32 = 0x2;
+pub const POSIX_SPAWN_PANIC_ON_EXIT: u32 = 0x4;
+pub const POSIX_SPAWN_PANIC_ON_SPAWN_FAIL: u32 = 0x8;
+pub const POSIX_SPAWN_PANIC_ALL_MASK: u32 = POSIX_SPAWN_PANIC_ON_CRASH
+    | POSIX_SPAWN_PANIC_ON_NON_ZERO_EXIT
+    | POSIX_SPAWN_PANIC_ON_EXIT
+    | POSIX_SPAWN_PANIC_ON_SPAWN_FAIL;
+
+/// LP64 `x86_64-apple-darwin` offsets inside `struct _posix_spawnattr` (`xnu-12377.121.6/bsd/sys/spawn_internal.h`).
+pub const PSA_OFFSET_PCONTROL: usize = 0x20;
+pub const PSA_OFFSET_APPTYPE: usize = 0x24;
+pub const PSA_OFFSET_PRIORITY: usize = 0x44;
+pub const PSA_OFFSET_CRASH_BEHAVIOR: usize = 0x94;
 
 /// Darwin `psfa_t` file action opcodes (`xnu/bsd/sys/spawn_internal.h`).
 pub const PSFA_OPEN: i32 = 0;
@@ -102,6 +133,168 @@ pub struct DecodedPosixSpawnDesc {
     pub port_actions: Vec<PosixSpawnPortAction>,
 }
 
+/// Extended Darwin 25 `posix_spawn` descriptor preserving `DecodedPosixSpawnDesc`'s
+/// existing public field layout while carrying `pcontrol`, `panic_flags`, and scheduling attrs.
+#[derive(Debug, Clone, Default)]
+pub struct DecodedPosixSpawnDescExt {
+    pub base: DecodedPosixSpawnDesc,
+    pub pcontrol: i32,
+    pub panic_flags: u32,
+    pub sched_policy: Option<i32>,
+    pub sched_priority: Option<i32>,
+}
+
+/// Per-PID active Darwin 25 `posix_spawn` policy record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpawnPolicyRecord {
+    pub pcontrol: i32,
+    pub panic_flags: u32,
+    pub sched_policy: Option<i32>,
+    pub sched_priority: Option<i32>,
+}
+
+impl SpawnPolicyRecord {
+    #[inline]
+    pub const fn is_default(&self) -> bool {
+        self.pcontrol == POSIX_SPAWN_PCONTROL_NONE
+            && self.panic_flags == 0
+            && self.sched_policy.is_none()
+            && self.sched_priority.is_none()
+    }
+}
+
+const SPAWN_POLICY_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct SpawnPolicyShard {
+    entries: IrqRwLock<BTreeMap<u32, SpawnPolicyRecord>>,
+}
+
+impl SpawnPolicyShard {
+    const fn new() -> Self {
+        Self {
+            entries: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+static SPAWN_POLICY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+static SPAWN_POLICY_TABLE: [SpawnPolicyShard; SPAWN_POLICY_SHARDS] = [
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+    SpawnPolicyShard::new(),
+];
+
+#[inline]
+fn spawn_policy_shard(pid: u32) -> &'static SpawnPolicyShard {
+    &SPAWN_POLICY_TABLE[(pid as usize) & (SPAWN_POLICY_SHARDS - 1)]
+}
+
+/// Validates Darwin `psa_pcontrol` (`0..=3`: `NONE`, `THROTTLE`, `SUSPEND`, `KILL`),
+/// returning `EINVAL` for out-of-range values per `xnu-12377.121.6/bsd/kern/kern_exec.c`.
+#[inline]
+pub const fn validate_spawn_pcontrol(pcontrol: i32) -> BsdResult<i32> {
+    match pcontrol {
+        POSIX_SPAWN_PCONTROL_NONE
+        | POSIX_SPAWN_PCONTROL_THROTTLE
+        | POSIX_SPAWN_PCONTROL_SUSPEND
+        | POSIX_SPAWN_PCONTROL_KILL => Ok(pcontrol),
+        _ => Err(Errno::Einval),
+    }
+}
+
+/// Records or clears the active spawn policy for `pid` in the 16-shard table.
+pub fn record_spawn_policy_for_pid(pid: u32, policy: SpawnPolicyRecord) -> BsdResult<()> {
+    validate_spawn_pcontrol(policy.pcontrol)?;
+    let shard = spawn_policy_shard(pid);
+    if policy.is_default() {
+        if SPAWN_POLICY_COUNT.load(Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        if shard.entries.write().remove(&pid).is_some() {
+            SPAWN_POLICY_COUNT.fetch_sub(1, Ordering::Release);
+        }
+        return Ok(());
+    }
+    let prev = shard.entries.write().insert(pid, policy);
+    if prev.is_none() {
+        SPAWN_POLICY_COUNT.fetch_add(1, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Returns the active `POSIX_SPAWN_PCONTROL_*` value for `pid` (`0` = `NONE`, zero-lock fast-path).
+#[inline]
+pub fn lookup_spawn_pcontrol(pid: u32) -> i32 {
+    if SPAWN_POLICY_COUNT.load(Ordering::Relaxed) == 0 {
+        return POSIX_SPAWN_PCONTROL_NONE;
+    }
+    spawn_policy_shard(pid)
+        .entries
+        .read()
+        .get(&pid)
+        .map_or(POSIX_SPAWN_PCONTROL_NONE, |r| r.pcontrol)
+}
+
+/// Returns `(sched_policy, sched_priority)` when `POSIX_SPAWN_SETSCHEDULER` or
+/// `POSIX_SPAWN_SETSCHEDPARAM` was applied for `pid` (zero-lock fast-path when empty).
+#[inline]
+pub fn lookup_spawn_sched(pid: u32) -> Option<(i32, i32)> {
+    if SPAWN_POLICY_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let guard = spawn_policy_shard(pid).entries.read();
+    let rec = guard.get(&pid)?;
+    if rec.sched_policy.is_none() && rec.sched_priority.is_none() {
+        return None;
+    }
+    Some((rec.sched_policy.unwrap_or(0), rec.sched_priority.unwrap_or(0)))
+}
+
+/// Returns the active `POSIX_SPAWN_PANIC_ON_*` bitmask for `pid` (`0` if unset, zero-lock fast-path).
+#[inline]
+pub fn lookup_spawn_panic_flags(pid: u32) -> u32 {
+    if SPAWN_POLICY_COUNT.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    spawn_policy_shard(pid)
+        .entries
+        .read()
+        .get(&pid)
+        .map_or(0, |r| r.panic_flags)
+}
+
+/// Removes any active spawn policy entry for `pid` (e.g., on process exit / reap).
+#[inline]
+pub fn clear_spawn_policy_for_pid(pid: u32) {
+    if SPAWN_POLICY_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if spawn_policy_shard(pid).entries.write().remove(&pid).is_some() {
+        SPAWN_POLICY_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Returns the count of PIDs with non-default spawn policy entries across all 16 shards.
+#[inline]
+pub fn active_spawn_policy_count() -> usize {
+    SPAWN_POLICY_COUNT.load(Ordering::Acquire)
+}
+
 fn read_le_u16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
 }
@@ -116,20 +309,30 @@ fn read_le_u64(b: &[u8], off: usize) -> u64 {
 }
 
 /// Decodes Darwin LP64 `struct _posix_spawn_args_desc` (48+ bytes: `attr`, `file_actions`, `port_actions`)
-/// from `caller_vm` at `desc_uptr`.
+/// from `caller_vm` at `desc_uptr`, validating `psa_pcontrol` (`0..=3` or `EINVAL`).
 pub fn decode_posix_spawn_args_desc(
     caller_vm: &mut TaskVmSpace,
     desc_uptr: u64,
 ) -> BsdResult<DecodedPosixSpawnDesc> {
-    let mut out = DecodedPosixSpawnDesc::default();
+    Ok(decode_posix_spawn_args_desc_ext(caller_vm, desc_uptr)?.base)
+}
+
+/// Decodes Darwin 25 LP64 `struct _posix_spawn_args_desc` including `psa_pcontrol`,
+/// `psa_crash_behavior` (`POSIX_SPAWN_PANIC_ON_*`), and `SETSCHEDPARAM`/`SETSCHEDULER`.
+pub fn decode_posix_spawn_args_desc_ext(
+    caller_vm: &mut TaskVmSpace,
+    desc_uptr: u64,
+) -> BsdResult<DecodedPosixSpawnDescExt> {
+    let mut ext = DecodedPosixSpawnDescExt::default();
+    let out = &mut ext.base;
     if desc_uptr < 0x1000 {
-        return Ok(out);
+        return Ok(ext);
     }
     let hdr = match caller_vm.read_user_bytes(desc_uptr, 48) {
         Ok(b) => b,
         Err(_) => match caller_vm.read_user_bytes(desc_uptr, 32) {
             Ok(b32) => b32,
-            Err(_) => return Ok(out),
+            Err(_) => return Ok(ext),
         },
     };
     let attr_sz = read_le_u64(&hdr, 0) as usize;
@@ -148,6 +351,20 @@ pub fn decode_posix_spawn_args_desc(
             out.sigdefault = read_le_u32(&ab, 4);
             out.sigmask = read_le_u32(&ab, 8);
             out.pgroup = read_le_i32(&ab, 12);
+            if ab.len() >= PSA_OFFSET_PCONTROL + 4 {
+                ext.pcontrol = validate_spawn_pcontrol(read_le_i32(&ab, PSA_OFFSET_PCONTROL))?;
+            }
+            if (out.flags & POSIX_SPAWN_SETSCHEDULER) != 0 && ab.len() >= PSA_OFFSET_APPTYPE + 4 {
+                ext.sched_policy = Some(read_le_i32(&ab, PSA_OFFSET_APPTYPE));
+            }
+            if (out.flags & (POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_SETSCHEDULER)) != 0
+                && ab.len() >= PSA_OFFSET_PRIORITY + 4
+            {
+                ext.sched_priority = Some(read_le_i32(&ab, PSA_OFFSET_PRIORITY));
+            }
+            if ab.len() >= PSA_OFFSET_CRASH_BEHAVIOR + 4 {
+                ext.panic_flags = read_le_u32(&ab, PSA_OFFSET_CRASH_BEHAVIOR);
+            }
         }
     }
 
@@ -267,7 +484,7 @@ pub fn decode_posix_spawn_args_desc(
         }
     }
 
-    Ok(out)
+    Ok(ext)
 }
 
 /// Applies decoded `posix_spawnattr`, `file_actions`, and `port_actions` onto `child`
@@ -275,4 +492,6 @@ pub fn decode_posix_spawn_args_desc(
 
 #[path = "posix_spawn_apply_p65.rs"]
 mod posix_spawn_apply_p65;
-pub use self::posix_spawn_apply_p65::{apply_posix_spawn_desc_to_child};
+pub use self::posix_spawn_apply_p65::{
+    apply_posix_spawn_desc_ext_to_child, apply_posix_spawn_desc_to_child,
+};

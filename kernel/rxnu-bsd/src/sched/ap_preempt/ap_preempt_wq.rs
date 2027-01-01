@@ -51,7 +51,8 @@ pub(crate) fn try_claim_idle_ap_and_handoff(
             if !eligible {
                 continue;
             }
-            let mut mb = PER_CPU_DIRECT_HANDOFF[slot].0.lock();
+            let mb_slot = &PER_CPU_DIRECT_HANDOFF[slot];
+            let mut mb = mb_slot.inner.write();
             if mb.is_some() {
                 continue;
             }
@@ -70,6 +71,7 @@ pub(crate) fn try_claim_idle_ap_and_handoff(
                 let (c, p) = ctx_slot.take().unwrap();
                 super::record_cpu_syscall_exit_gen(slot, exit_gen);
                 *mb = Some((task_idx, tid, c, p));
+                mb_slot.has_handoff.store(true, Ordering::Release);
                 DIRECT_HANDOFF_MASK.fetch_or(1u64 << slot, Ordering::SeqCst);
                 let needs_ipi = !is_cpu_idle_polling(slot);
                 drop(mb);
@@ -104,7 +106,8 @@ pub(crate) fn try_claim_idle_ap_and_handoff(
                 {
                     continue;
                 }
-                let mut mb = PER_CPU_DIRECT_HANDOFF[slot].0.lock();
+                let mb_slot = &PER_CPU_DIRECT_HANDOFF[slot];
+                let mut mb = mb_slot.inner.write();
                 if mb.is_some() || !(is_cpu_idle_polling(slot) || is_cpu_halted(slot)) {
                     continue;
                 }
@@ -120,6 +123,7 @@ pub(crate) fn try_claim_idle_ap_and_handoff(
                     let (c, p) = ctx_slot.take().unwrap();
                     super::record_cpu_syscall_exit_gen(slot, exit_gen);
                     *mb = Some((task_idx, tid, c, p));
+                    mb_slot.has_handoff.store(true, Ordering::Release);
                     DIRECT_HANDOFF_MASK.fetch_or(1u64 << slot, Ordering::SeqCst);
                     let needs_ipi = !is_cpu_idle_polling(slot);
                     drop(mb);
@@ -138,7 +142,7 @@ pub(crate) fn clear_cpu_active_task_idx_if_no_handoff(cpu_slot: usize) {
     if cpu_slot >= MAX_SMP_CPUS {
         return;
     }
-    let mb = PER_CPU_DIRECT_HANDOFF[cpu_slot].0.lock();
+    let mb = PER_CPU_DIRECT_HANDOFF[cpu_slot].inner.read();
     if mb.is_none() {
         set_cpu_active_task_idx(cpu_slot, IDLE_TASK_IDX);
     }
@@ -151,7 +155,13 @@ pub(crate) fn can_exit_ap_worker_loop(cpu_slot: usize) -> bool {
     if cpu_slot >= MAX_SMP_CPUS {
         return true;
     }
-    let mb = PER_CPU_DIRECT_HANDOFF[cpu_slot].0.lock();
+    if has_direct_handoff(cpu_slot)
+        || is_cpu_ring3_work_armed(cpu_slot)
+        || cpu_active_task_idx(cpu_slot) != IDLE_TASK_IDX
+    {
+        return false;
+    }
+    let mb = PER_CPU_DIRECT_HANDOFF[cpu_slot].inner.read();
     mb.is_none()
         && !is_cpu_ring3_work_armed(cpu_slot)
         && cpu_active_task_idx(cpu_slot) == IDLE_TASK_IDX
@@ -161,7 +171,7 @@ pub(crate) fn can_exit_ap_worker_loop(cpu_slot: usize) -> bool {
 /// (and clearing `PER_CPU_HALTED[0]`) if any wake or direct handoff is already pending.
 #[inline]
 pub(crate) fn try_arm_bsp_halt() -> bool {
-    let mb = PER_CPU_DIRECT_HANDOFF[0].0.lock();
+    let mb = PER_CPU_DIRECT_HANDOFF[0].inner.read();
     set_cpu_halted(0, true);
     if mb.is_some() || is_cpu_ring3_work_armed(0) || cpu_active_task_idx(0) != IDLE_TASK_IDX {
         set_cpu_halted(0, false);
@@ -172,7 +182,7 @@ pub(crate) fn try_arm_bsp_halt() -> bool {
 
 #[inline]
 pub(crate) fn has_direct_handoff(cpu_slot: usize) -> bool {
-    cpu_slot < MAX_SMP_CPUS && (DIRECT_HANDOFF_MASK.load(Ordering::SeqCst) & (1u64 << cpu_slot)) != 0
+    cpu_slot < MAX_SMP_CPUS && PER_CPU_DIRECT_HANDOFF[cpu_slot].has_handoff.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -187,8 +197,10 @@ pub(crate) fn try_take_direct_handoff(
     if !has_direct_handoff(cpu_slot) {
         return None;
     }
-    let mut g = PER_CPU_DIRECT_HANDOFF[cpu_slot].0.lock();
+    let mb_slot = &PER_CPU_DIRECT_HANDOFF[cpu_slot];
+    let mut g = mb_slot.inner.write();
     let item = g.take();
+    mb_slot.has_handoff.store(false, Ordering::Release);
     DIRECT_HANDOFF_MASK.fetch_and(!(1u64 << cpu_slot), Ordering::Release);
     item
 }
@@ -196,7 +208,13 @@ pub(crate) fn try_take_direct_handoff(
 pub(crate) fn clear_all_direct_handoffs() {
     DIRECT_HANDOFF_MASK.store(0, Ordering::Release);
     for slot in 0..MAX_SMP_CPUS {
-        let prev = PER_CPU_DIRECT_HANDOFF[slot].0.lock().take();
+        let mb_slot = &PER_CPU_DIRECT_HANDOFF[slot];
+        let prev = {
+            let mut g = mb_slot.inner.write();
+            let taken = g.take();
+            mb_slot.has_handoff.store(false, Ordering::Release);
+            taken
+        };
         drop(prev);
     }
 }
@@ -231,9 +249,15 @@ pub(crate) fn queue_deferred_ap_wake_on_current_cpu(count: usize) {
 pub(crate) fn flush_deferred_ap_wake_on_current_cpu() {
     let cpu = current_cpu_slot();
     if cpu < MAX_SMP_CPUS {
-        if (DEFERRED_PROC_DROP_MASK.load(Ordering::Acquire) & (1u64 << cpu)) != 0 {
-            DEFERRED_PROC_DROP_MASK.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
-            let old = PER_CPU_DEFERRED_PROC_DROP[cpu].lock().take();
+        let drop_slot = &PER_CPU_DEFERRED_PROC_DROP[cpu];
+        if drop_slot.has_pending.load(Ordering::Acquire) {
+            let old = {
+                let mut g = drop_slot.inner.write();
+                let taken = g.take();
+                drop_slot.has_pending.store(false, Ordering::Release);
+                DEFERRED_PROC_DROP_MASK.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
+                taken
+            };
             drop(old);
         }
         let mask = PER_CPU_DEFERRED_AP_WAKE_MASK[cpu].swap(0, Ordering::AcqRel);

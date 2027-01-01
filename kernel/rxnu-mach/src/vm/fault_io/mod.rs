@@ -14,7 +14,7 @@ const SIM_DRV_PHYS_PER_SHARD_CAP: usize = 8192 / SIM_DRV_PHYS_SHARDS;
 
 #[repr(align(64))]
 struct SimDrvPhysShard {
-    inner: rxnu_hal::sync::IrqRwLock<BTreeMap<u64, Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>,
+    inner: rxnu_hal::sync::IrqRwLock<BTreeMap<u64, Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>,
 }
 
 impl SimDrvPhysShard {
@@ -46,7 +46,7 @@ pub(super) fn active_sim_driver_pages() -> usize {
     ACTIVE_SIM_DRV_PAGES.load(Ordering::Acquire)
 }
 
-pub(super) fn lookup_or_create_sim_driver_page(pa: u64) -> Arc<IrqSpinLock<[u8; PAGE_SIZE]>> {
+pub(super) fn lookup_or_create_sim_driver_page(pa: u64) -> Arc<IrqRwLock<[u8; PAGE_SIZE]>> {
     let shard = &SIM_DRIVER_PHYS_PAGES[sim_drv_shard_index(pa)].inner;
     if let Some(existing) = shard.read().get(&pa) {
         return Arc::clone(existing);
@@ -61,7 +61,7 @@ pub(super) fn lookup_or_create_sim_driver_page(pa: u64) -> Arc<IrqSpinLock<[u8; 
             ACTIVE_SIM_DRV_PAGES.fetch_sub(1, Ordering::Release);
         }
     }
-    let page = Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE]));
+    let page = Arc::new(IrqRwLock::new([0u8; PAGE_SIZE]));
     g.insert(pa, Arc::clone(&page));
     ACTIVE_SIM_DRV_PAGES.fetch_add(1, Ordering::Release);
     page
@@ -95,7 +95,7 @@ impl TaskVmSpace {
         needed_pages: usize,
         phys_addrs: Arc<Vec<u64>>,
         keep_alive_frames: Option<Arc<Vec<Arc<SharedCowFrame>>>>,
-        sim_rw_pages: Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>>,
     ) -> Result<u64, KernReturn> {
         let is_hw = self.uses_hardware_pmap();
         let mapped_in_pmap = is_hw && !prot.is_none();
@@ -151,7 +151,7 @@ impl TaskVmSpace {
         prot: VmProt,
         file_offset: u64,
         phys_addrs: &Arc<Vec<u64>>,
-        sim_rw_pages: &Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+        sim_rw_pages: &Option<Arc<Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>>,
     ) -> Result<(PagePerms, usize, usize, usize), KernReturn> {
         if size_bytes == 0 || (file_offset & 0xFFF) != 0 {
             return Err(KernReturn::InvalidArgument);

@@ -84,7 +84,7 @@ pub struct PosixShmObject {
     mode: AtomicU32,
     size_bytes: AtomicU64,
     hw_frames: TrackedPages<Arc<SharedCowFrame>>,
-    sim_pages: TrackedPages<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>,
+    sim_pages: TrackedPages<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>,
 }
 
 impl PosixShmObject {
@@ -175,7 +175,7 @@ impl PosixShmObject {
                 let delta = needed_pages - cur_len;
                 let mut staged = Vec::with_capacity(delta);
                 for _ in 0..delta {
-                    staged.push(Arc::new(IrqSpinLock::new([0u8; PAGE_SIZE])));
+                    staged.push(Arc::new(IrqRwLock::new([0u8; PAGE_SIZE])));
                 }
                 {
                     let mut sp = self.sim_pages.write();
@@ -191,8 +191,8 @@ impl PosixShmObject {
     }
 
     /// Updates logical object size up to `MAX_POSIX_SHM_BYTES` (`64 MiB`).
-    /// Lazy on growth so `ftruncate` under `FdTable` `IrqSpinLock` never allocates physical frames
-    /// with interrupts disabled; on shrink, splits off and drops surplus frames outside `IrqSpinLock`
+    /// Lazy on growth so `ftruncate` under `FdTable`'s IRQ-safe lock never allocates physical frames
+    /// with interrupts disabled; on shrink, splits off and drops surplus frames outside the lock
     /// and zeroes any retained partial tail page.
     pub fn resize(&self, new_len: usize, use_hw: bool) -> BsdResult<()> {
         if new_len > MAX_POSIX_SHM_BYTES {
@@ -226,8 +226,8 @@ impl PosixShmObject {
                 );
             }
         } else {
-            let mut excess_sim: Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>> = Vec::new();
-            let mut tail_pg: Option<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>> = None;
+            let mut excess_sim: Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>> = Vec::new();
+            let mut tail_pg: Option<Arc<IrqRwLock<[u8; PAGE_SIZE]>>> = None;
             {
                 let mut sp = self.sim_pages.write();
                 if needed_pages < sp.len() {
@@ -239,7 +239,7 @@ impl PosixShmObject {
             }
             drop(excess_sim);
             if let Some(pg) = tail_pg {
-                pg.lock()[tail_off..PAGE_SIZE].fill(0);
+                pg.write()[tail_off..PAGE_SIZE].fill(0);
             }
         }
         self.size_bytes.store(new_len as u64, Ordering::Release);
@@ -254,7 +254,7 @@ impl PosixShmObject {
     ) -> BsdResult<(
         Arc<Vec<u64>>,
         Option<Arc<Vec<Arc<SharedCowFrame>>>>,
-        Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+        Option<Arc<Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>>,
     )> {
         if min_bytes > MAX_POSIX_SHM_BYTES {
             return Err(Errno::Efbig);
@@ -306,7 +306,7 @@ impl PosixShmObject {
             } else {
                 let pg_opt = self.sim_pages.read().get(pidx).cloned();
                 if let Some(pg) = pg_opt {
-                    dst[done..done + chunk].copy_from_slice(&pg.lock()[poff..poff + chunk]);
+                    dst[done..done + chunk].copy_from_slice(&pg.read()[poff..poff + chunk]);
                 } else {
                     dst[done..done + chunk].fill(0);
                 }
@@ -349,7 +349,7 @@ impl PosixShmObject {
             } else {
                 let pg_opt = self.sim_pages.read().get(pidx).cloned();
                 if let Some(pg) = pg_opt {
-                    pg.lock()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
+                    pg.write()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
                 }
             }
             done += chunk;
@@ -358,7 +358,7 @@ impl PosixShmObject {
     }
 
     /// Writes `src` at `offset` into already-backed pages only without allocating frames.
-    /// Safe to invoke while holding an `IrqSpinLock` (e.g., `FdTable::pwrite` coherency with
+    /// Safe to invoke while holding an IRQ-safe lock (e.g., `FdTable::pwrite` coherency with
     /// active `MAP_SHARED` regular-file mappings).
     pub fn write_existing_bytes_at(&self, offset: usize, src: &[u8], use_hw: bool) {
         if src.is_empty() {
@@ -392,7 +392,7 @@ impl PosixShmObject {
             } else {
                 let pg_opt = self.sim_pages.read().get(pidx).cloned();
                 if let Some(pg) = pg_opt {
-                    pg.lock()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
+                    pg.write()[poff..poff + chunk].copy_from_slice(&src[done..done + chunk]);
                 }
             }
             done += chunk;
@@ -405,7 +405,7 @@ impl PosixShmObject {
     }
 
     /// Zeroes already-backed bytes from `new_len` up to the previous logical size without
-    /// allocating or dropping frames (safe under `IrqSpinLock`, e.g. `FdTable::ftruncate`).
+    /// allocating or dropping frames (safe under an IRQ-safe lock, e.g. `FdTable::ftruncate`).
     pub fn zero_existing_tail_from(&self, new_len: usize, use_hw: bool) {
         let cur_sz = self.size_bytes() as usize;
         if new_len >= cur_sz {
@@ -437,7 +437,7 @@ impl PosixShmObject {
                 } else {
                     let pg_opt = self.sim_pages.read().get(pidx).cloned();
                     if let Some(pg) = pg_opt {
-                        pg.lock()[poff..poff + chunk].fill(0);
+                        pg.write()[poff..poff + chunk].fill(0);
                     }
                 }
                 pos += chunk;

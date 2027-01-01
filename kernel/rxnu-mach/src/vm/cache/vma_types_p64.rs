@@ -22,7 +22,7 @@ pub(crate) enum VmaSource {
         writable: bool,
         mapped_in_pmap: bool,
         keep_alive_frames: Option<Arc<Vec<Arc<SharedCowFrame>>>>,
-        sim_rw_pages: Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>>,
     },
 }
 
@@ -100,7 +100,7 @@ pub(crate) enum ResidentPage {
     ExternalPhys { phys_addr: u64, writable: bool },
     SimulatedPrivate(Box<[u8; PAGE_SIZE]>),
     SimulatedShared { bytes: Arc<[u8; PAGE_SIZE]>, cow_writable: bool },
-    SimulatedSharedRw(Arc<IrqSpinLock<[u8; PAGE_SIZE]>>),
+    SimulatedSharedRw(Arc<IrqRwLock<[u8; PAGE_SIZE]>>),
 }
 
 #[inline]

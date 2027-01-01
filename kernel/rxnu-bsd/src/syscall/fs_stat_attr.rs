@@ -178,7 +178,15 @@ impl XnuSyscallRouter {
             SYS_STATFS64 | SYS_STATFS => {
                 let norm = copyin_cwd_path(proc, frame.arg0_rdi)?;
                 let _ = proc.vfs.stat_path_ex(&norm, true)?;
-                let wire = proc.vfs.statfs_for_path(&norm).encode_statfs64();
+                let entry = proc.vfs.statfs_for_path(&norm);
+                let extra = proc
+                    .vfs
+                    .phase22
+                    .fh_mac_mount
+                    .get_mount_extflags_raw(&entry.mnton);
+                let wire = super::super::fs_stat_legacy::encode_statfs64_entry_with_extflags(
+                    &entry, extra,
+                );
                 if num == SYS_STATFS {
                     let leg = super::super::fs_stat_legacy::encode_statfs_legacy_336(&wire);
                     proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &leg).map_err(Errno::from_kern_return)?;
@@ -194,7 +202,15 @@ impl XnuSyscallRouter {
                     let _ = fds.stat_fd_ex(fd)?;
                     fds.get_fd_path(fd).unwrap_or_else(|_| String::from("/"))
                 };
-                let wire = proc.vfs.statfs_for_path(&p).encode_statfs64();
+                let entry = proc.vfs.statfs_for_path(&p);
+                let extra = proc
+                    .vfs
+                    .phase22
+                    .fh_mac_mount
+                    .get_mount_extflags_raw(&entry.mnton);
+                let wire = super::super::fs_stat_legacy::encode_statfs64_entry_with_extflags(
+                    &entry, extra,
+                );
                 if num == SYS_FSTATFS {
                     let leg = super::super::fs_stat_legacy::encode_statfs_legacy_336(&wire);
                     proc.task.vm.lock().write_user_bytes(frame.arg1_rsi, &leg).map_err(Errno::from_kern_return)?;
@@ -208,6 +224,10 @@ impl XnuSyscallRouter {
                 if raw_bufsize < 0 {
                     return Err(Errno::Einval);
                 }
+                let wait_flags = frame.arg2_rdx as i32;
+                if !crate::fh_mac_mount_consts::is_valid_getfsstat_flags(wait_flags) {
+                    return Err(Errno::Einval);
+                }
                 let (buf_va, bufsize) = (frame.arg0_rdi, raw_bufsize as usize);
                 let mounts = proc.vfs.active_mount_entries();
                 if buf_va == 0 {
@@ -217,7 +237,9 @@ impl XnuSyscallRouter {
                 let max_items = (bufsize / stride).min(mounts.len());
                 let mut vm = proc.task.vm.lock();
                 for (i, m) in mounts.iter().take(max_items).enumerate() {
-                    let s64 = m.encode_statfs64();
+                    let extra = proc.vfs.phase22.fh_mac_mount.get_mount_extflags_raw(&m.mnton);
+                    let s64 =
+                        super::super::fs_stat_legacy::encode_statfs64_entry_with_extflags(m, extra);
                     if num == SYS_GETFSSTAT {
                         let leg = super::super::fs_stat_legacy::encode_statfs_legacy_336(&s64);
                         vm.write_user_bytes(buf_va + (i * stride) as u64, &leg).map_err(Errno::from_kern_return)?;

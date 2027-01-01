@@ -15,7 +15,7 @@ use super::*;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rxnu_hal::arch::USER_CANONICAL_LIMIT;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 
 pub use crate::vm_memory_entry_mig::*;
 
@@ -110,7 +110,7 @@ pub(self) fn validate_shared_overwrite_precheck(
     size_bytes: usize,
     file_offset: u64,
     phys_addrs: &[u64],
-    sim_rw_pages: &Option<Arc<Vec<Arc<IrqSpinLock<[u8; 4096]>>>>>,
+    sim_rw_pages: &Option<Arc<Vec<Arc<IrqRwLock<[u8; 4096]>>>>>,
 ) -> Result<(), KernReturn> {
     if size_bytes == 0 || (file_offset & 0xFFFu64) != 0 {
         return Err(KernReturn::InvalidArgument);

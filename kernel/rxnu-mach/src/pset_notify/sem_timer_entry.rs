@@ -263,7 +263,7 @@ pub enum NamedEntryBacking {
     SharedPages {
         phys_addrs: Arc<Vec<u64>>,
         keep_alive_frames: Option<Arc<Vec<Arc<crate::vm::SharedCowFrame>>>>,
-        sim_rw_pages: Option<Arc<Vec<Arc<rxnu_hal::sync::IrqSpinLock<[u8; 4096]>>>>>,
+        sim_rw_pages: Option<Arc<Vec<Arc<rxnu_hal::sync::IrqRwLock<[u8; 4096]>>>>>,
     },
 }
 
@@ -322,7 +322,7 @@ impl MachNamedMemoryEntry {
                     let dst_chunk = &mut out[done..done + chunk];
                     if let Some(sim_vec) = sim_rw_pages {
                         if let Some(sp) = sim_vec.get(pidx) {
-                            let g = sp.lock();
+                            let g = sp.read();
                             dst_chunk.copy_from_slice(&g[poff..poff + chunk]);
                         }
                     } else if let Some(&pa) = phys_addrs.get(pidx) {

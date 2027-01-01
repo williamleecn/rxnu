@@ -14,13 +14,14 @@
 mod guarded_fd_p64;
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
-use crate::guarded_fd_consts::*;
+pub use crate::guarded_fd_consts::*;
 use crate::vfs::{FdEntry, FD_CLOEXEC};
 
 /// Single recorded Darwin `EXC_GUARD` (`GUARD_TYPE_FD = 0x2`) descriptor guard violation event.
@@ -130,11 +131,37 @@ impl GuardedFdShard {
     }
 }
 
+/// Stored Darwin 25 `vnguard` vnode guard entry keyed by path/identifier string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VnodeGuardEntry {
+    pub owner_pid: u32,
+    pub guard_value: u64,
+    pub vng_flags: u32,
+}
+
+/// 64-byte cache-line-aligned `IrqRwLock` shard protecting a subset of `vnguard` vnode guards.
+#[repr(align(64))]
+pub struct VnodeGuardShard {
+    pub(crate) map: IrqRwLock<BTreeMap<String, VnodeGuardEntry>>,
+}
+
+impl VnodeGuardShard {
+    pub const fn new() -> Self {
+        Self {
+            map: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
 /// Kernel-wide Darwin `guarded_fd` validation, 16-shard 64B-aligned `(pid, fd)` guard map,
-/// `EXC_GUARD` (`GUARD_TYPE_FD`) violation ring, and `sysctl kern.guarded_fd_summary` (`[1, 156]`).
+/// 16-shard 64B-aligned `vnguard` vnode-guard registry, `EXC_GUARD` (`GUARD_TYPE_FD`) violation
+/// ring, and `sysctl kern.guarded_fd_summary` (`[1, 156]`).
 pub struct GuardedFdSubsystem {
     shards: [GuardedFdShard; GUARDED_FD_SHARD_COUNT],
     active_guards: AtomicUsize,
+    vnguard_shards: [VnodeGuardShard; VNGUARD_SHARD_COUNT],
+    active_vnguards: AtomicUsize,
+    vnguard_violations: AtomicU64,
     ring: IrqRwLock<GuardViolationRing>,
     recorded_violations: AtomicUsize,
     guarded_opens: AtomicU64,
@@ -163,6 +190,9 @@ impl GuardedFdSubsystem {
         Self {
             shards: [const { GuardedFdShard::new() }; GUARDED_FD_SHARD_COUNT],
             active_guards: AtomicUsize::new(0),
+            vnguard_shards: [const { VnodeGuardShard::new() }; VNGUARD_SHARD_COUNT],
+            active_vnguards: AtomicUsize::new(0),
+            vnguard_violations: AtomicU64::new(0),
             ring: IrqRwLock::new(GuardViolationRing::new()),
             recorded_violations: AtomicUsize::new(0),
             guarded_opens: AtomicU64::new(0),

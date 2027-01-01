@@ -25,6 +25,7 @@ pub struct WorkIntervalEntry {
     pub port_kuid: u64,
     pub name: String,
     pub workload_id: String,
+    pub workload_id_flags: u32,
     pub joined_tids: BTreeSet<u64>,
     pub frames_notified: u64,
     pub frames_on_time: u64,
@@ -135,6 +136,9 @@ impl WorkIntervalSubsystem {
                 return Err(Errno::Einval);
             }
             ent.joined_tids.insert(caller_tid);
+            if ent.workload_id_flags == 0 {
+                ent.workload_id_flags = WORK_INTERVAL_WORKLOAD_ID_ALREADY_JOINED;
+            }
             ent.create_flags
         };
         self.apply_join_membership(caller_tid, resolved_wi, cflags);
@@ -207,6 +211,10 @@ impl WorkIntervalSubsystem {
             .lock()
             .read_user_bytes(arg_va, WORK_INTERVAL_WORKLOAD_ID_PARAMS_SIZE)
             .map_err(Errno::from_kern_return)?;
+        let req_flags = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        if (req_flags & !WORK_INTERVAL_SET_WORKLOAD_ID_FLAGS_MASK) != 0 {
+            return Err(Errno::Einval);
+        }
         let name_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
         let wlid = if name_ptr != 0 {
             proc.task
@@ -217,14 +225,20 @@ impl WorkIntervalSubsystem {
         } else {
             String::new()
         };
-        let cflags = {
+        let (out_flags, cflags) = {
             let mut g = self.interval_shard(wi_id_arg).write();
             let ent = g.get_mut(&wi_id_arg).ok_or(Errno::Einval)?;
-            ent.workload_id = wlid;
-            ent.create_flags
+            if (ent.workload_id_flags & WORK_INTERVAL_WORKLOAD_ID_ALREADY_JOINED) != 0 {
+                return Err(Errno::Einval);
+            }
+            if ent.workload_id_flags == 0 {
+                ent.workload_id = wlid;
+                ent.workload_id_flags = req_flags | WORK_INTERVAL_WORKLOAD_ID_HAS_ID;
+            }
+            (ent.workload_id_flags, ent.create_flags)
         };
         let mut out = [0u8; WORK_INTERVAL_WORKLOAD_ID_PARAMS_SIZE];
-        out[0..4].copy_from_slice(&raw[0..4]);
+        out[0..4].copy_from_slice(&out_flags.to_le_bytes());
         out[4..8].copy_from_slice(&cflags.to_le_bytes());
         out[8..16].copy_from_slice(&raw[8..16]);
         out[16..24].copy_from_slice(&u64::MAX.to_le_bytes());

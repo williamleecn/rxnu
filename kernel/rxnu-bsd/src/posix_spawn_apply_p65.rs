@@ -161,3 +161,24 @@ pub fn apply_posix_spawn_desc_to_child(
     }
     Ok(())
 }
+
+/// Applies an extended Darwin 25 `DecodedPosixSpawnDescExt`, validating `pcontrol` (`0..=3`
+/// or `EINVAL`) and recording `pcontrol`, `panic_flags`, and `sched_policy`/`sched_priority`
+/// into the 16-shard per-PID spawn policy table.
+pub fn apply_posix_spawn_desc_ext_to_child(
+    parent: &BsdProcess,
+    child: &BsdProcess,
+    ext: &DecodedPosixSpawnDescExt,
+) -> BsdResult<()> {
+    let pcontrol = validate_spawn_pcontrol(ext.pcontrol)?;
+    apply_posix_spawn_desc_to_child(parent, child, &ext.base)?;
+    record_spawn_policy_for_pid(
+        child.pid,
+        SpawnPolicyRecord {
+            pcontrol,
+            panic_flags: ext.panic_flags,
+            sched_policy: ext.sched_policy,
+            sched_priority: ext.sched_priority,
+        },
+    )
+}

@@ -19,7 +19,7 @@ pub type PinnedSharedRange = (
     VmProt,
     Arc<Vec<u64>>,
     Option<Arc<Vec<Arc<SharedCowFrame>>>>,
-    Option<Arc<Vec<Arc<IrqSpinLock<[u8; PAGE_SIZE]>>>>>,
+    Option<Arc<Vec<Arc<IrqRwLock<[u8; PAGE_SIZE]>>>>>,
 );
 
 #[inline]

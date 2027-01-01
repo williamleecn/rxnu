@@ -261,7 +261,7 @@ fn test_iohid_event_service_user_client_open_map_memory_and_properties() {
         K_IOHID_ESUC_CLOSE, K_IOHID_ESUC_OPEN, K_IOHID_EVENT_SERVICE_USER_CLIENT_TYPE,
     };
     use rio_kit::{MethodArgs, TaskCredentials, UserClient};
-    use rxnu_hal::sync::IrqSpinLock;
+    use rxnu_hal::sync::IrqRwLock;
     use rxnu_osserialize::{OsValue, PropMap};
 
     assert_eq!(K_IOHID_EVENT_SERVICE_USER_CLIENT_TYPE, 0x6573_7563);
@@ -271,7 +271,7 @@ fn test_iohid_event_service_user_client_open_map_memory_and_properties() {
     let q = HidEventQueue::new();
     q.attach_hid_system(Arc::clone(&hid_svc));
 
-    let extra_props = Arc::new(IrqSpinLock::new(PropMap::new()));
+    let extra_props = Arc::new(IrqRwLock::new(PropMap::new()));
     let uc = IoHidEventServiceUserClient::new(Arc::clone(&q), Arc::clone(&extra_props));
     assert_eq!(uc.client_class_name(), "IOHIDEventServiceUserClient");
 
@@ -298,7 +298,7 @@ fn test_iohid_event_service_user_client_open_map_memory_and_properties() {
     uc.set_properties(&creds, &update).unwrap();
     assert_eq!(
         extra_props
-            .lock()
+            .read()
             .get("HIDPointerButtonMode")
             .and_then(|v| v.as_u64()),
         Some(1)

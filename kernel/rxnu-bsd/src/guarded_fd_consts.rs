@@ -108,3 +108,70 @@ pub const fn splitmix64_guard_key(pid: u32, fd: i32) -> u64 {
 pub const fn guarded_fd_shard_index(pid: u32, fd: i32) -> usize {
     (splitmix64_guard_key(pid, fd) as usize) & GUARDED_FD_SHARD_MASK
 }
+
+/// Experimental Darwin 25 guarded vnode (`vnguard`) protection flags (`xnu/bsd/sys/guarded.h`).
+pub const VNG_RENAME_TO: u32 = 1 << 0;
+pub const VNG_RENAME_FROM: u32 = 1 << 1;
+pub const VNG_UNLINK: u32 = 1 << 2;
+pub const VNG_WRITE_OTHER: u32 = 1 << 3;
+pub const VNG_TRUNC_OTHER: u32 = 1 << 4;
+pub const VNG_LINK: u32 = 1 << 5;
+pub const VNG_EXCHDATA: u32 = 1 << 6;
+pub const VNG_PERMISSIONS: u32 = 1 << 7;
+
+/// Bitmask of all valid Darwin 25 `VNG_*` vnode guard flags (`0xFF`).
+pub const VNG_ALL: u32 = VNG_RENAME_TO
+    | VNG_RENAME_FROM
+    | VNG_UNLINK
+    | VNG_WRITE_OTHER
+    | VNG_TRUNC_OTHER
+    | VNG_LINK
+    | VNG_EXCHDATA
+    | VNG_PERMISSIONS;
+
+/// `vng_policy_syscall` subcommands (`xnu/bsd/sys/guarded.h`).
+pub const VNG_SYSC_PING: u32 = 0;
+pub const VNG_SYSC_SET_GUARD: u32 = 1;
+pub const VNG_SYSC_GET_ATTR: u32 = 2;
+
+/// MAC policy name for guarded vnode protection (`xnu/bsd/sys/guarded.h`).
+pub const VNG_POLICY_NAME: &str = "vnguard";
+
+/// `enum guard_vn_exception_codes` (`xnu/bsd/sys/guarded.h`).
+pub const KGUARD_EXC_RENAME_TO: u32 = VNG_RENAME_TO;
+pub const KGUARD_EXC_RENAME_FROM: u32 = VNG_RENAME_FROM;
+pub const KGUARD_EXC_UNLINK: u32 = VNG_UNLINK;
+pub const KGUARD_EXC_WRITE_OTHER: u32 = VNG_WRITE_OTHER;
+pub const KGUARD_EXC_TRUNC_OTHER: u32 = VNG_TRUNC_OTHER;
+pub const KGUARD_EXC_LINK: u32 = VNG_LINK;
+pub const KGUARD_EXC_EXCHDATA: u32 = VNG_EXCHDATA;
+
+/// Guard violation behavior flags (`xnu/bsd/sys/guarded.h`).
+pub const KVNG_POLICY_LOGMSG: u32 = 1 << 0;
+pub const KVNG_POLICY_EPERM: u32 = 1 << 1;
+pub const KVNG_POLICY_EXC: u32 = 1 << 2;
+pub const KVNG_POLICY_EXC_CORPSE: u32 = 1 << 3;
+pub const KVNG_POLICY_SIGKILL: u32 = 1 << 4;
+pub const KVNG_POLICY_UPRINTMSG: u32 = 1 << 5;
+pub const KVNG_POLICY_EXC_CORE: u32 = 1 << 6;
+
+/// Number of 64B cache-aligned `IrqRwLock` shards partitioning the vnode-guard registry.
+pub const VNGUARD_SHARD_COUNT: usize = 16;
+
+/// Bitmask for selecting a vnode-guard shard (`VNGUARD_SHARD_COUNT - 1`).
+pub const VNGUARD_SHARD_MASK: usize = VNGUARD_SHARD_COUNT - 1;
+
+/// FNV-1a 64-bit hash over a vnode path/key for balanced distribution across the 16 vnguard shards.
+#[inline]
+pub const fn vnguard_shard_index(key: &str) -> usize {
+    let bytes = key.as_bytes();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    (hash as usize) & VNGUARD_SHARD_MASK
+}
+

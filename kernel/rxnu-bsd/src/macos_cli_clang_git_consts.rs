@@ -73,6 +73,12 @@ pub const PSA_OFF_PCONTROL: usize = 32;
 /// `+0x24` (`int` / `i32`): `psa_apptype`.
 pub const PSA_OFF_APPTYPE: usize = 36;
 
+/// `+0x44` (`int` / `i32`): `psa_priority` (relative importance / sched param priority).
+pub const PSA_OFF_PRIORITY: usize = 68;
+
+/// `+0x94` (`uint32_t` / `u32`): `psa_crash_behavior` (`POSIX_SPAWN_PANIC_ON_*`).
+pub const PSA_OFF_CRASH_BEHAVIOR: usize = 148;
+
 /// Darwin `bsd/sys/spawn.h`: reset effective UID/GID to real UID/GID (`0x0001`).
 pub const POSIX_SPAWN_RESETIDS: u16 = 0x0001;
 
@@ -84,6 +90,12 @@ pub const POSIX_SPAWN_SETSIGDEF: u16 = 0x0004;
 
 /// Darwin `bsd/sys/spawn.h`: replace child signal mask with `psa_sigmask` (`0x0008`).
 pub const POSIX_SPAWN_SETSIGMASK: u16 = 0x0008;
+
+/// Darwin `bsd/sys/spawn.h`: set child scheduling parameters (`0x0010`).
+pub const POSIX_SPAWN_SETSCHEDPARAM: u16 = 0x0010;
+
+/// Darwin `bsd/sys/spawn.h`: set child scheduler policy & parameters (`0x0020`).
+pub const POSIX_SPAWN_SETSCHEDULER: u16 = 0x0020;
 
 /// Darwin `bsd/sys/spawn.h`: `posix_spawn` acts as in-place `execve` on the caller (`0x0040`).
 pub const POSIX_SPAWN_SETEXEC: u16 = 0x0040;
@@ -100,8 +112,32 @@ pub const POSIX_SPAWN_NANO_ALLOCATOR: u16 = 0x0200;
 /// Darwin `bsd/sys/spawn.h`: create a new session in the child (`setsid`, `0x0400`).
 pub const POSIX_SPAWN_SETSID: u16 = 0x0400;
 
+/// Darwin `bsd/sys/spawn.h`: `_POSIX_SPAWN_RESLIDE` (`0x0800`).
+pub const POSIX_SPAWN_RESLIDE: u16 = 0x0800;
+
+/// Darwin `bsd/sys/spawn.h`: `_POSIX_SPAWN_FORCE_4K_PAGES` (`0x1000`).
+pub const POSIX_SPAWN_FORCE_4K_PAGES: u16 = 0x1000;
+
+/// Darwin `bsd/sys/spawn.h`: `_POSIX_SPAWN_ALLOW_DATA_EXEC` (`0x2000`).
+pub const POSIX_SPAWN_ALLOW_DATA_EXEC: u16 = 0x2000;
+
 /// Darwin `bsd/sys/spawn.h`: close all FDs not explicitly opened/duped/inherited (`0x4000`).
 pub const POSIX_SPAWN_CLOEXEC_DEFAULT: u16 = 0x4000;
+
+/// Darwin `bsd/sys/spawn.h`: `_POSIX_SPAWN_HIGH_BITS_ASLR` (`0x8000`).
+pub const POSIX_SPAWN_HIGH_BITS_ASLR: u16 = 0x8000;
+
+/// Darwin `bsd/sys/spawn.h`: process control actions on resource starvation (`psa_pcontrol`).
+pub const POSIX_SPAWN_PCONTROL_NONE: i32 = 0x0000;
+pub const POSIX_SPAWN_PCONTROL_THROTTLE: i32 = 0x0001;
+pub const POSIX_SPAWN_PCONTROL_SUSPEND: i32 = 0x0002;
+pub const POSIX_SPAWN_PCONTROL_KILL: i32 = 0x0003;
+
+/// Darwin 25 `bsd/sys/spawn.h`: panic-on-crash/exit/spawn-fail flags (`psa_crash_behavior`).
+pub const POSIX_SPAWN_PANIC_ON_CRASH: u32 = 0x1;
+pub const POSIX_SPAWN_PANIC_ON_NON_ZERO_EXIT: u32 = 0x2;
+pub const POSIX_SPAWN_PANIC_ON_EXIT: u32 = 0x4;
+pub const POSIX_SPAWN_PANIC_ON_SPAWN_FAIL: u32 = 0x8;
 
 // ============================================================================
 // 3. Darwin 24 `x86_64` `_posix_spawn_file_actions` & `_psfa_action_t` Layout

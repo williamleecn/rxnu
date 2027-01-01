@@ -42,7 +42,7 @@ use rxnu_hal::smp_tlb::{
     service_local_tlb_shootdown_if_pending, set_cpu_halted, set_cpu_idle_polling,
     wake_aps_on_mask, MAX_SMP_CPUS,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::HalError;
 
@@ -101,32 +101,62 @@ pub(super) static PER_CPU_ACTIVE_HAS_IO_DL: [AtomicBool; MAX_SMP_CPUS] = [
     AtomicBool::new(false),
     AtomicBool::new(false),
 ];
+/// 64-byte cache-line-aligned per-CPU active process slot backed by `IrqRwLock`
+/// with atomic `active_tid` and `active_pid` mirrors updated strictly under `.write()`.
 #[repr(C, align(64))]
-pub(super) struct AlignedProcSlot(pub(super) IrqSpinLock<Option<(u64, Arc<BsdProcess>)>>);
+pub(super) struct AlignedProcSlot {
+    pub(super) inner: IrqRwLock<Option<(u64, Arc<BsdProcess>)>>,
+    pub(super) active_tid: AtomicU64,
+    pub(super) active_pid: AtomicU32,
+}
+
+impl AlignedProcSlot {
+    pub(super) const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(None),
+            active_tid: AtomicU64::new(0),
+            active_pid: AtomicU32::new(0),
+        }
+    }
+}
 
 pub(super) static PER_CPU_ACTIVE_PROC: [AlignedProcSlot; MAX_SMP_CPUS] = [
-    AlignedProcSlot(IrqSpinLock::new(None)),
-    AlignedProcSlot(IrqSpinLock::new(None)),
-    AlignedProcSlot(IrqSpinLock::new(None)),
-    AlignedProcSlot(IrqSpinLock::new(None)),
-    AlignedProcSlot(IrqSpinLock::new(None)),
-    AlignedProcSlot(IrqSpinLock::new(None)),
-    AlignedProcSlot(IrqSpinLock::new(None)),
-    AlignedProcSlot(IrqSpinLock::new(None)),
+    AlignedProcSlot::new(),
+    AlignedProcSlot::new(),
+    AlignedProcSlot::new(),
+    AlignedProcSlot::new(),
+    AlignedProcSlot::new(),
+    AlignedProcSlot::new(),
+    AlignedProcSlot::new(),
+    AlignedProcSlot::new(),
 ];
 
+/// 64-byte cache-line-aligned per-CPU bound syscall router slot backed by `IrqRwLock`
+/// with an `is_set` mirror updated strictly under `.write()` for 0-lock empty checks.
 #[repr(C, align(64))]
-pub(super) struct AlignedRouterSlot(pub(super) IrqSpinLock<Option<Arc<XnuSyscallRouter>>>);
+pub(super) struct AlignedRouterSlot {
+    pub(super) inner: IrqRwLock<Option<Arc<XnuSyscallRouter>>>,
+    pub(super) is_set: AtomicBool,
+}
+
+impl AlignedRouterSlot {
+    pub(super) const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(None),
+            is_set: AtomicBool::new(false),
+        }
+    }
+}
 
 pub(super) static PER_CPU_SYSCALL_ROUTER: [AlignedRouterSlot; MAX_SMP_CPUS] = [
-    AlignedRouterSlot(IrqSpinLock::new(None)),
-    AlignedRouterSlot(IrqSpinLock::new(None)),
-    AlignedRouterSlot(IrqSpinLock::new(None)),
-    AlignedRouterSlot(IrqSpinLock::new(None)),
-    AlignedRouterSlot(IrqSpinLock::new(None)),
-    AlignedRouterSlot(IrqSpinLock::new(None)),
-    AlignedRouterSlot(IrqSpinLock::new(None)),
-    AlignedRouterSlot(IrqSpinLock::new(None)),
+    AlignedRouterSlot::new(),
+    AlignedRouterSlot::new(),
+    AlignedRouterSlot::new(),
+    AlignedRouterSlot::new(),
+    AlignedRouterSlot::new(),
+    AlignedRouterSlot::new(),
+    AlignedRouterSlot::new(),
+    AlignedRouterSlot::new(),
 ];
 
 pub(super) static PER_CPU_DEFERRED_AP_WAKE: [AtomicUsize; MAX_SMP_CPUS] = [
@@ -149,32 +179,63 @@ pub(super) static PER_CPU_DEFERRED_AP_WAKE_MASK: [AtomicU64; MAX_SMP_CPUS] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+
+/// 64-byte cache-line-aligned per-CPU deferred `Arc<BsdProcess>` drop slot backed by
+/// `IrqRwLock` with a `has_pending` mirror updated strictly under `.write()` so empty
+/// drains execute in 0 lock acquisitions and 0 cross-CPU cache-line ping-pong.
+#[repr(C, align(64))]
+pub(super) struct AlignedDeferredDropSlot {
+    pub(super) inner: IrqRwLock<Option<Arc<BsdProcess>>>,
+    pub(super) has_pending: AtomicBool,
+}
+
+impl AlignedDeferredDropSlot {
+    pub(super) const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(None),
+            has_pending: AtomicBool::new(false),
+        }
+    }
+}
+
 pub(super) static DEFERRED_PROC_DROP_MASK: AtomicU64 = AtomicU64::new(0);
-pub(super) static PER_CPU_DEFERRED_PROC_DROP: [IrqSpinLock<Option<Arc<BsdProcess>>>; MAX_SMP_CPUS] = [
-    IrqSpinLock::new(None),
-    IrqSpinLock::new(None),
-    IrqSpinLock::new(None),
-    IrqSpinLock::new(None),
-    IrqSpinLock::new(None),
-    IrqSpinLock::new(None),
-    IrqSpinLock::new(None),
-    IrqSpinLock::new(None),
+pub(super) static PER_CPU_DEFERRED_PROC_DROP: [AlignedDeferredDropSlot; MAX_SMP_CPUS] = [
+    AlignedDeferredDropSlot::new(),
+    AlignedDeferredDropSlot::new(),
+    AlignedDeferredDropSlot::new(),
+    AlignedDeferredDropSlot::new(),
+    AlignedDeferredDropSlot::new(),
+    AlignedDeferredDropSlot::new(),
+    AlignedDeferredDropSlot::new(),
+    AlignedDeferredDropSlot::new(),
 ];
 
 /// Cache-line-isolated Per-CPU direct dispatch slot (`xnu/osfmk/kern/processor.c`
 /// `processor->next_thread`), eliminating 7-way `GLOBAL_PREEMPT_SCHED` stampedes on wakeup.
 #[repr(C, align(64))]
-pub(super) struct AlignedHandoffSlot(pub(super) IrqSpinLock<Option<(usize, u64, SavedRing3Context, Arc<BsdProcess>)>>);
+pub(super) struct AlignedHandoffSlot {
+    pub(super) inner: IrqRwLock<Option<(usize, u64, SavedRing3Context, Arc<BsdProcess>)>>,
+    pub(super) has_handoff: AtomicBool,
+}
+
+impl AlignedHandoffSlot {
+    pub(super) const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(None),
+            has_handoff: AtomicBool::new(false),
+        }
+    }
+}
 
 pub(super) static PER_CPU_DIRECT_HANDOFF: [AlignedHandoffSlot; MAX_SMP_CPUS] = [
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
-    AlignedHandoffSlot(IrqSpinLock::new(None)),
+    AlignedHandoffSlot::new(),
+    AlignedHandoffSlot::new(),
+    AlignedHandoffSlot::new(),
+    AlignedHandoffSlot::new(),
+    AlignedHandoffSlot::new(),
+    AlignedHandoffSlot::new(),
+    AlignedHandoffSlot::new(),
+    AlignedHandoffSlot::new(),
 ];
 pub(super) static DIRECT_HANDOFF_MASK: AtomicU64 = AtomicU64::new(0);
 

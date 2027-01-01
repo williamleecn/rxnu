@@ -421,7 +421,7 @@ impl TaskVmSpace {
         if !self.find_vma_containing(aligned).is_some_and(|v| v.prot.writable) { return false; }
         match self.resident.get_mut(&aligned) {
             Some(ResidentPage::SimulatedPrivate(buf)) => { buf.fill(0); true }
-            Some(ResidentPage::SimulatedSharedRw(arc)) => { arc.lock().fill(0); true }
+            Some(ResidentPage::SimulatedSharedRw(arc)) => { arc.write().fill(0); true }
             Some(ResidentPage::ExclusiveHw(_)) => self.write_user_bytes(aligned, &[0u8; PAGE_SIZE]).is_ok(),
             _ => false,
         }

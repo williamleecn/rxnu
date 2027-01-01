@@ -22,11 +22,11 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use bus_pcie::PciBdf;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rio_kit::{ServiceInstance, TaskCredentials, UserClient};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
-use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -74,8 +74,9 @@ pub struct VirtioHidDevice {
     pub(crate) use_vtd_iova: bool,
     pub(crate) events_delivered: AtomicU64,
     pub(crate) queue: Arc<HidEventQueue>,
-    pub(crate) extra_props: Arc<IrqSpinLock<PropMap>>,
-    pub(crate) hw: IrqSpinLock<VirtioHidHw>,
+    pub(crate) extra_props: Arc<IrqRwLock<PropMap>>,
+    pub(crate) extra_prop_count: Arc<AtomicUsize>,
+    pub(crate) hw: IrqRwLock<VirtioHidHw>,
 }
 
 impl VirtioHidDevice {
@@ -104,25 +105,25 @@ impl VirtioHidDevice {
     }
 
     pub fn poll_hardware_events(&self) -> usize {
-        self.poll_hardware_events_locked(self.hw.lock())
+        self.poll_hardware_events_locked(self.hw.write())
     }
 
     /// Non-blocking VirtIO-Input IRQ poll: returns `0` immediately if another core already holds
     /// this device's virtqueue lock so two cores never spin-wait on the same `eventq`.
     pub fn try_poll_hardware_events(&self) -> usize {
-        let Some(hw) = self.hw.try_lock() else {
+        let Some(hw) = self.hw.try_write() else {
             return 0;
         };
         self.poll_hardware_events_locked(hw)
     }
 
-    /// Non-blocking alias for `try_poll_hardware_events` using `self.hw.try_lock()`.
+    /// Non-blocking alias for `try_poll_hardware_events` using `self.hw.try_write()`.
     #[inline]
     pub fn try_poll_events(&self) -> usize {
         self.try_poll_hardware_events()
     }
 
-    fn poll_hardware_events_locked(&self, mut hw: IrqSpinGuard<'_, VirtioHidHw>) -> usize {
+    fn poll_hardware_events_locked(&self, mut hw: IrqRwWriteGuard<'_, VirtioHidHw>) -> usize {
         let mut count = 0usize;
         let mut pending_abs_x: Option<i32> = None;
         let mut pending_abs_y: Option<i32> = None;
@@ -249,13 +250,21 @@ impl ServiceInstance for VirtioHidDevice {
             "EventsDelivered",
             OsValue::u64(self.events_delivered.load(Ordering::Acquire)),
         );
-        for (k, v) in self.extra_props.lock().entries() {
-            out.insert(k.as_str(), v.clone());
+        if self.extra_prop_count.load(Ordering::Acquire) != 0 {
+            for (k, v) in self.extra_props.read().entries() {
+                out.insert(k.as_str(), v.clone());
+            }
         }
     }
 
     fn set_properties(&self, creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
-        apply_hid_service_properties(&self.extra_props, &self.queue, creds, props)
+        apply_hid_service_properties(
+            &self.extra_props,
+            Some(&self.extra_prop_count),
+            &self.queue,
+            creds,
+            props,
+        )
     }
 
     fn new_user_client(
@@ -265,9 +274,10 @@ impl ServiceInstance for VirtioHidDevice {
         init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
         if connect_type == K_IOHID_EVENT_SERVICE_USER_CLIENT_TYPE {
-            return Ok(Arc::new(IoHidEventServiceUserClient::new(
+            return Ok(Arc::new(IoHidEventServiceUserClient::new_with_prop_count(
                 Arc::clone(&self.queue),
                 Arc::clone(&self.extra_props),
+                Arc::clone(&self.extra_prop_count),
             )));
         }
         let Some(svc) = self.queue.attached_hid_system() else {

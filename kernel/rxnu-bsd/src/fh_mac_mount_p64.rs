@@ -4,24 +4,69 @@
 //! `#426 __mac_getfsstat` syscall handlers and `sysctl kern.fh_mac_mount_summary` (`[1, 191]`)
 //! telemetry for `FhMacMountSubsystem`.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use rxnu_hal::arch::SyscallFrame;
+use rxnu_hal::sync::IrqRwLock;
 
 use super::{
-    FhMacMountSubsystem, FhandleWire, User64MountMacHdr, FHANDLE_WIRE_LEN,
-    FHOPEN_FORBIDDEN_O_CREAT, MAX_FH_MAC_PATH_LEN, MAX_MOUNT_MAC_LABEL_LEN,
-    RXNU_V21_MILESTONE_COUNT, RXNU_V21_RELEASE_TAG, RXNU_V21_VTD_DOMAINS, STATFS64_WIRE_LEN,
-    SUPERUSER_EUID, S_IFDIR_MODE, S_IFMT_MASK, USER64_MAC_HDR_LEN,
+    compute_mount_extflags, is_valid_getfsstat_flags, FhMacMountSubsystem, FhandleWire,
+    User64MountMacHdr, FHANDLE_WIRE_LEN, FHOPEN_FORBIDDEN_O_CREAT, MAX_FH_MAC_PATH_LEN,
+    MAX_MOUNT_MAC_LABEL_LEN, MNT_EXT_VALID_MASK, RXNU_V21_MILESTONE_COUNT, RXNU_V21_RELEASE_TAG,
+    RXNU_V21_VTD_DOMAINS, STATFS64_F_FLAGS_EXT_OFFSET, STATFS64_WIRE_LEN, SUPERUSER_EUID,
+    S_IFDIR_MODE, S_IFMT_MASK, USER64_MAC_HDR_LEN,
 };
 use crate::errno::{BsdResult, Errno};
 use crate::proc::BsdProcess;
-use crate::vfs::resolve_cwd_path;
+use crate::vfs::{normalize_vfs_path, resolve_cwd_path};
+
+static MOUNT_EXTFLAGS_OVERRIDES: IrqRwLock<BTreeMap<String, u32>> = IrqRwLock::new(BTreeMap::new());
 
 impl FhMacMountSubsystem {
+    /// Sets per-mount Darwin 25 `statfs64.f_flags_ext` flags (`MNT_EXT_ROOT_DATA_VOL`, `MNT_EXT_FSKIT`).
+    pub fn set_mount_extflags_raw(
+        &self,
+        caller_euid: u32,
+        mount_dir: &str,
+        extflags: u32,
+    ) -> BsdResult<()> {
+        if caller_euid != SUPERUSER_EUID {
+            return Err(Errno::Eperm);
+        }
+        if mount_dir.is_empty() || !mount_dir.starts_with('/') {
+            return Err(Errno::Einval);
+        }
+        if (extflags & !MNT_EXT_VALID_MASK) != 0 {
+            return Err(Errno::Einval);
+        }
+        let norm_dir = normalize_vfs_path(mount_dir)?;
+        let mut map = MOUNT_EXTFLAGS_OVERRIDES.write();
+        if extflags == 0 {
+            map.remove(&norm_dir);
+        } else {
+            map.insert(norm_dir, extflags);
+        }
+        Ok(())
+    }
+
+    /// Queries explicitly tracked per-mount Darwin 25 `statfs64.f_flags_ext` flags for `mount_dir`.
+    pub fn get_mount_extflags_raw(&self, mount_dir: &str) -> u32 {
+        let norm = if mount_dir.starts_with('/') {
+            normalize_vfs_path(mount_dir).unwrap_or_else(|_| String::from(mount_dir))
+        } else {
+            String::from(mount_dir)
+        };
+        MOUNT_EXTFLAGS_OVERRIDES
+            .read()
+            .get(&norm)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn resolve_user_vfs_path(proc: &BsdProcess, path_va: u64) -> BsdResult<String> {
         if path_va == 0 {
             return Err(Errno::Efault);
@@ -186,7 +231,10 @@ impl FhMacMountSubsystem {
         let bufsize = frame.arg1_rsi as usize;
         let mac_va = frame.arg2_rdx;
         let macsize = frame.arg3_r10 as usize;
-        let _flags = frame.arg4_r8 as i32;
+        let flags = frame.arg4_r8 as i32;
+        if !is_valid_getfsstat_flags(flags) {
+            return Err(Errno::Einval);
+        }
 
         let mounts = proc.vfs.active_mount_entries();
         if buf_va == 0 {
@@ -197,7 +245,14 @@ impl FhMacMountSubsystem {
         {
             let mut vm = proc.task.vm.lock();
             for (i, m) in mounts.iter().take(count).enumerate() {
-                let wire = m.encode_statfs64();
+                let mut wire = m.encode_statfs64();
+                let ext = compute_mount_extflags(
+                    &m.mnton,
+                    m.fstype_name,
+                    self.get_mount_extflags_raw(&m.mnton),
+                );
+                wire[STATFS64_F_FLAGS_EXT_OFFSET..STATFS64_F_FLAGS_EXT_OFFSET + 4]
+                    .copy_from_slice(&ext.to_le_bytes());
                 vm.write_user_bytes(buf_va + (i * STATFS64_WIRE_LEN) as u64, &wire)
                     .map_err(Errno::from_kern_return)?;
             }

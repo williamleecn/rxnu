@@ -2,25 +2,28 @@
 
 extern crate alloc;
 
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqRwLock;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 struct TaskWakerState {
     task_id: u64,
-    ready_queue: Arc<IrqSpinLock<VecDeque<u64>>>,
+    ready_queue: Arc<IrqRwLock<VecDeque<u64>>>,
+    ready_count: Arc<AtomicUsize>,
     queued: AtomicBool,
 }
 
 impl TaskWakerState {
     fn wake_by_ref(arc_self: &Arc<Self>) {
         if !arc_self.queued.swap(true, Ordering::AcqRel) {
-            arc_self.ready_queue.lock().push_back(arc_self.task_id);
+            let mut q = arc_self.ready_queue.write();
+            q.push_back(arc_self.task_id);
+            arc_self.ready_count.store(q.len(), Ordering::Release);
         }
     }
 }
@@ -62,19 +65,28 @@ struct TaskEntry {
     waker_state: Arc<TaskWakerState>,
 }
 
+// SAFETY: `TaskEntry` is private to this module and `KernelExecutor::tasks` is accessed
+// exclusively under `IrqRwLock::write()` (never shared via `.read()`), so `TaskEntry` is
+// never concurrently referenced across threads.
+unsafe impl Sync for TaskEntry {}
+
 /// Cooperative multi-task kernel executor for async driver workloops and deferred IRQ completions.
 pub struct KernelExecutor {
     next_id: AtomicU64,
-    tasks: IrqSpinLock<BTreeMap<u64, TaskEntry>>,
-    ready_queue: Arc<IrqSpinLock<VecDeque<u64>>>,
+    task_count: AtomicUsize,
+    ready_count: Arc<AtomicUsize>,
+    tasks: IrqRwLock<BTreeMap<u64, TaskEntry>>,
+    ready_queue: Arc<IrqRwLock<VecDeque<u64>>>,
 }
 
 impl KernelExecutor {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            tasks: IrqSpinLock::new(BTreeMap::new()),
-            ready_queue: Arc::new(IrqSpinLock::new(VecDeque::new())),
+            task_count: AtomicUsize::new(0),
+            ready_count: Arc::new(AtomicUsize::new(0)),
+            tasks: IrqRwLock::new(BTreeMap::new()),
+            ready_queue: Arc::new(IrqRwLock::new(VecDeque::new())),
         }
     }
 
@@ -86,47 +98,98 @@ impl KernelExecutor {
         let waker_state = Arc::new(TaskWakerState {
             task_id: id,
             ready_queue: Arc::clone(&self.ready_queue),
+            ready_count: Arc::clone(&self.ready_count),
             queued: AtomicBool::new(true),
         });
-        self.tasks.lock().insert(
-            id,
-            TaskEntry {
-                future: Box::pin(future),
-                waker_state,
-            },
-        );
-        self.ready_queue.lock().push_back(id);
+        {
+            let mut tasks = self.tasks.write();
+            tasks.insert(
+                id,
+                TaskEntry {
+                    future: Box::pin(future),
+                    waker_state,
+                },
+            );
+            self.task_count.store(tasks.len(), Ordering::Release);
+        }
+        {
+            let mut q = self.ready_queue.write();
+            q.push_back(id);
+            self.ready_count.store(q.len(), Ordering::Release);
+        }
         id
     }
 
+    fn poll_one_step(&self) -> Option<bool> {
+        if self.ready_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let maybe_id = {
+            let mut q = self.ready_queue.write();
+            let id = q.pop_front();
+            self.ready_count.store(q.len(), Ordering::Release);
+            id
+        };
+        let id = maybe_id?;
+
+        let mut removed_entry = {
+            let mut tasks = self.tasks.write();
+            let entry = tasks.remove(&id);
+            self.task_count.store(tasks.len(), Ordering::Release);
+            entry
+        };
+        let Some(ref mut entry) = removed_entry else {
+            return Some(false);
+        };
+        entry.waker_state.queued.store(false, Ordering::Release);
+
+        let waker = build_waker(&entry.waker_state);
+        let mut cx = Context::from_waker(&waker);
+
+        if entry.future.as_mut().poll(&mut cx).is_pending() {
+            let mut tasks = self.tasks.write();
+            tasks.insert(id, removed_entry.unwrap());
+            self.task_count.store(tasks.len(), Ordering::Release);
+        }
+        Some(true)
+    }
+
+    /// Polls at most one ready task; takes 0 locks when `ready_count == 0`.
+    pub fn poll_once(&self) -> bool {
+        matches!(self.poll_one_step(), Some(true))
+    }
+
     /// Polls all currently ready tasks until quiescence or completion, returning total poll steps executed.
+    /// Takes 0 locks when `ready_count == 0`.
     pub fn run_until_idle(&self) -> usize {
         let mut steps = 0usize;
-        loop {
-            let maybe_id = self.ready_queue.lock().pop_front();
-            let Some(id) = maybe_id else {
-                break;
-            };
-
-            let mut removed_entry = self.tasks.lock().remove(&id);
-            let Some(ref mut entry) = removed_entry else {
-                continue;
-            };
-            entry.waker_state.queued.store(false, Ordering::Release);
-
-            let waker = build_waker(&entry.waker_state);
-            let mut cx = Context::from_waker(&waker);
-            steps += 1;
-
-            if entry.future.as_mut().poll(&mut cx).is_pending() {
-                self.tasks.lock().insert(id, removed_entry.unwrap());
+        while let Some(polled) = self.poll_one_step() {
+            if polled {
+                steps += 1;
             }
         }
         steps
     }
 
+    /// Alias for `run_until_idle()` with zero-lock empty fast-path.
+    #[inline]
+    pub fn run_ready(&self) -> usize {
+        self.run_until_idle()
+    }
+
+    #[inline]
+    pub fn has_ready_tasks(&self) -> bool {
+        self.ready_count.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub fn ready_task_count(&self) -> usize {
+        self.ready_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub fn active_task_count(&self) -> usize {
-        self.tasks.lock().len()
+        self.task_count.load(Ordering::Acquire)
     }
 }
 

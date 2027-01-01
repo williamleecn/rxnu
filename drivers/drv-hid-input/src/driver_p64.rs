@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::PropMap;
 
@@ -316,8 +316,9 @@ impl Driver<PciBus> for VirtioHidDriver {
             use_vtd_iova,
             events_delivered: AtomicU64::new(0),
             queue: Arc::clone(&self.hid_queue),
-            extra_props: Arc::new(IrqSpinLock::new(PropMap::new())),
-            hw: IrqSpinLock::new(VirtioHidHw {
+            extra_props: Arc::new(IrqRwLock::new(PropMap::new())),
+            extra_prop_count: Arc::new(AtomicUsize::new(0)),
+            hw: IrqRwLock::new(VirtioHidHw {
                 notify_bar_mmio,
                 notify_off_bytes: q_notify_off,
                 _ring_dma: ring_dma,

@@ -6,15 +6,72 @@ use super::*;
 
 pub(crate) fn set_all_cpu_syscall_routers(router: &Arc<XnuSyscallRouter>) {
     for slot in 0..MAX_SMP_CPUS {
-        *PER_CPU_SYSCALL_ROUTER[slot].0.lock() = Some(Arc::clone(router));
+        let entry = &PER_CPU_SYSCALL_ROUTER[slot];
+        let mut g = entry.inner.write();
+        *g = Some(Arc::clone(router));
+        entry.is_set.store(true, Ordering::Release);
     }
 }
 
 pub(crate) fn clear_all_cpu_syscall_routers() {
     for slot in 0..MAX_SMP_CPUS {
-        let prev = PER_CPU_SYSCALL_ROUTER[slot].0.lock().take();
+        let entry = &PER_CPU_SYSCALL_ROUTER[slot];
+        let prev = {
+            let mut g = entry.inner.write();
+            let taken = g.take();
+            entry.is_set.store(false, Ordering::Release);
+            taken
+        };
         drop(prev);
     }
+}
+
+/// Returns the `(align_of)` tuple of `(AlignedProcSlot, AlignedRouterSlot,
+/// AlignedDeferredDropSlot, AlignedHandoffSlot)`.
+#[inline]
+pub fn ap_preempt_slot_alignments() -> (usize, usize, usize, usize) {
+    (
+        core::mem::align_of::<AlignedProcSlot>(),
+        core::mem::align_of::<AlignedRouterSlot>(),
+        core::mem::align_of::<AlignedDeferredDropSlot>(),
+        core::mem::align_of::<AlignedHandoffSlot>(),
+    )
+}
+
+/// Returns the `(size_of)` tuple of `(AlignedProcSlot, AlignedRouterSlot,
+/// AlignedDeferredDropSlot, AlignedHandoffSlot)`.
+#[inline]
+pub fn ap_preempt_slot_sizes() -> (usize, usize, usize, usize) {
+    (
+        core::mem::size_of::<AlignedProcSlot>(),
+        core::mem::size_of::<AlignedRouterSlot>(),
+        core::mem::size_of::<AlignedDeferredDropSlot>(),
+        core::mem::size_of::<AlignedHandoffSlot>(),
+    )
+}
+
+/// Returns the active PID cached on `cpu` in 0 lock acquisitions (`0` if idle or out of range).
+#[inline]
+pub fn ap_preempt_cpu_active_pid_lockfree(cpu: usize) -> u32 {
+    if cpu < MAX_SMP_CPUS {
+        PER_CPU_ACTIVE_PROC[cpu].active_pid.load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+/// Returns `true` if `PER_CPU_DEFERRED_PROC_DROP[cpu]` holds a pending deferred drop
+/// (0 lock acquisitions).
+#[inline]
+pub fn ap_preempt_has_deferred_drop_lockfree(cpu: usize) -> bool {
+    cpu < MAX_SMP_CPUS && PER_CPU_DEFERRED_PROC_DROP[cpu].has_pending.load(Ordering::Acquire)
+}
+
+/// Returns `true` if `PER_CPU_DIRECT_HANDOFF[cpu]` holds a pending direct handoff
+/// (0 lock acquisitions).
+#[inline]
+pub fn ap_preempt_has_handoff_lockfree(cpu: usize) -> bool {
+    cpu < MAX_SMP_CPUS && PER_CPU_DIRECT_HANDOFF[cpu].has_handoff.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -40,7 +97,7 @@ pub(crate) fn set_cpu_active_exec_deferred(
     }
     PER_CPU_ACTIVE_TID[cpu_slot].store(tid, Ordering::Release);
     PER_CPU_ACTIVE_HAS_IO_DL[cpu_slot].store(has_io_dl, Ordering::Release);
-    set_cpu_active_proc_deferred(cpu_slot, cr3_phys, proc);
+    set_cpu_active_proc_deferred_inner(cpu_slot, cr3_phys, Some(tid), proc);
 }
 
 #[inline]
@@ -56,7 +113,7 @@ pub(crate) fn set_cpu_active_exec(
     }
     PER_CPU_ACTIVE_TID[cpu_slot].store(tid, Ordering::Release);
     PER_CPU_ACTIVE_HAS_IO_DL[cpu_slot].store(has_io_dl, Ordering::Release);
-    set_cpu_active_proc(cpu_slot, cr3_phys, proc);
+    set_cpu_active_proc_inner(cpu_slot, cr3_phys, Some(tid), proc);
 }
 
 /// XNU `current_thread()` / `current_proc()` lock-free per-CPU syscall entry fast path:
@@ -77,88 +134,122 @@ pub(crate) fn lookup_current_cpu_syscall_fast(
     if !super::cpu_syscall_exit_gen_clean(cpu) {
         return None;
     }
-    let tid = PER_CPU_ACTIVE_TID[cpu].load(Ordering::Acquire);
-    if tid == 0 {
+    let proc_slot = &PER_CPU_ACTIVE_PROC[cpu];
+    let tid = proc_slot.active_tid.load(Ordering::Acquire);
+    if tid == 0 || proc_slot.active_pid.load(Ordering::Acquire) == 0 {
         return None;
     }
     let cur_cr3 = rxnu_hal::mm::active_cr3();
     if cur_cr3 == 0 || PER_CPU_ACTIVE_PID_CR3[cpu].load(Ordering::Acquire) != cur_cr3 {
         return None;
     }
+    let router_slot = &PER_CPU_SYSCALL_ROUTER[cpu];
+    if !router_slot.is_set.load(Ordering::Acquire) {
+        return None;
+    }
     let proc = {
-        let g = PER_CPU_ACTIVE_PROC[cpu].0.lock();
+        let g = proc_slot.inner.read();
         match g.as_ref() {
             Some((cached_cr3, p)) if *cached_cr3 == cur_cr3 && !p.is_exiting() => Arc::clone(p),
             _ => return None,
         }
     };
     let router = {
-        let g = PER_CPU_SYSCALL_ROUTER[cpu].0.lock();
+        let g = router_slot.inner.read();
         Arc::clone(g.as_ref()?)
     };
     Some((router, proc, tid, exit_gen))
 }
 
-/// Refreshes the per-CPU active `(cr3_phys, pid, Arc<BsdProcess>)` cache while holding
-/// `GLOBAL_PREEMPT_SCHED.lock()` (on inline `SwitchToRing3Context` / `PreemptDecision::SwitchTo`
-/// cross-process switches), deferring any final `Arc<BsdProcess>` drop until after lock release.
 #[inline]
-pub(crate) fn set_cpu_active_proc_deferred(
+fn set_cpu_active_proc_deferred_inner(
     cpu_slot: usize,
     cr3_phys: u64,
+    tid: Option<u64>,
     proc: &Arc<BsdProcess>,
 ) {
     if cpu_slot >= MAX_SMP_CPUS || cr3_phys == 0 {
         return;
     }
+    let slot = &PER_CPU_ACTIVE_PROC[cpu_slot];
     if PER_CPU_ACTIVE_PID_CR3[cpu_slot].load(Ordering::Relaxed) == cr3_phys
-        && PER_CPU_ACTIVE_PID[cpu_slot].load(Ordering::Relaxed) == proc.pid
+        && slot.active_pid.load(Ordering::Relaxed) == proc.pid
+        && tid.is_none_or(|t| slot.active_tid.load(Ordering::Relaxed) == t)
     {
         return;
     }
     PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(0, Ordering::Release);
     PER_CPU_ACTIVE_PID[cpu_slot].store(proc.pid, Ordering::Release);
-    PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(cr3_phys, Ordering::Release);
     let prev = {
-        let mut g = PER_CPU_ACTIVE_PROC[cpu_slot].0.lock();
+        let mut g = slot.inner.write();
+        if let Some(t) = tid {
+            slot.active_tid.store(t, Ordering::Release);
+        }
+        slot.active_pid.store(proc.pid, Ordering::Release);
         if let Some((cur_cr3, ref cur_proc)) = *g {
             if cur_cr3 == cr3_phys && Arc::ptr_eq(cur_proc, proc) {
+                PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(cr3_phys, Ordering::Release);
                 return;
             }
         }
-        g.replace((cr3_phys, Arc::clone(proc)))
+        let replaced = g.replace((cr3_phys, Arc::clone(proc)));
+        PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(cr3_phys, Ordering::Release);
+        replaced
     };
     if let Some((_, old_proc)) = prev {
         if Arc::strong_count(&old_proc) > 1 {
             drop(old_proc);
         } else {
-            let displaced = PER_CPU_DEFERRED_PROC_DROP[cpu_slot].lock().replace(old_proc);
-            DEFERRED_PROC_DROP_MASK.fetch_or(1u64 << cpu_slot, Ordering::Release);
+            let drop_slot = &PER_CPU_DEFERRED_PROC_DROP[cpu_slot];
+            let displaced = {
+                let mut g = drop_slot.inner.write();
+                let d = g.replace(old_proc);
+                drop_slot.has_pending.store(true, Ordering::Release);
+                DEFERRED_PROC_DROP_MASK.fetch_or(1u64 << cpu_slot, Ordering::Release);
+                d
+            };
             drop(displaced);
         }
     }
+}
+
+#[inline]
+fn set_cpu_active_proc_inner(
+    cpu_slot: usize,
+    cr3_phys: u64,
+    tid: Option<u64>,
+    proc: &Arc<BsdProcess>,
+) {
+    if cpu_slot >= MAX_SMP_CPUS || cr3_phys == 0 {
+        return;
+    }
+    let slot = &PER_CPU_ACTIVE_PROC[cpu_slot];
+    PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(0, Ordering::Release);
+    PER_CPU_ACTIVE_PID[cpu_slot].store(proc.pid, Ordering::Release);
+    let prev = {
+        let mut g = slot.inner.write();
+        if let Some(t) = tid {
+            slot.active_tid.store(t, Ordering::Release);
+        }
+        slot.active_pid.store(proc.pid, Ordering::Release);
+        if let Some((cur_cr3, ref cur_proc)) = *g {
+            if cur_cr3 == cr3_phys && Arc::ptr_eq(cur_proc, proc) {
+                PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(cr3_phys, Ordering::Release);
+                return;
+            }
+        }
+        let replaced = g.replace((cr3_phys, Arc::clone(proc)));
+        PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(cr3_phys, Ordering::Release);
+        replaced
+    };
+    drop(prev);
 }
 
 /// Caches `(cr3_phys, proc)` on `cpu_slot` so `#PF` resolves without acquiring
 /// `GLOBAL_PREEMPT_SCHED`. MUST be called outside `GLOBAL_PREEMPT_SCHED.lock()`.
 #[inline]
 pub(crate) fn set_cpu_active_proc(cpu_slot: usize, cr3_phys: u64, proc: &Arc<BsdProcess>) {
-    if cpu_slot >= MAX_SMP_CPUS || cr3_phys == 0 {
-        return;
-    }
-    PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(0, Ordering::Release);
-    PER_CPU_ACTIVE_PID[cpu_slot].store(proc.pid, Ordering::Release);
-    PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(cr3_phys, Ordering::Release);
-    let prev = {
-        let mut g = PER_CPU_ACTIVE_PROC[cpu_slot].0.lock();
-        if let Some((cur_cr3, ref cur_proc)) = *g {
-            if cur_cr3 == cr3_phys && Arc::ptr_eq(cur_proc, proc) {
-                return;
-            }
-        }
-        g.replace((cr3_phys, Arc::clone(proc)))
-    };
-    drop(prev);
+    set_cpu_active_proc_inner(cpu_slot, cr3_phys, None, proc);
 }
 
 /// Clears the per-CPU `#PF` active process cache slot. MUST be called outside
@@ -168,11 +259,18 @@ pub(crate) fn clear_cpu_active_proc(cpu_slot: usize) {
     if cpu_slot >= MAX_SMP_CPUS {
         return;
     }
+    let slot = &PER_CPU_ACTIVE_PROC[cpu_slot];
     PER_CPU_ACTIVE_PID_CR3[cpu_slot].store(0, Ordering::Release);
     PER_CPU_ACTIVE_PID[cpu_slot].store(0, Ordering::Release);
     PER_CPU_ACTIVE_TID[cpu_slot].store(0, Ordering::Release);
     PER_CPU_ACTIVE_HAS_IO_DL[cpu_slot].store(false, Ordering::Release);
-    let prev = PER_CPU_ACTIVE_PROC[cpu_slot].0.lock().take();
+    let prev = {
+        let mut g = slot.inner.write();
+        let taken = g.take();
+        slot.active_tid.store(0, Ordering::Release);
+        slot.active_pid.store(0, Ordering::Release);
+        taken
+    };
     drop(prev);
 }
 
@@ -186,7 +284,7 @@ pub(crate) fn current_cpu_active_pid() -> u32 {
     }
     let slot = current_cpu_slot();
     if slot < MAX_SMP_CPUS && PER_CPU_ACTIVE_PID_CR3[slot].load(Ordering::Acquire) == cur_cr3 {
-        PER_CPU_ACTIVE_PID[slot].load(Ordering::Acquire)
+        PER_CPU_ACTIVE_PROC[slot].active_pid.load(Ordering::Acquire)
     } else {
         0
     }
@@ -218,7 +316,11 @@ pub(crate) fn lookup_cpu_active_proc_for_cr3(
     if cpu_slot >= MAX_SMP_CPUS || cr3_phys == 0 {
         return None;
     }
-    let g = PER_CPU_ACTIVE_PROC[cpu_slot].0.lock();
+    let slot = &PER_CPU_ACTIVE_PROC[cpu_slot];
+    if slot.active_pid.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let g = slot.inner.read();
     match g.as_ref() {
         Some((cached_cr3, proc)) if *cached_cr3 == cr3_phys => Some(Arc::clone(proc)),
         _ => None,

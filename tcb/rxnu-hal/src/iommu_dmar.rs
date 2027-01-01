@@ -2,7 +2,7 @@
 //! Intel VT-d Second-Level DMA translation domain (`VtdDomain`).
 
 use crate::mm::{alloc_frame, direct_map_limit, PhysFrame};
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqRwLock;
 use crate::HalError;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -155,7 +155,7 @@ pub struct VtdDomain {
     domain_id: u16,
     levels: usize, // 3 (39-bit, AW=1) or 4 (48-bit, AW=2)
     root_slpt_pa: u64,
-    pub(super) owned_frames: Arc<IrqSpinLock<Vec<PhysFrame>>>,
+    pub(super) owned_frames: Arc<IrqRwLock<Vec<PhysFrame>>>,
 }
 
 impl VtdDomain {
@@ -171,7 +171,7 @@ impl VtdDomain {
             domain_id,
             levels,
             root_slpt_pa: root_pa,
-            owned_frames: Arc::new(IrqSpinLock::new(owned)),
+            owned_frames: Arc::new(IrqRwLock::new(owned)),
         })
     }
 
@@ -205,7 +205,7 @@ impl VtdDomain {
         if (iova & 0xFFF) != 0 || (phys_addr & 0xFFF) != 0 || (!readable && !writable) {
             return Err(HalError::InvalidArgument);
         }
-        let mut owned = self.owned_frames.lock();
+        let mut owned = self.owned_frames.write();
         let mut table_pa = self.root_slpt_pa;
 
         let top_level = self.levels; // 4 or 3
