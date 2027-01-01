@@ -3,6 +3,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use super::{PfFirewall, PfFlowKey, PfStateEntry};
 use crate::consts::{AF_INET, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
@@ -11,17 +12,19 @@ use crate::pf_consts::*;
 
 impl PfFirewall {
     pub fn clear_states(&self) -> u64 {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
+        self.ioctl_ops.fetch_add(1, Ordering::Relaxed);
         g.ioctl_ops += 1;
         let killed = g.states.len() as u64;
         g.states.clear();
+        self.active_states_count.store(0, Ordering::Release);
         g.fcounters[FCNT_STATE_REMOVALS] += killed;
         killed
     }
 
     pub fn snapshot_states_wire(&self) -> Vec<u8> {
-        let mut g = self.inner.lock();
-        g.ioctl_ops += 1;
+        let g = self.inner.read();
+        self.ioctl_ops.fetch_add(1, Ordering::Relaxed);
         let mut out = Vec::with_capacity(g.states.len() * PF_STATE_WIRE_SIZE);
         for st in g.states.values() {
             out.extend_from_slice(&st.encode_wire());
@@ -31,8 +34,8 @@ impl PfFirewall {
 
     /// Encodes the exact 440-byte LP64 Darwin `struct pf_status` (`xnu/bsd/net/pfvar.h`).
     pub fn encode_pf_status(&self) -> [u8; PF_STATUS_SIZE] {
-        let mut g = self.inner.lock();
-        g.ioctl_ops += 1;
+        let g = self.inner.read();
+        self.ioctl_ops.fetch_add(1, Ordering::Relaxed);
         let mut b = [0u8; PF_STATUS_SIZE];
         for (i, &v) in g.counters.iter().enumerate() {
             let off = PF_STATUS_OFF_COUNTERS + i * 8;
@@ -45,10 +48,16 @@ impl PfFirewall {
         for af in 0..2 {
             for dir in 0..2 {
                 let boff = PF_STATUS_OFF_BCOUNTERS + (af * 2 + dir) * 8;
-                b[boff..boff + 8].copy_from_slice(&g.bcounters[af][dir].to_le_bytes());
+                let bytes_val = self.atomic_bcounters[af][dir].load(Ordering::Relaxed);
+                b[boff..boff + 8].copy_from_slice(&bytes_val.to_le_bytes());
                 for act in 0..3 {
                     let poff = PF_STATUS_OFF_PCOUNTERS + ((af * 2 + dir) * 3 + act) * 8;
-                    b[poff..poff + 8].copy_from_slice(&g.pcounters[af][dir][act].to_le_bytes());
+                    let pkt_val = if act < 2 {
+                        self.atomic_pcounters[af][dir][act].load(Ordering::Relaxed)
+                    } else {
+                        g.pcounters[af][dir][act]
+                    };
+                    b[poff..poff + 8].copy_from_slice(&pkt_val.to_le_bytes());
                 }
             }
         }
@@ -68,11 +77,15 @@ impl PfFirewall {
     }
 
     pub fn format_summary(&self) -> String {
-        let g = self.inner.lock();
-        let v4_pass = g.pcounters[0][0][0] + g.pcounters[0][1][0];
-        let v4_drop = g.pcounters[0][0][1] + g.pcounters[0][1][1];
-        let v6_pass = g.pcounters[1][0][0] + g.pcounters[1][1][0];
-        let v6_drop = g.pcounters[1][0][1] + g.pcounters[1][1][1];
+        let g = self.inner.read();
+        let v4_pass = self.atomic_pcounters[0][0][0].load(Ordering::Relaxed)
+            + self.atomic_pcounters[0][1][0].load(Ordering::Relaxed);
+        let v4_drop = self.atomic_pcounters[0][0][1].load(Ordering::Relaxed)
+            + self.atomic_pcounters[0][1][1].load(Ordering::Relaxed);
+        let v6_pass = self.atomic_pcounters[1][0][0].load(Ordering::Relaxed)
+            + self.atomic_pcounters[1][1][0].load(Ordering::Relaxed);
+        let v6_drop = self.atomic_pcounters[1][0][1].load(Ordering::Relaxed)
+            + self.atomic_pcounters[1][1][1].load(Ordering::Relaxed);
         format!(
             "running={} rules={} states={} matches={} state_searches={} state_inserts={} state_removals={} v4_pass={} v4_drop={} v6_pass={} v6_drop={} ioctl_ops={}",
             u8::from(g.running),
@@ -86,12 +99,13 @@ impl PfFirewall {
             v4_drop,
             v6_pass,
             v6_drop,
-            g.ioctl_ops,
+            self.ioctl_ops.load(Ordering::Relaxed),
         )
     }
 
     /// Evaluates an IPv4 packet (`AF_INET = 2`) against the PF state table and active ruleset.
     /// Returns `PF_PASS` (`0`) or `PF_DROP` (`1`).
+    /// When PF is disabled (`enabled_flag == false`), returns `PF_PASS` in 1 atomic load with 0 locks.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_ipv4(
         &self,
@@ -105,7 +119,7 @@ impl PfFirewall {
         pkt_bytes: usize,
         now_us: u64,
     ) -> u8 {
-        if !self.is_running() {
+        if !self.enabled_flag.load(Ordering::Acquire) {
             return PF_PASS;
         }
         let mut s16 = [0u8; 16];
@@ -117,6 +131,7 @@ impl PfFirewall {
 
     /// Evaluates an IPv6 packet (`AF_INET6 = 30`) against the PF state table and active ruleset.
     /// Returns `PF_PASS` (`0`) or `PF_DROP` (`1`).
+    /// When PF is disabled (`enabled_flag == false`), returns `PF_PASS` in 1 atomic load with 0 locks.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_ipv6(
         &self,
@@ -130,7 +145,7 @@ impl PfFirewall {
         pkt_bytes: usize,
         now_us: u64,
     ) -> u8 {
-        if !self.is_running() {
+        if !self.enabled_flag.load(Ordering::Acquire) {
             return PF_PASS;
         }
         self.evaluate_common(
@@ -152,13 +167,38 @@ impl PfFirewall {
         pkt_bytes: usize,
         now_us: u64,
     ) -> u8 {
-        let mut g = self.inner.lock();
-        if !g.running {
-            return PF_PASS;
-        }
         let af_idx = usize::from(af == AF_INET6);
         let dir_idx = usize::from(dir == PF_OUT);
         let bytes_u64 = pkt_bytes as u64;
+
+        // Fast stateless path: concurrent SMP reads under `IrqRwLock::read()`.
+        if !self.has_stateful_rules.load(Ordering::Acquire)
+            && self.active_states_count.load(Ordering::Acquire) == 0
+        {
+            let g = self.inner.read();
+            if !g.running {
+                return PF_PASS;
+            }
+            if g.states.is_empty() && !self.has_stateful_rules.load(Ordering::Acquire) {
+                let mut action = PF_PASS;
+                for rule in &g.active_rules {
+                    if rule.matches_packet(dir, ifname, af, proto, &src_addr, sport, &dst_addr, dport)
+                    {
+                        action = rule.action;
+                        if (rule.flags & PFRULE_QUICK) != 0 {
+                            break;
+                        }
+                    }
+                }
+                self.record_atomic_verdict(af_idx, dir_idx, action, bytes_u64);
+                return action;
+            }
+        }
+
+        let mut g = self.inner.write();
+        if !g.running {
+            return PF_PASS;
+        }
         g.bcounters[af_idx][dir_idx] += bytes_u64;
 
         // 1. State table lookup precedes ruleset evaluation (Darwin / OpenBSD `pf_test_state_*`).
@@ -169,6 +209,7 @@ impl PfFirewall {
             st.bytes += bytes_u64;
             st.last_seen_us = now_us;
             g.pcounters[af_idx][dir_idx][PF_PASS as usize] += 1;
+            self.record_atomic_verdict(af_idx, dir_idx, PF_PASS, bytes_u64);
             return PF_PASS;
         }
 
@@ -197,6 +238,7 @@ impl PfFirewall {
 
         if action == PF_DROP {
             g.pcounters[af_idx][dir_idx][PF_DROP as usize] += 1;
+            self.record_atomic_verdict(af_idx, dir_idx, PF_DROP, bytes_u64);
             return PF_DROP;
         }
 
@@ -221,7 +263,9 @@ impl PfFirewall {
                     last_seen_us: now_us,
                 },
             );
+            self.active_states_count.store(g.states.len(), Ordering::Release);
         }
+        self.record_atomic_verdict(af_idx, dir_idx, PF_PASS, bytes_u64);
         PF_PASS
     }
 }

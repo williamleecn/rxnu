@@ -11,7 +11,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard, IrqSpinLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use crate::errno::BsdResult;
 use crate::kqueue::{EV_ADD, EV_DELETE, EV_ENABLE, EV_ERROR, EV_ONESHOT, EV_UDATA_SPECIFIC, KqueueInstance};
@@ -42,12 +42,6 @@ impl ProcExtraKqueuesRwMap {
     #[inline]
     pub(in crate::vfs::proc_info_fd) fn write(&self) -> IrqRwWriteGuard<'_, BTreeMap<usize, ProcExtraKqueues>> {
         self.0.write()
-    }
-
-    /// Read-only compatibility shim for callers in `uptrs_dirty_p65.rs`.
-    #[inline]
-    pub(in crate::vfs::proc_info_fd) fn lock(&self) -> IrqRwReadGuard<'_, BTreeMap<usize, ProcExtraKqueues>> {
-        self.0.read()
     }
 }
 
@@ -81,31 +75,24 @@ pub(in crate::vfs::proc_info_fd) static PROC_EXTRA_KQUEUES_MAP: ProcExtraKqueues
     ProcExtraKqueuesRwMap::new();
 static NEXT_UPTR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const KQUEUE_UPTR_SHARDS: usize = 32;
+pub const KQUEUE_UPTR_SHARDS: usize = 32;
 type KqueueUptrShardMap = BTreeMap<usize, BTreeMap<(i16, u64, u64), (u64, u64)>>;
 
-static KQUEUE_UPTR_SHADOW_MAP: [IrqSpinLock<KqueueUptrShardMap>; KQUEUE_UPTR_SHARDS] = [
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
-];
+#[repr(align(64))]
+struct AlignedKqueueUptrShard(IrqRwLock<KqueueUptrShardMap>);
+
+impl AlignedKqueueUptrShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+static KQUEUE_UPTR_SHADOW_MAP: [AlignedKqueueUptrShard; KQUEUE_UPTR_SHARDS] =
+    [const { AlignedKqueueUptrShard::new() }; KQUEUE_UPTR_SHARDS];
 
 #[inline]
-fn kqueue_uptr_shard(kq_ptr: usize) -> &'static IrqSpinLock<KqueueUptrShardMap> {
-    &KQUEUE_UPTR_SHADOW_MAP[((kq_ptr >> 4) ^ (kq_ptr >> 13)) & (KQUEUE_UPTR_SHARDS - 1)]
+fn kqueue_uptr_shard(kq_ptr: usize) -> &'static IrqRwLock<KqueueUptrShardMap> {
+    &KQUEUE_UPTR_SHADOW_MAP[((kq_ptr >> 4) ^ (kq_ptr >> 13)) & (KQUEUE_UPTR_SHARDS - 1)].0
 }
 
 fn resolve_shadow_knote_key(
@@ -259,16 +246,56 @@ impl RamFs {
         }
     }
 
+    /// Returns the addresses of all `KQUEUE_UPTR_SHARDS` cache-aligned shadow-map shards.
+    pub fn kqueue_uptr_shard_addrs() -> [usize; KQUEUE_UPTR_SHARDS] {
+        let mut addrs = [0usize; KQUEUE_UPTR_SHARDS];
+        let mut i = 0;
+        while i < KQUEUE_UPTR_SHARDS {
+            addrs[i] = (&KQUEUE_UPTR_SHADOW_MAP[i] as *const AlignedKqueueUptrShard) as usize;
+            i += 1;
+        }
+        addrs
+    }
+
     /// Mirrors applied `(filter, ident, flags, udata)` changelist items and `(filter, ident, flags, udata, data)`
     /// delivered/error events for `kq` into the `PROC_PIDLISTUPTRS` shadow table.
-    pub(crate) fn record_kqueue_uptr_tuples(
+    pub fn record_kqueue_uptr_tuples(
         kq: &Arc<KqueueInstance>,
         changes: &[(i16, u64, u16, u64)],
         delivered: &[(i16, u64, u16, u64, i64)],
         is_workloop_id: bool,
     ) {
         let kq_ptr = Arc::as_ptr(kq) as usize;
-        let mut g = kqueue_uptr_shard(kq_ptr).lock();
+        let has_effective_change = changes.iter().any(|&(filter, ident, flags, udata)| {
+            let mutates = (flags & (EV_ADD | EV_DELETE)) != 0
+                || ((flags & EV_ENABLE) != 0 && udata != 0);
+            if !mutates {
+                return false;
+            }
+            !delivered.iter().any(|&(ef, eid, efl, eud, edata)| {
+                (efl & EV_ERROR) != 0
+                    && edata != 0
+                    && ef == filter
+                    && eid == ident
+                    && ((flags & EV_UDATA_SPECIFIC) == 0 || eud == udata)
+            })
+        });
+        let has_delivery_removal = delivered
+            .iter()
+            .any(|&(_, _, efl, _, _)| (efl & EV_ERROR) == 0 && (efl & (EV_ONESHOT | EV_DELETE)) != 0);
+
+        let shard = kqueue_uptr_shard(kq_ptr);
+        if !has_effective_change && !has_delivery_removal {
+            if !is_workloop_id && kq.is_empty() {
+                let present = shard.read().contains_key(&kq_ptr);
+                if present {
+                    shard.write().remove(&kq_ptr);
+                }
+            }
+            return;
+        }
+
+        let mut g = shard.write();
         let notes = g.entry(kq_ptr).or_default();
 
         for &(filter, ident, flags, udata) in changes {
@@ -364,11 +391,15 @@ impl RamFs {
 
         let mut seq_uptrs: Vec<(u64, u64)> = Vec::new();
         for (kq_ptr, is_empty) in live_kqs {
-            let mut sg = kqueue_uptr_shard(kq_ptr).lock();
+            let shard = kqueue_uptr_shard(kq_ptr);
             if is_empty {
-                sg.remove(&kq_ptr);
+                let present = shard.read().contains_key(&kq_ptr);
+                if present {
+                    shard.write().remove(&kq_ptr);
+                }
                 continue;
             }
+            let sg = shard.read();
             if let Some(notes) = sg.get(&kq_ptr) {
                 for &(seq, udata) in notes.values() {
                     if udata != 0 {

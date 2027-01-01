@@ -13,9 +13,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rxnu_hal::smp_tlb::current_cpu_slot;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::VmProt;
 
@@ -71,8 +71,9 @@ struct KdebugInner {
 }
 
 pub struct KdebugSubsystem {
-    enabled_fast: AtomicBool,
-    inner: IrqSpinLock<KdebugInner>,
+    enabled: AtomicBool,
+    sysctl_ops: AtomicU64,
+    inner: IrqRwLock<KdebugInner>,
 }
 
 impl Default for KdebugSubsystem {
@@ -84,8 +85,9 @@ impl Default for KdebugSubsystem {
 impl KdebugSubsystem {
     pub fn new() -> Self {
         Self {
-            enabled_fast: AtomicBool::new(false),
-            inner: IrqSpinLock::new(KdebugInner {
+            enabled: AtomicBool::new(false),
+            sysctl_ops: AtomicU64::new(0),
+            inner: IrqRwLock::new(KdebugInner {
                 enabled: false,
                 initialized: false,
                 nkdbufs: DEFAULT_NKDBUFS,
@@ -108,7 +110,24 @@ impl KdebugSubsystem {
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.enabled_fast.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Lock-free read-shared check whether `debugid` passes the active `typefilter` bitmap.
+    #[inline]
+    pub fn is_typefilter_allowed(&self, debugid: u32) -> bool {
+        let g = self.inner.read();
+        Self::csc_allowed(&g.typefilter, debugid)
+    }
+
+    #[inline]
+    pub fn events_recorded(&self) -> u64 {
+        self.inner.read().events_recorded
+    }
+
+    #[inline]
+    pub fn ring_len(&self) -> usize {
+        self.inner.read().ring.len()
     }
 
     #[inline]
@@ -156,12 +175,13 @@ impl KdebugSubsystem {
             debugid,
             cpuid: current_cpu_slot() as u32,
         };
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         Self::push_event_locked(&mut g, ev);
     }
 
     pub fn format_summary(&self) -> String {
-        let g = self.inner.lock();
+        let g = self.inner.read();
+        let sysctl_ops = self.sysctl_ops.load(Ordering::Acquire) + g.sysctl_ops;
         format!(
             "enabled={} nkdbufs={} queued={} recorded={} read={} dropped={} strings={} typefilter_maps={} sysctl_ops={}",
             u8::from(g.enabled),
@@ -172,7 +192,7 @@ impl KdebugSubsystem {
             g.events_dropped,
             g.strings_recorded,
             g.typefilter_maps,
-            g.sysctl_ops,
+            sysctl_ops,
         )
     }
 }
@@ -187,7 +207,7 @@ pub fn handle_sys_kdebug_typefilter(
         return Err(Errno::Einval);
     }
     let (cached_va, bitmap) = {
-        let g = proc.vfs.kdebug.inner.lock();
+        let g = proc.vfs.kdebug.inner.read();
         (
             g.mapped_typefilters.get(&proc.pid).copied(),
             g.typefilter.clone(),
@@ -211,7 +231,7 @@ pub fn handle_sys_kdebug_typefilter(
             .map_err(Errno::from_kern_return)?;
         let _ = vm.mprotect_region(va, KDBG_TYPEFILTER_BITMAP_SIZE, VmProt::RO);
         drop(vm);
-        let mut g = proc.vfs.kdebug.inner.lock();
+        let mut g = proc.vfs.kdebug.inner.write();
         g.mapped_typefilters.insert(proc.pid, va);
         g.typefilter_maps += 1;
         va
@@ -233,11 +253,14 @@ pub fn handle_sys_kdebug_trace_string(
     in_str_id: u64,
     str_uptr: u64,
 ) -> BsdResult<i64> {
+    if str_uptr == 0 && in_str_id == 0 {
+        return Err(Errno::Einval);
+    }
+    if !proc.vfs.kdebug.is_enabled() {
+        return Ok(0);
+    }
     if str_uptr == 0 {
-        if in_str_id == 0 {
-            return Err(Errno::Einval);
-        }
-        let mut g = proc.vfs.kdebug.inner.lock();
+        let mut g = proc.vfs.kdebug.inner.write();
         g.strings.remove(&in_str_id);
         return Ok(0);
     }
@@ -249,7 +272,7 @@ pub fn handle_sys_kdebug_trace_string(
         .map_err(Errno::from_kern_return)?;
     let now_ns = monotonic_ns();
     let cpu = current_cpu_slot() as u32;
-    let mut g = proc.vfs.kdebug.inner.lock();
+    let mut g = proc.vfs.kdebug.inner.write();
     let sid = if in_str_id != 0 {
         in_str_id
     } else {

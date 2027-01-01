@@ -21,13 +21,13 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::apic::online_cpu_count;
-use rxnu_hal::arch::current_cpu_slot;
+use rxnu_hal::smp_tlb::current_cpu_slot;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinGuard, IrqSpinLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
@@ -42,8 +42,9 @@ pub struct NvmeController {
     io_writes: AtomicU64,
     prp2_direct_cmds: AtomicU64,
     prp_list_cmds: AtomicU64,
+    io_queue_spillovers: AtomicU64,
     _admin: IrqSpinLock<NvmeAdminState>,
-    io_queues: Vec<IrqSpinLock<NvmeIoQueue>>,
+    io_queues: Vec<AlignedQueueSlot<NvmeIoQueue>>,
 }
 
 impl NvmeController {
@@ -82,10 +83,28 @@ impl NvmeController {
         )
     }
 
+    /// Returns total number of I/O commands that spilled over to a sibling queue pair.
+    pub fn io_queue_spillovers(&self) -> u64 {
+        self.io_queue_spillovers.load(Ordering::Acquire)
+    }
+
+    /// Returns per-queue `(submits, spillovers)` counters across all hardware I/O queue pairs.
+    pub fn io_queue_stats(&self) -> Vec<(u64, u64)> {
+        self.io_queues.iter().map(|q| q.stats()).collect()
+    }
+
+    /// Returns the compile-time alignment (bytes) of each per-queue-pair lock slot.
+    pub fn io_queue_lock_alignment(&self) -> usize {
+        core::mem::align_of::<AlignedQueueSlot<NvmeIoQueue>>()
+    }
+
     #[inline]
-    fn select_io_queue(&self) -> &IrqSpinLock<NvmeIoQueue> {
-        let qidx = current_cpu_slot() % self.io_queues.len();
-        &self.io_queues[qidx]
+    fn acquire_io_queue(&self) -> IrqSpinGuard<'_, NvmeIoQueue> {
+        let (_qidx, spilled, guard) = acquire_io_queue_slot(&self.io_queues, current_cpu_slot());
+        if spilled {
+            self.io_queue_spillovers.fetch_add(1, Ordering::Relaxed);
+        }
+        guard
     }
 }
 
@@ -103,7 +122,7 @@ impl BlockDevice for NvmeController {
             return Err(StorageError::OutOfBounds);
         }
 
-        let mut q = self.select_io_queue().lock();
+        let mut q = self.acquire_io_queue();
         let mut off = 0usize;
         while off < dst.len() {
             let chunk = (dst.len() - off).min(NVME_MAX_IO_BYTES);
@@ -149,7 +168,7 @@ impl BlockDevice for NvmeController {
             return Err(StorageError::OutOfBounds);
         }
 
-        let mut q = self.select_io_queue().lock();
+        let mut q = self.acquire_io_queue();
         let mut off = 0usize;
         while off < src.len() {
             let chunk = (src.len() - off).min(NVME_MAX_IO_BYTES);
@@ -188,7 +207,7 @@ impl BlockDevice for NvmeController {
     }
 
     fn flush(&self) -> Result<(), StorageError> {
-        let mut q = self.select_io_queue().lock();
+        let mut q = self.acquire_io_queue();
         q.submit_and_poll_io(NVM_OPC_FLUSH, 1, 0, 0, 0, 0, 0)
     }
 }

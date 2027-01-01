@@ -120,7 +120,7 @@ impl RamFs {
     ) -> u32 {
         let key = meta.proc_instance_key();
         let wl_weaks: Vec<(u64, Weak<KqueueInstance>)> = PROC_EXTRA_KQUEUES_MAP
-            .lock()
+            .read()
             .get(&key)
             .map(|ex| ex.workloops.iter().map(|(&id, w)| (id, w.clone())).collect())
             .unwrap_or_default();
@@ -138,7 +138,7 @@ impl RamFs {
     ) -> bool {
         let key = meta.proc_instance_key();
         PROC_EXTRA_KQUEUES_MAP
-            .lock()
+            .read()
             .get(&key)
             .and_then(|ex| ex.workq.as_ref())
             .and_then(|w| w.upgrade())

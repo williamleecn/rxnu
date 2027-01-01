@@ -29,11 +29,12 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 use rio_kit::{
     validate_method_inputs, IoRegistry, OwnedMethodArgs, RegistryEntry, RegistryIterator,
-    TaskCredentials, UserClientKObject,
+    TaskCredentials, UserClient, UserClientKObject,
 };
 use rxnu_hal::executor::KernelExecutor;
 use rxnu_mach::vm::MachTaskContext;
@@ -71,6 +72,7 @@ pub mod voucher_mig;
 pub mod zone_memory_mig;
 
 pub use consts::*;
+pub use dirhelper_xpc_mig::{is_dirhelper_mkdir_hook_registered, register_dirhelper_mkdir_hook};
 pub use exc_mig::mach_exc_ports_ops_count;
 pub use host_pset_mig::encode_live_per_cpu_load_words;
 pub use iosurface_connect_mig::{
@@ -84,14 +86,135 @@ mod wire_helpers;
 mod iokit_matching_async_p63;
 use wire_helpers::WireReader;
 
+/// Number of cache-aligned shards for MIG `2800` port/handle-keyed tables.
+pub const MIG_IOKIT_SHARDS: usize = 16;
+
+/// SplitMix64 finalizer used to distribute port/handle keys uniformly across 16 shards.
+#[inline]
+pub const fn mig_iokit_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Maps a 64-bit MIG handle/port key to one of [`MIG_IOKIT_SHARDS`] shards via SplitMix64.
+#[inline]
+pub const fn mig_iokit_shard_index(key: u64) -> usize {
+    (mig_iokit_splitmix64(key) as usize) & (MIG_IOKIT_SHARDS - 1)
+}
+
+/// Packs `(pid, port_name)` into a 64-bit key for sharded connection/iterator tables.
+#[inline]
+pub const fn mig_iokit_conn_key(pid: u32, port: PortName) -> u64 {
+    ((pid as u64) << 32) | (port.raw() as u64)
+}
+
+/// Packs `(pid, port_name, memory_type)` into a 64-bit key for sharded memory entry tracking.
+#[inline]
+pub const fn mig_iokit_mem_key(pid: u32, port: PortName, memory_type: u32) -> u64 {
+    let base = mig_iokit_conn_key(pid, port);
+    base ^ mig_iokit_splitmix64(memory_type as u64)
+}
+
+/// 64-byte cache-line-aligned `IrqRwLock` shard wrapper eliminating false sharing across cores.
+#[repr(align(64))]
+pub struct MigIokitShard<T>(pub(crate) IrqRwLock<T>);
+
+impl<T> MigIokitShard<T> {
+    pub const fn new(val: T) -> Self {
+        Self(IrqRwLock::new(val))
+    }
+
+    #[inline]
+    pub fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub fn write(&self) -> IrqRwWriteGuard<'_, T> {
+        self.0.write()
+    }
+
+    #[inline]
+    pub fn try_read(&self) -> Option<IrqRwReadGuard<'_, T>> {
+        self.0.try_read()
+    }
+
+    #[inline]
+    pub fn try_write(&self) -> Option<IrqRwWriteGuard<'_, T>> {
+        self.0.try_write()
+    }
+}
+
+/// `IrqRwLock` wrapper providing a backwards-compatible `.lock()` write-guard shim for sibling modules.
+pub struct CompatIrqRwLock<T>(IrqRwLock<T>);
+
+impl<T> CompatIrqRwLock<T> {
+    pub const fn new(val: T) -> Self {
+        Self(IrqRwLock::new(val))
+    }
+
+    #[inline]
+    pub fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub fn write(&self) -> IrqRwWriteGuard<'_, T> {
+        self.0.write()
+    }
+
+    #[inline]
+    pub fn lock(&self) -> IrqRwWriteGuard<'_, T> {
+        self.0.write()
+    }
+}
+
+/// Cached entry in the 16-shard MIG `2800` active user-client connection table.
+#[derive(Clone)]
+pub(crate) struct MigConnectionEntry {
+    pub(crate) port: Arc<IpcPort>,
+    pub(crate) client: Arc<dyn UserClient>,
+    pub(crate) service_entry: Option<Arc<RegistryEntry>>,
+}
+
+#[inline]
+fn new_sharded_map<V>() -> [MigIokitShard<BTreeMap<u64, V>>; MIG_IOKIT_SHARDS] {
+    [
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+        MigIokitShard::new(BTreeMap::new()),
+    ]
+}
+
 /// MIG `2800` (`iokit` KernelServer) binary message server.
 pub struct IokitMigServer {
     pub(crate) registry: Arc<IoRegistry>,
     pub(crate) executor: Arc<KernelExecutor>,
     pub(crate) bootstrap: Arc<BootstrapSpace>,
-    pub(crate) tasks_by_pid: IrqSpinLock<BTreeMap<u32, Weak<MachTaskContext>>>,
-    pub(crate) host_special_ports: IrqSpinLock<BTreeMap<i32, Arc<IpcPort>>>,
-    pub(crate) host_exception_ports: IrqSpinLock<Vec<(u32, Arc<IpcPort>, i32, i32)>>,
+    pub(crate) tasks_by_pid: CompatIrqRwLock<BTreeMap<u32, Weak<MachTaskContext>>>,
+    pub(crate) host_special_ports: CompatIrqRwLock<BTreeMap<i32, Arc<IpcPort>>>,
+    pub(crate) host_exception_ports: CompatIrqRwLock<Vec<(u32, Arc<IpcPort>, i32, i32)>>,
+    pub(crate) connections: [MigIokitShard<BTreeMap<u64, MigConnectionEntry>>; MIG_IOKIT_SHARDS],
+    pub(crate) active_connections: AtomicUsize,
+    pub(crate) iterators: [MigIokitShard<BTreeMap<u64, Arc<IpcPort>>>; MIG_IOKIT_SHARDS],
+    pub(crate) active_iterators: AtomicUsize,
+    pub(crate) memory_entries: [MigIokitShard<BTreeMap<u64, u64>>; MIG_IOKIT_SHARDS],
+    pub(crate) active_memory_entries: AtomicUsize,
 }
 
 impl IokitMigServer {
@@ -100,15 +223,150 @@ impl IokitMigServer {
             registry,
             executor,
             bootstrap: BootstrapSpace::new(),
-            tasks_by_pid: IrqSpinLock::new(BTreeMap::new()),
-            host_special_ports: IrqSpinLock::new(BTreeMap::new()),
-            host_exception_ports: IrqSpinLock::new(Vec::new()),
+            tasks_by_pid: CompatIrqRwLock::new(BTreeMap::new()),
+            host_special_ports: CompatIrqRwLock::new(BTreeMap::new()),
+            host_exception_ports: CompatIrqRwLock::new(Vec::new()),
+            connections: new_sharded_map(),
+            active_connections: AtomicUsize::new(0),
+            iterators: new_sharded_map(),
+            active_iterators: AtomicUsize::new(0),
+            memory_entries: new_sharded_map(),
+            active_memory_entries: AtomicUsize::new(0),
         })
     }
 
     #[inline]
     pub fn bootstrap_space(&self) -> &Arc<BootstrapSpace> {
         &self.bootstrap
+    }
+
+    #[inline]
+    pub fn active_connections_count(&self) -> usize {
+        self.active_connections.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn active_iterators_count(&self) -> usize {
+        self.active_iterators.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn active_memory_entries_count(&self) -> usize {
+        self.active_memory_entries.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn connection_shard_alignment() -> usize {
+        core::mem::align_of::<MigIokitShard<BTreeMap<u64, MigConnectionEntry>>>()
+    }
+
+    #[inline]
+    pub fn iterator_shard_alignment() -> usize {
+        core::mem::align_of::<MigIokitShard<BTreeMap<u64, Arc<IpcPort>>>>()
+    }
+
+    #[inline]
+    pub fn memory_entry_shard_alignment() -> usize {
+        core::mem::align_of::<MigIokitShard<BTreeMap<u64, u64>>>()
+    }
+
+    pub fn shard_counts_connections(&self) -> [usize; MIG_IOKIT_SHARDS] {
+        let mut counts = [0usize; MIG_IOKIT_SHARDS];
+        for (i, shard) in self.connections.iter().enumerate() {
+            counts[i] = shard.read().len();
+        }
+        counts
+    }
+
+    pub fn shard_counts_iterators(&self) -> [usize; MIG_IOKIT_SHARDS] {
+        let mut counts = [0usize; MIG_IOKIT_SHARDS];
+        for (i, shard) in self.iterators.iter().enumerate() {
+            counts[i] = shard.read().len();
+        }
+        counts
+    }
+
+    pub(crate) fn register_connection(
+        &self,
+        pid: u32,
+        port_name: PortName,
+        port: Arc<IpcPort>,
+        client: Arc<dyn UserClient>,
+        service_entry: Option<Arc<RegistryEntry>>,
+    ) {
+        let key = mig_iokit_conn_key(pid, port_name);
+        let idx = mig_iokit_shard_index(key);
+        let prev = self.connections[idx].write().insert(
+            key,
+            MigConnectionEntry {
+                port,
+                client,
+                service_entry,
+            },
+        );
+        if prev.is_none() {
+            self.active_connections.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn lookup_connection(
+        &self,
+        pid: u32,
+        port_name: PortName,
+    ) -> Option<MigConnectionEntry> {
+        let key = mig_iokit_conn_key(pid, port_name);
+        let idx = mig_iokit_shard_index(key);
+        let guard = self.connections[idx].read();
+        guard.get(&key).filter(|e| e.port.is_active()).cloned()
+    }
+
+    pub(crate) fn unregister_connection(&self, pid: u32, port_name: PortName) -> bool {
+        let key = mig_iokit_conn_key(pid, port_name);
+        let idx = mig_iokit_shard_index(key);
+        let removed = self.connections[idx].write().remove(&key).is_some();
+        if removed {
+            self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    pub(crate) fn register_iterator(&self, pid: u32, port_name: PortName, port: Arc<IpcPort>) {
+        let key = mig_iokit_conn_key(pid, port_name);
+        let idx = mig_iokit_shard_index(key);
+        let prev = self.iterators[idx].write().insert(key, port);
+        if prev.is_none() {
+            self.active_iterators.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_memory_entry(
+        &self,
+        pid: u32,
+        port_name: PortName,
+        memory_type: u32,
+        mapped_va: u64,
+    ) {
+        let key = mig_iokit_mem_key(pid, port_name, memory_type);
+        let idx = mig_iokit_shard_index(key);
+        let prev = self.memory_entries[idx].write().insert(key, mapped_va);
+        if prev.is_none() {
+            self.active_memory_entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn remove_memory_entry(
+        &self,
+        pid: u32,
+        port_name: PortName,
+        memory_type: u32,
+    ) -> Option<u64> {
+        let key = mig_iokit_mem_key(pid, port_name, memory_type);
+        let idx = mig_iokit_shard_index(key);
+        let removed = self.memory_entries[idx].write().remove(&key);
+        if removed.is_some() {
+            self.active_memory_entries.fetch_sub(1, Ordering::Relaxed);
+        }
+        removed
     }
 
     /// Processes a raw binary Mach MIG request packet sent by `task` and returns the raw binary MIG reply packet.
@@ -144,7 +402,9 @@ impl IokitMigServer {
                     .downcast_ref::<RegistryEntry>()
                     .ok_or(KernReturn::InvalidRight)?;
                 let iter = RegistryIterator::new(ent.children());
-                let name = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+                let iter_port = iter.into_iterator_port();
+                let name = task.ipc.lock().insert_send_right(Arc::clone(&iter_port))?;
+                self.register_iterator(task.pid, name, iter_port);
                 Ok(Self::encode_single_port_complex_reply(&req_hdr, name, None))
             })(),
             MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ITERATOR => (|| {
@@ -158,10 +418,16 @@ impl IokitMigServer {
                     .ok_or(KernReturn::InvalidRight)?;
                 let parents = ent.parent().into_iter().collect();
                 let iter = RegistryIterator::new(parents);
-                let name = task.ipc.lock().insert_send_right(iter.into_iterator_port())?;
+                let iter_port = iter.into_iterator_port();
+                let name = task.ipc.lock().insert_send_right(Arc::clone(&iter_port))?;
+                self.register_iterator(task.pid, name, iter_port);
                 Ok(Self::encode_single_port_complex_reply(&req_hdr, name, None))
             })(),
-            MIG_IOKIT_SERVICE_CLOSE => self.srv_2816_service_close(task, &req_hdr),
+            MIG_IOKIT_SERVICE_CLOSE => {
+                let res = self.srv_2816_service_close(task, &req_hdr);
+                self.unregister_connection(task.pid, req_hdr.msgh_remote_port);
+                res
+            }
             MIG_IOKIT_CONNECT_GET_SERVICE => self.srv_2817_connect_get_service(task, &req_hdr),
             MIG_IOKIT_CONNECT_ADD_CLIENT => self.srv_2820_connect_add_client(task, &req_hdr, body),
             MIG_IOKIT_CATALOG_MODULE_LOADED | MIG_IOKIT_CATALOG_RESET => {

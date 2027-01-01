@@ -176,6 +176,46 @@ impl WorkloopKqueueTable {
         prev
     }
 
+    /// Atomically resolves an existing workloop `KqueueInstance` or creates one under the
+    /// target shard's exclusive `IrqRwLock`, matching XNU `kqworkloop_get_or_create` and
+    /// preventing SMP check-then-insert TOCTOU races where a second thread could overwrite
+    /// a newly created workloop kqueue and orphan its `EVFILT_WORKLOOP` knotes.
+    pub fn resolve_or_create_kevent_id<F: FnOnce(&Arc<KqueueInstance>)>(
+        &self,
+        wl_id: u64,
+        must_exist: bool,
+        must_not_exist: bool,
+        on_created: F,
+    ) -> crate::errno::BsdResult<Arc<KqueueInstance>> {
+        if must_exist && must_not_exist {
+            return Err(crate::errno::Errno::Einval);
+        }
+        let idx = Self::shard_index(wl_id);
+        if !must_not_exist {
+            if let Some(existing) = self.shards[idx].0.read().get(&wl_id) {
+                return Ok(Arc::clone(existing));
+            }
+            if must_exist {
+                return Err(crate::errno::Errno::Enoent);
+            }
+        }
+        let mut w = self.shards[idx].0.write();
+        if let Some(existing) = w.get(&wl_id) {
+            if must_not_exist {
+                return Err(crate::errno::Errno::Eexist);
+            }
+            return Ok(Arc::clone(existing));
+        }
+        if must_exist {
+            return Err(crate::errno::Errno::Enoent);
+        }
+        let created = KqueueInstance::new();
+        on_created(&created);
+        w.insert(wl_id, Arc::clone(&created));
+        self.len.fetch_add(1, Ordering::AcqRel);
+        Ok(created)
+    }
+
     pub fn get_or_insert_with<F: FnOnce() -> Arc<KqueueInstance>>(
         &self,
         wl_id: u64,

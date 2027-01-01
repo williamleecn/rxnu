@@ -6,6 +6,7 @@
 use super::*;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
 
 const DIRHELPER_SERVICE_NAME: &str = "com.apple.bsd.dirhelper";
 const XPC_SERIALIZER_MAGIC: u32 = 0x4213_3742;
@@ -16,12 +17,28 @@ const XPC_MSGH_ID_SYNC_REPLY: i32 = 0x2000_0000;
 
 type DirhelperMkdirHookFn = fn(u32, &str);
 
-static DIRHELPER_MKDIR_HOOK: IrqSpinLock<Option<DirhelperMkdirHookFn>> = IrqSpinLock::new(None);
+static DIRHELPER_MKDIR_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static DIRHELPER_MKDIR_HOOK: IrqRwLock<Option<DirhelperMkdirHookFn>> = IrqRwLock::new(None);
+
+/// Returns whether a `dirhelper` mkdir hook is currently registered (lock-free fast path).
+#[inline]
+pub fn is_dirhelper_mkdir_hook_registered() -> bool {
+    DIRHELPER_MKDIR_HOOK_PRESENT.load(Ordering::Acquire)
+}
+
+#[inline]
+fn load_dirhelper_mkdir_hook() -> Option<DirhelperMkdirHookFn> {
+    if !DIRHELPER_MKDIR_HOOK_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    *DIRHELPER_MKDIR_HOOK.read()
+}
 
 /// Registers a VFS mkdir callback invoked on `com.apple.bsd.dirhelper` Tahoe MIG `47212..=47220`
 /// with `(caller_effective_uid, extracted_ascii_subdir_or_empty)` before replying `RetCode = 0`.
 pub fn register_dirhelper_mkdir_hook(hook: fn(u32, &str)) {
-    *DIRHELPER_MKDIR_HOOK.lock() = Some(hook);
+    *DIRHELPER_MKDIR_HOOK.write() = Some(hook);
+    DIRHELPER_MKDIR_HOOK_PRESENT.store(true, Ordering::Release);
 }
 
 fn is_valid_dirhelper_subdir_byte(b: u8) -> bool {
@@ -161,8 +178,7 @@ impl IokitMigServer {
             &[]
         };
         let subdir = extract_dirhelper_ascii_subdir(payload).unwrap_or("");
-        let hook_opt = *DIRHELPER_MKDIR_HOOK.lock();
-        if let Some(hook) = hook_opt {
+        if let Some(hook) = load_dirhelper_mkdir_hook() {
             hook(caller.effective_uid(), subdir);
         }
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))

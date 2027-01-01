@@ -16,10 +16,12 @@ pub(super) fn rotate_regular_file_cache_id(cache_id: &AtomicU64) {
     invalidate_global_page_cache_file(prev);
 }
 
+use fd_table_close_p65::FdSlotMap;
+
 pub struct FdTable {
     pub(super) vfs: Arc<RamFs>,
     pub(super) owner_pid: u32,
-    pub(super) table: BTreeMap<i32, FdEntry>,
+    pub(super) table: FdSlotMap,
 }
 
 impl FdTable {
@@ -73,7 +75,7 @@ impl FdTable {
     }
 
     pub fn new_with_stdio(vfs: Arc<RamFs>) -> Self {
-        let mut table = BTreeMap::new();
+        let mut table = FdSlotMap::new();
         table.insert(
             0,
             FdEntry::new(
@@ -112,47 +114,30 @@ impl FdTable {
     }
 
     pub fn clone_for_fork(&self) -> Self {
-        let table = self
-            .table
-            .iter()
-            .filter(|(_, e)| crate::guarded_fd::GuardedFdSubsystem::should_inherit_on_fork(e))
-            .map(|(&k, v)| {
+        let mut table = FdSlotMap::new();
+        for (&k, v) in self.table.iter() {
+            if crate::guarded_fd::GuardedFdSubsystem::should_inherit_on_fork(v) {
                 Self::record_entry_holder_pid(&v.file.entry, self.owner_pid);
-                (k, v.clone())
-            })
-            .collect();
+                table.insert(k, v.clone());
+            }
+        }
         Self { vfs: Arc::clone(&self.vfs), owner_pid: self.owner_pid, table }
     }
 
     /// Allocates the lowest unused file descriptor (`0..RLIMIT_NOFILE`) per POSIX.1 & XNU `fdalloc`.
-    /// Uses an `O(log N)` dense-table fast path and single-pass `BTreeMap::range` gap scan instead of
-    /// `O(N log N)` repeated `contains_key` probes while remaining 100% compatible with external callers.
+    /// Scans the 64-bit `occupied_bits` bitmap using `(!word).trailing_zeros()` so finding the
+    /// lowest free slot is `O(1)` per 64-FD block with zero tree traversals.
     pub(super) fn alloc_free_fd_from(&self, min_fd: i32) -> BsdResult<i32> {
         if min_fd < 0 {
             return Err(Errno::Einval);
         }
         let limit = self.vfs.rlimit_ledger.effective_nofile_limit(self.owner_pid);
-        let len = self.table.len();
-        if (min_fd as usize) >= limit || len >= limit {
+        if (min_fd as usize) >= limit || self.table.len() >= limit {
             self.vfs.rlimit_ledger.record_denial();
             return Err(Errno::Emfile);
         }
-        if min_fd == 0 && self.table.last_key_value().is_some_and(|(&last_k, _)| last_k == (len as i32) - 1) {
-            return Ok(len as i32);
-        }
-        let mut cand = min_fd;
-        for (&k, _) in self.table.range(min_fd..) {
-            if (cand as usize) >= limit {
-                self.vfs.rlimit_ledger.record_denial();
-                return Err(Errno::Emfile);
-            }
-            if k != cand {
-                return Ok(cand);
-            }
-            cand = cand.saturating_add(1);
-        }
-        if (cand as usize) < limit {
-            return Ok(cand);
+        if let Some(fd) = self.table.find_lowest_free_from(min_fd as usize, limit) {
+            return Ok(fd);
         }
         self.vfs.rlimit_ledger.record_denial();
         Err(Errno::Emfile)
@@ -237,17 +222,18 @@ impl FdTable {
         let vfs = Arc::clone(&self.vfs);
         let entry = self.table.get_mut(&fd).ok_or(Errno::Ebadf)?;
         vfs.guarded_fd.check_fcntl_setfd(pid, fd, entry, fd_flags)?;
-        entry.fd_flags = fd_flags & FD_CLOEXEC;
+        let new_flags = fd_flags & FD_CLOEXEC;
+        entry.fd_flags = new_flags;
+        self.table.set_cloexec_bit(fd, new_flags != 0);
         Ok(())
     }
 
     pub fn close_cloexec_on_exec(&mut self) {
-        self.table.retain(|_, entry| !entry.is_cloexec());
+        self.table.close_cloexec_not_in(None);
     }
 
     pub fn close_cloexec_not_in(&mut self, keep: &alloc::collections::BTreeSet<i32>) {
-        self.table
-            .retain(|fd, entry| keep.contains(fd) || !entry.is_cloexec());
+        self.table.close_cloexec_not_in(Some(keep));
     }
 
     pub fn open(&mut self, path: &str, flags: i32) -> BsdResult<i32> {

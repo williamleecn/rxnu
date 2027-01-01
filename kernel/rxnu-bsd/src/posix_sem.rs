@@ -21,15 +21,80 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
 use crate::posix_sem_consts::*;
 use crate::vfs::consts::{O_CREAT, O_EXCL};
 
 static NEXT_PSEM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub fn posix_sem_name_shard_index(sem_name: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in sem_name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as usize) & (POSIX_SEM_SHARDS - 1)
+}
+
+#[inline]
+pub fn posix_sem_pid_shard_index(pid: u32) -> usize {
+    let mut h = pid as u64;
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h as usize) & (POSIX_SEM_SHARDS - 1)
+}
+
+#[repr(align(64))]
+struct AlignedNamedSemShard(IrqRwLock<BTreeMap<String, Arc<PosixSemObject>>>);
+
+impl AlignedNamedSemShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+struct AlignedProcSemShard(IrqRwLock<BTreeMap<u32, ProcSemTable>>);
+
+impl AlignedProcSemShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+/// Returns the alignment (in bytes) of a single named semaphore shard (guaranteed `>= 64`).
+pub const fn posix_sem_named_shard_align() -> usize {
+    core::mem::align_of::<AlignedNamedSemShard>()
+}
+
+/// Returns the alignment (in bytes) of a single process semaphore table shard (guaranteed `>= 64`).
+pub const fn posix_sem_proc_shard_align() -> usize {
+    core::mem::align_of::<AlignedProcSemShard>()
+}
+
+macro_rules! sem_shard_array_16 {
+    ($ty:ident) => {
+        [
+            $ty::new(), $ty::new(), $ty::new(), $ty::new(),
+            $ty::new(), $ty::new(), $ty::new(), $ty::new(),
+            $ty::new(), $ty::new(), $ty::new(), $ty::new(),
+            $ty::new(), $ty::new(), $ty::new(), $ty::new(),
+        ]
+    };
+}
 
 pub struct PosixSemObject {
     kuid: u64,
@@ -141,8 +206,9 @@ impl ProcSemTable {
 }
 
 pub struct PosixSemSubsystem {
-    named: IrqSpinLock<BTreeMap<String, Arc<PosixSemObject>>>,
-    proc_tables: IrqSpinLock<BTreeMap<u32, ProcSemTable>>,
+    named: [AlignedNamedSemShard; POSIX_SEM_SHARDS],
+    proc_tables: [AlignedProcSemShard; POSIX_SEM_SHARDS],
+    active_named: AtomicUsize,
     sem_opens: AtomicU64,
     sem_closes: AtomicU64,
     sem_unlinks: AtomicU64,
@@ -189,8 +255,9 @@ pub fn normalize_posix_sem_name(raw: &str) -> BsdResult<String> {
 impl PosixSemSubsystem {
     pub fn new() -> Self {
         Self {
-            named: IrqSpinLock::new(BTreeMap::new()),
-            proc_tables: IrqSpinLock::new(BTreeMap::new()),
+            named: sem_shard_array_16!(AlignedNamedSemShard),
+            proc_tables: sem_shard_array_16!(AlignedProcSemShard),
+            active_named: AtomicUsize::new(0),
             sem_opens: AtomicU64::new(0),
             sem_closes: AtomicU64::new(0),
             sem_unlinks: AtomicU64::new(0),
@@ -202,6 +269,54 @@ impl PosixSemSubsystem {
             sem_reclaimed: AtomicU64::new(0),
             shm_opens: AtomicU64::new(0),
             shm_unlinks: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn named_shard(&self, key: &str) -> &IrqRwLock<BTreeMap<String, Arc<PosixSemObject>>> {
+        &self.named[posix_sem_name_shard_index(key)].0
+    }
+
+    #[inline]
+    fn proc_shard(&self, pid: u32) -> &IrqRwLock<BTreeMap<u32, ProcSemTable>> {
+        &self.proc_tables[posix_sem_pid_shard_index(pid)].0
+    }
+
+    pub fn named_shard_counts(&self) -> [usize; POSIX_SEM_SHARDS] {
+        let mut out = [0usize; POSIX_SEM_SHARDS];
+        for (i, s) in self.named.iter().enumerate() {
+            out[i] = s.0.read().len();
+        }
+        out
+    }
+
+    pub fn proc_shard_counts(&self) -> [usize; POSIX_SEM_SHARDS] {
+        let mut out = [0usize; POSIX_SEM_SHARDS];
+        for (i, s) in self.proc_tables.iter().enumerate() {
+            out[i] = s.0.read().len();
+        }
+        out
+    }
+
+    pub fn active_named_count(&self) -> usize {
+        self.active_named.load(Ordering::Acquire)
+    }
+
+    fn reserve_named_slot(&self) -> BsdResult<()> {
+        let mut cur = self.active_named.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_POSIX_SEMAPHORES {
+                return Err(Errno::Enospc);
+            }
+            match self.active_named.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -230,7 +345,7 @@ impl PosixSemSubsystem {
         }
 
         let sem = {
-            let mut g = self.named.lock();
+            let mut g = self.named_shard(&key).write();
             if let Some(existing) = g.get(&key).cloned() {
                 if want_creat && want_excl {
                     return Err(Errno::Eexist);
@@ -241,9 +356,7 @@ impl PosixSemSubsystem {
                 if !want_creat {
                     return Err(Errno::Enoent);
                 }
-                if g.len() >= MAX_POSIX_SEMAPHORES {
-                    return Err(Errno::Enospc);
-                }
+                self.reserve_named_slot()?;
                 let created = PosixSemObject::new(key.clone(), mode, pid, init_val);
                 g.insert(key, Arc::clone(&created));
                 created
@@ -251,7 +364,7 @@ impl PosixSemSubsystem {
         };
 
         self.sem_opens.fetch_add(1, Ordering::Relaxed);
-        let mut pt = self.proc_tables.lock();
+        let mut pt = self.proc_shard(pid).write();
         let h = pt.entry(pid).or_default().alloc_handle(sem);
         Ok(h)
     }
@@ -260,8 +373,8 @@ impl PosixSemSubsystem {
         if handle < PSEM_HANDLE_BASE {
             return Err(Errno::Ebadf);
         }
-        self.proc_tables
-            .lock()
+        self.proc_shard(pid)
+            .read()
             .get(&pid)
             .and_then(|t| t.handles.get(&handle).cloned())
             .ok_or(Errno::Ebadf)
@@ -280,7 +393,7 @@ impl PosixSemSubsystem {
             return Err(Errno::Ebadf);
         }
         let removed = {
-            let mut pt = self.proc_tables.lock();
+            let mut pt = self.proc_shard(pid).write();
             pt.get_mut(&pid).and_then(|t| t.handles.remove(&handle))
         };
         let Some(sem) = removed else {
@@ -294,9 +407,10 @@ impl PosixSemSubsystem {
     /// `#270 sem_unlink(const char *name)`
     pub fn sem_unlink(&self, raw_name: &str) -> BsdResult<()> {
         let key = normalize_posix_sem_name(raw_name)?;
-        let Some(removed) = self.named.lock().remove(&key) else {
+        let Some(removed) = self.named_shard(&key).write().remove(&key) else {
             return Err(Errno::Enoent);
         };
+        self.active_named.fetch_sub(1, Ordering::AcqRel);
         self.sem_unlinks.fetch_add(1, Ordering::Relaxed);
         removed.unlinked.store(true, Ordering::Release);
         if removed.open_handles.load(Ordering::Acquire) == 0 {
@@ -305,7 +419,7 @@ impl PosixSemSubsystem {
         Ok(())
     }
 
-    /// `#272 sem_trywait(sem_t *sem)`
+    /// `#272 sem_trywait(sem_t *sem)` — shared `.read()` lookup + lock-free atomic CAS acquire.
     pub fn sem_trywait(&self, pid: u32, handle: i32) -> BsdResult<()> {
         let sem = self.lookup_handle(pid, handle)?;
         self.sem_trywaits.fetch_add(1, Ordering::Relaxed);
@@ -330,8 +444,10 @@ impl PosixSemSubsystem {
 
     /// Clones open `sem_t *` handles across `fork()` per POSIX.1 (`sem_open` descriptors survive `fork`).
     pub fn clone_handles_for_fork(&self, parent_pid: u32, child_pid: u32) {
-        let mut pt = self.proc_tables.lock();
-        let cloned_opt = pt.get(&parent_pid).map(|src| {
+        if parent_pid == child_pid {
+            return;
+        }
+        let cloned_opt = self.proc_shard(parent_pid).read().get(&parent_pid).map(|src| {
             for sem in src.handles.values() {
                 sem.open_handles.fetch_add(1, Ordering::AcqRel);
             }
@@ -341,13 +457,13 @@ impl PosixSemSubsystem {
             }
         });
         if let Some(tbl) = cloned_opt {
-            pt.insert(child_pid, tbl);
+            self.proc_shard(child_pid).write().insert(child_pid, tbl);
         }
     }
 
     /// Closes all open `sem_t *` handles of `pid` on `execve()` or process termination (`FD_CLOEXEC`).
     pub fn close_all_for_pid(&self, pid: u32) {
-        let removed_opt = self.proc_tables.lock().remove(&pid);
+        let removed_opt = self.proc_shard(pid).write().remove(&pid);
         if let Some(tbl) = removed_opt {
             for (_, sem) in tbl.handles {
                 self.drop_one_handle_ref(&sem);
@@ -357,7 +473,7 @@ impl PosixSemSubsystem {
 
     /// Formats `sysctl kern.posix_sem_shm_summary` (`[1, 147]`).
     pub fn telemetry_summary(&self, active_shm_count: usize) -> String {
-        let active_sems = self.named.lock().len();
+        let active_sems = self.active_named.load(Ordering::Acquire);
         format!(
             "active_sems={} sem_opens={} sem_closes={} sem_unlinks={} sem_waits={} sem_trywaits={} sem_eagains={} sem_posts={} sem_prio_wakes={} sem_reclaimed={} active_shms={} shm_opens={} shm_unlinks={}",
             active_sems,

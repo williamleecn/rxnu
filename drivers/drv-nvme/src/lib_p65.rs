@@ -21,19 +21,32 @@ impl ServiceInstance for NvmeController {
 
 pub struct NvmeDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_ctrl: IrqSpinLock<Option<Arc<NvmeController>>>,
+    has_bound_ctrl: AtomicBool,
+    bound_ctrl: IrqRwLock<Option<Arc<NvmeController>>>,
 }
 
 impl NvmeDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_ctrl: IrqSpinLock::new(None),
+            has_bound_ctrl: AtomicBool::new(false),
+            bound_ctrl: IrqRwLock::new(None),
         })
     }
 
+    /// Lock-free check indicating whether an `NvmeController` has been bound.
+    #[inline]
+    pub fn has_controller(&self) -> bool {
+        self.has_bound_ctrl.load(Ordering::Acquire)
+    }
+
+    /// Lock-free fast-path when unbound; shared read lock when bound so concurrent
+    /// `UserClient` / `BlockDevice` callers never serialize on `bound_ctrl`.
     pub fn controller(&self) -> Option<Arc<NvmeController>> {
-        self.bound_ctrl.lock().clone()
+        if !self.has_bound_ctrl.load(Ordering::Acquire) {
+            return None;
+        }
+        self.bound_ctrl.read().clone()
     }
 }
 
@@ -310,7 +323,7 @@ impl Driver<PciBus> for NvmeDriver {
 
             let sq_db = 0x1000 + (2 * (qid as usize)) * db_stride;
             let cq_db = 0x1000 + (2 * (qid as usize) + 1) * db_stride;
-            io_queues.push(IrqSpinLock::new(NvmeIoQueue {
+            io_queues.push(AlignedQueueSlot::new(NvmeIoQueue {
                 bar0: Arc::clone(&bar0),
                 sq_db,
                 cq_db,
@@ -341,10 +354,12 @@ impl Driver<PciBus> for NvmeDriver {
             io_writes: AtomicU64::new(0),
             prp2_direct_cmds: AtomicU64::new(0),
             prp_list_cmds: AtomicU64::new(0),
+            io_queue_spillovers: AtomicU64::new(0),
             _admin: IrqSpinLock::new(admin),
             io_queues,
         });
-        *self.bound_ctrl.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
+        self.has_bound_ctrl.store(true, Ordering::Release);
         Ok(ctrl)
     }
 }

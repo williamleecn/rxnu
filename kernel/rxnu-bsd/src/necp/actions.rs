@@ -16,8 +16,8 @@ impl NecpSubsystem {
         } else {
             self.lookup_pid_fd(proc.pid, frame.arg0_rdi as i32).ok_or(Errno::Ebadf)?
         };
-        if !self.client_handles.lock().contains_key(&hid) {
-            return Err(if self.session_handles.lock().contains_key(&hid) {
+        if !self.client_shard(hid).handles.read().contains_key(&hid) {
+            return Err(if self.session_shard(hid).handles.read().contains_key(&hid) {
                 Errno::Einval
             } else {
                 Errno::Ebadf
@@ -44,7 +44,7 @@ impl NecpSubsystem {
                 let cached_result = self.evaluate_query(&query);
                 let client_id = self.mint_uuid(hid, proc.pid);
                 {
-                    let mut guards = self.client_handles.lock();
+                    let mut guards = self.client_shard(hid).handles.write();
                     let cfd = guards.get_mut(&hid).ok_or(Errno::Ebadf)?;
                     if cfd.clients.len() >= NECP_MAX_CLIENTS_PER_FD {
                         return Err(Errno::Enomem);
@@ -71,7 +71,7 @@ impl NecpSubsystem {
             }
             NECP_CLIENT_ACTION_REMOVE => {
                 let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
-                let removed = self.client_handles.lock().get_mut(&hid).ok_or(Errno::Ebadf)?.clients.remove(&cid).ok_or(Errno::Enoent)?;
+                let removed = self.client_shard(hid).handles.write().get_mut(&hid).ok_or(Errno::Ebadf)?.clients.remove(&cid).ok_or(Errno::Enoent)?;
                 self.subtract_flows(removed.flows.len() as u64);
                 Ok(0)
             }
@@ -80,16 +80,29 @@ impl NecpSubsystem {
                 if buf_uptr == 0 || buf_size == 0 {
                     return Err(Errno::Einval);
                 }
-                let raw = {
-                    let guards = self.client_handles.lock();
+                let (own_raw, is_observer) = {
+                    let guards = self.client_shard(hid).handles.read();
                     let cfd = guards.get(&hid).ok_or(Errno::Ebadf)?;
                     if let Some(c) = cfd.clients.get(&cid) {
-                        c.raw_parameters.clone()
-                    } else if (cfd.flags as i32 & NECP_OPEN_FLAG_OBSERVER) != 0 {
-                        guards.values().find_map(|f| f.clients.get(&cid).map(|c| c.raw_parameters.clone())).ok_or(Errno::Enoent)?
+                        (Some(c.raw_parameters.clone()), false)
                     } else {
-                        return Err(Errno::Enoent);
+                        (None, (cfd.flags as i32 & NECP_OPEN_FLAG_OBSERVER) != 0)
                     }
+                };
+                let raw = if let Some(r) = own_raw {
+                    r
+                } else if is_observer {
+                    let mut found = None;
+                    for shard in &self.client_shards {
+                        let guards = shard.handles.read();
+                        if let Some(r) = guards.values().find_map(|f| f.clients.get(&cid).map(|c| c.raw_parameters.clone())) {
+                            found = Some(r);
+                            break;
+                        }
+                    }
+                    found.ok_or(Errno::Enoent)?
+                } else {
+                    return Err(Errno::Enoent);
                 };
                 if buf_size < raw.len() {
                     return Err(Errno::Enomem);
@@ -123,7 +136,7 @@ impl NecpSubsystem {
                     )
                 } else {
                     let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
-                    let mut guards = self.client_handles.lock();
+                    let mut guards = self.client_shard(hid).handles.write();
                     let rec = guards
                         .get_mut(&hid)
                         .ok_or(Errno::Ebadf)?
@@ -162,14 +175,24 @@ impl NecpSubsystem {
                 if buf_uptr == 0 || buf_size < 4 {
                     return Err(Errno::Einval);
                 }
-                let uuids: Vec<[u8; NECP_UUID_BYTES]> = {
-                    let guards = self.client_handles.lock();
+                let (is_observer, own_uuids) = {
+                    let guards = self.client_shard(hid).handles.read();
                     let cfd = guards.get(&hid).ok_or(Errno::Ebadf)?;
                     if (cfd.flags as i32 & NECP_OPEN_FLAG_OBSERVER) != 0 {
-                        guards.values().flat_map(|f| f.clients.values().map(|c| c.client_id)).collect()
+                        (true, Vec::new())
                     } else {
-                        cfd.clients.values().map(|c| c.client_id).collect()
+                        (false, cfd.clients.values().map(|c| c.client_id).collect())
                     }
+                };
+                let uuids: Vec<[u8; NECP_UUID_BYTES]> = if is_observer {
+                    let mut all = Vec::new();
+                    for shard in &self.client_shards {
+                        let guards = shard.handles.read();
+                        all.extend(guards.values().flat_map(|f| f.clients.values().map(|c| c.client_id)));
+                    }
+                    all
+                } else {
+                    own_uuids
                 };
                 let count = uuids.len().min((buf_size - 4) / NECP_UUID_BYTES);
                 let mut out = Vec::with_capacity(4 + count * NECP_UUID_BYTES);
@@ -198,7 +221,7 @@ impl NecpSubsystem {
                 if buf_size < NECP_INTERFACE_INFO_BYTES {
                     return Err(Errno::Einval);
                 }
-                let ifindex = self.client_handles.lock().get(&hid).ok_or(Errno::Ebadf)?.clients.get(&cid).map(|c| c.cached_result.routed_ifindex).ok_or(Errno::Enoent)?;
+                let ifindex = self.client_shard(hid).handles.read().get(&hid).ok_or(Errno::Ebadf)?.clients.get(&cid).map(|c| c.cached_result.routed_ifindex).ok_or(Errno::Enoent)?;
                 let mtu = if ifindex == NECP_IFINDEX_LO0 { NECP_DEFAULT_MTU_LO0 } else { NECP_DEFAULT_MTU_ETHER };
                 let mut info = [0u8; NECP_INTERFACE_INFO_BYTES];
                 info[0..4].copy_from_slice(&ifindex.to_le_bytes());
@@ -216,7 +239,7 @@ impl NecpSubsystem {
                     return Err(Errno::Einval);
                 }
                 let stats = {
-                    let guards = self.client_handles.lock();
+                    let guards = self.client_shard(hid).handles.read();
                     let c = guards.get(&hid).ok_or(Errno::Ebadf)?.clients.get(&cid).ok_or(Errno::Enoent)?;
                     let mut buf = [0u8; NECP_ROUTE_STATS_BYTES];
                     buf[0..8].copy_from_slice(&c.rx_packets.to_le_bytes());
@@ -231,7 +254,7 @@ impl NecpSubsystem {
             NECP_CLIENT_ACTION_SET_STATISTICS => Ok(0),
             NECP_CLIENT_ACTION_UPDATE_CACHE => {
                 let queries: Vec<([u8; NECP_UUID_BYTES], NecpMatchQuery)> = {
-                    let guards = self.client_handles.lock();
+                    let guards = self.client_shard(hid).handles.read();
                     let cfd = guards.get(&hid).ok_or(Errno::Ebadf)?;
                     if cid_uptr != 0 && cid_len == NECP_UUID_BYTES {
                         let cid = Self::read_uuid(proc, cid_uptr, cid_len)?;
@@ -245,7 +268,7 @@ impl NecpSubsystem {
                 };
                 let refreshed: Vec<_> = queries.into_iter().map(|(cid, q)| (cid, self.evaluate_query(&q))).collect();
                 if !refreshed.is_empty() {
-                    if let Some(cfd) = self.client_handles.lock().get_mut(&hid) {
+                    if let Some(cfd) = self.client_shard(hid).handles.write().get_mut(&hid) {
                         for (cid, agg) in refreshed {
                             if let Some(c) = cfd.clients.get_mut(&cid) {
                                 c.cached_result = agg;
@@ -269,19 +292,14 @@ impl NecpSubsystem {
                 let flow_id = self.mint_uuid(hid, proc.pid);
                 if buf_uptr != 0 {
                     if buf_size >= NECP_ADD_FLOW_HEADER_BYTES {
-                        // XNU `struct necp_client_add_flow`:
-                        //   [0..16]  agent_uuid (input, preserved)
-                        //   [16..32] registration_id (output, minted unique UUID)
-                        //   [32..34] flags, [34..36] stats_request_count (preserved)
                         let _ = Self::read_user(proc, buf_uptr, NECP_ADD_FLOW_HEADER_BYTES)?;
                         Self::write_user(proc, buf_uptr + NECP_ADD_FLOW_REG_ID_OFFSET as u64, &flow_id)?;
                     } else {
-                        // Legacy 16-byte direct UUID output buffer.
                         Self::write_user(proc, buf_uptr, &flow_id)?;
                     }
                 }
                 {
-                    let mut guards = self.client_handles.lock();
+                    let mut guards = self.client_shard(hid).handles.write();
                     let c = guards.get_mut(&hid).ok_or(Errno::Ebadf)?.clients.get_mut(&cid).ok_or(Errno::Enoent)?;
                     if c.flows.len() >= NECP_MAX_FLOWS_PER_CLIENT {
                         return Err(Errno::Enomem);
@@ -296,12 +314,10 @@ impl NecpSubsystem {
                 Ok(0)
             }
             NECP_CLIENT_ACTION_REMOVE_FLOW => {
-                // XNU `necp_client_remove_flow`: `client_id` carries `flow_id` (`registration_id`),
-                // and optional `buffer` carries `struct ifnet_stats_per_flow` (NOT a second flow UUID).
                 let id = Self::read_uuid(proc, cid_uptr, cid_len)?;
                 let mut removed_one = false;
                 {
-                    let mut guards = self.client_handles.lock();
+                    let mut guards = self.client_shard(hid).handles.write();
                     let cfd = guards.get_mut(&hid).ok_or(Errno::Ebadf)?;
                     for c in cfd.clients.values_mut() {
                         if c.flows.remove(&id) {

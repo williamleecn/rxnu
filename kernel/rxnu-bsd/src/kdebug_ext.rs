@@ -32,20 +32,20 @@ pub fn handle_kern_kdebug_sysctl(
 
     match op {
         KERN_KDEFLAGS => {
-            let mut g = kd.inner.lock();
-            g.sysctl_ops += 1;
+            let mut g = kd.inner.write();
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             g.flags |= val as u32;
             Ok(0)
         }
         KERN_KDDFLAGS => {
-            let mut g = kd.inner.lock();
-            g.sysctl_ops += 1;
+            let mut g = kd.inner.write();
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             g.flags &= !(val as u32);
             Ok(0)
         }
         KERN_KDSETBUF => {
-            let mut g = kd.inner.lock();
-            g.sysctl_ops += 1;
+            let mut g = kd.inner.write();
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             if val <= 0 {
                 return Err(Errno::Einval);
             }
@@ -53,8 +53,8 @@ pub fn handle_kern_kdebug_sysctl(
             Ok(0)
         }
         KERN_KDSETUP => {
-            let mut g = kd.inner.lock();
-            g.sysctl_ops += 1;
+            let mut g = kd.inner.write();
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             g.ring.clear();
             g.initialized = true;
             g.owning_pid = proc.pid as i32;
@@ -62,10 +62,10 @@ pub fn handle_kern_kdebug_sysctl(
             Ok(0)
         }
         KERN_KDREMOVE => {
-            let mut g = kd.inner.lock();
-            g.sysctl_ops += 1;
+            let mut g = kd.inner.write();
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             g.enabled = false;
-            kd.enabled_fast.store(false, Ordering::Release);
+            kd.enabled.store(false, Ordering::Release);
             g.initialized = false;
             g.owning_pid = -1;
             g.flags = 0;
@@ -74,8 +74,8 @@ pub fn handle_kern_kdebug_sysctl(
             Ok(0)
         }
         KERN_KDENABLE => {
-            let mut g = kd.inner.lock();
-            g.sysctl_ops += 1;
+            let mut g = kd.inner.write();
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             let on = val != 0;
             if on && !g.initialized {
                 g.initialized = true;
@@ -83,13 +83,13 @@ pub fn handle_kern_kdebug_sysctl(
                 g.flags |= KDBG_INIT;
             }
             g.enabled = on;
-            kd.enabled_fast.store(on, Ordering::Release);
+            kd.enabled.store(on, Ordering::Release);
             Ok(0)
         }
         KERN_KDGETBUF => {
             let (nkdbufs, nolog, flags, owning_pid) = {
-                let mut g = kd.inner.lock();
-                g.sysctl_ops += 1;
+                kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
+                let g = kd.inner.read();
                 (
                     g.nkdbufs as i32,
                     i32::from(!g.enabled),
@@ -121,9 +121,8 @@ pub fn handle_kern_kdebug_sysctl(
             };
             if oldp == 0 {
                 let queued_bytes = {
-                    let mut g = kd.inner.lock();
-                    g.sysctl_ops += 1;
-                    g.ring.len() * KD_BUF_SIZE
+                    kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
+                    kd.inner.read().ring.len() * KD_BUF_SIZE
                 };
                 proc.task
                     .vm
@@ -136,8 +135,8 @@ pub fn handle_kern_kdebug_sysctl(
             let mut out = Vec::new();
             let mut count = 0usize;
             {
-                let mut g = kd.inner.lock();
-                g.sysctl_ops += 1;
+                let mut g = kd.inner.write();
+                kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
                 while count < max_events {
                     let Some(ev) = g.ring.pop_front() else {
                         break;
@@ -158,10 +157,7 @@ pub fn handle_kern_kdebug_sysctl(
             Ok(0)
         }
         KERN_KDTHRMAP | KERN_KDREADCURTHRMAP => {
-            {
-                let mut g = kd.inner.lock();
-                g.sysctl_ops += 1;
-            }
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             let procs: Vec<(u32, String)> = proc
                 .vfs
                 .proc_signals
@@ -208,8 +204,8 @@ pub fn handle_kern_kdebug_sysctl(
                 .read_user_bytes(src_va, KDBG_TYPEFILTER_BITMAP_SIZE)
                 .map_err(Errno::from_kern_return)?;
             let mapped_va = {
-                let mut g = kd.inner.lock();
-                g.sysctl_ops += 1;
+                let mut g = kd.inner.write();
+                kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
                 g.typefilter.copy_from_slice(&bmp);
                 g.flags |= KDBG_TYPEFILTER_CHECK;
                 g.mapped_typefilters.get(&proc.pid).copied()
@@ -223,10 +219,7 @@ pub fn handle_kern_kdebug_sysctl(
             Ok(0)
         }
         KERN_KDCPUMAP | KERN_KDCPUMAP_EXT => {
-            {
-                let mut g = kd.inner.lock();
-                g.sysctl_ops += 1;
-            }
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             let ncpus = online_cpu_count().max(1);
             let mut blob =
                 Vec::with_capacity(KD_CPUMAP_HEADER_SIZE + (ncpus as usize) * KD_CPUMAP_EXT_SIZE);
@@ -244,8 +237,7 @@ pub fn handle_kern_kdebug_sysctl(
         }
         KERN_KDSETREG | KERN_KDGETREG | KERN_KDPIDTR | KERN_KDPIDEX | KERN_KDSET_EDM
         | KERN_KDGET_EDM => {
-            let mut g = kd.inner.lock();
-            g.sysctl_ops += 1;
+            kd.sysctl_ops.fetch_add(1, Ordering::Relaxed);
             Ok(0)
         }
         _ => Err(Errno::Einval),

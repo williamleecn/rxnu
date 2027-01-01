@@ -9,7 +9,7 @@ use crate::ipc_tty::{
     DarwinTermios, TIOCCBRK, TIOCDRAIN, TIOCFLUSH, TIOCGETA, TIOCGETD, TIOCGPGRP, TIOCGWINSZ,
     TIOCNOTTY, TIOCPKT, TIOCSBRK, TIOCSETA, TIOCSETAF, TIOCSETAW, TIOCSETD, TIOCSPGRP, TIOCSWINSZ,
 };
-use crate::kqueue::{Kevent64Wire, KeventQosWire, KeventWire, KqueueInstance};
+use crate::kqueue::{Kevent64Wire, KeventQosWire, KeventWire};
 use crate::proc::{BsdProcess, PthreadRegistration};
 use crate::signal::{SigActionEntry, UContextWire};
 use crate::vfs::{pump_hw_network_io, resolve_cwd_path, VfsEntry, VfsStatInfo};

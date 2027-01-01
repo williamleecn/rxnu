@@ -51,6 +51,9 @@ pub const EVENTLINK_ERR_TIMED_OUT: u8 = 49;
 /// Maximum concurrent active Mach Eventlink pairs tracked across the kernel.
 pub const EVENTLINK_MAX_PAIRS: usize = 256;
 
+/// Number of 64-byte cache-line-aligned `IrqRwLock` shards backing `MachEventlinkSubsystem`.
+pub const EVENTLINK_SHARDS: usize = 16;
+
 /// `/dev/eventlink` Darwin `ioctl` commands (`'E' = 0x45`).
 ///
 /// - `EVENTLINK_IOC_CREATE_PAIR`: `_IOWR('E', 0x11, EventlinkCreateWire)` (`12` bytes)

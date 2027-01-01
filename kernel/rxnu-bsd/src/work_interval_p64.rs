@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Stage M67 (`v12.2.0` / `M320`) — `WorkIntervalEntry` & `WorkloopCtlRecord` Records and
-//! `#499 work_interval_ctl` (`NOTIFY`, `JOIN`, `GET_FLAGS`, `SET_NAME`, `SET_WORKLOAD_ID`) Handlers.
+//! Stage M67 (`v12.2.0` / `M320`) / Wave 8 — `WorkIntervalEntry` & `WorkloopCtlRecord` Records
+//! and sharded `#499 work_interval_ctl` (`NOTIFY`, `JOIN`, `GET_FLAGS`, `SET_NAME`,
+//! `SET_WORKLOAD_ID`, `START`, `UPDATE`, `FINISH`) Handlers.
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -68,7 +69,7 @@ impl WorkIntervalSubsystem {
         let next_start = u64::from_le_bytes(raw[24..32].try_into().unwrap());
 
         let (missed, joined_tids) = {
-            let mut g = self.intervals.lock();
+            let mut g = self.interval_shard(wi_id_arg).write();
             let ent = g.get_mut(&wi_id_arg).ok_or(Errno::Einval)?;
             if ent.creator_pid != proc.pid {
                 return Err(Errno::Eperm);
@@ -128,7 +129,7 @@ impl WorkIntervalSubsystem {
             .and_then(|p| self.resolve_port_to_wi_id(proc, p))
             .unwrap_or(port_or_id);
         let cflags = {
-            let mut g = self.intervals.lock();
+            let mut g = self.interval_shard(resolved_wi).write();
             let ent = g.get_mut(&resolved_wi).ok_or(Errno::Enoent)?;
             if (ent.create_flags & WORK_INTERVAL_FLAG_JOINABLE) == 0 {
                 return Err(Errno::Einval);
@@ -156,8 +157,8 @@ impl WorkIntervalSubsystem {
             .resolve_port_to_wi_id(proc, port)
             .ok_or(Errno::Einval)?;
         let cflags = self
-            .intervals
-            .lock()
+            .interval_shard(wi_id)
+            .read()
             .get(&wi_id)
             .map(|e| e.create_flags)
             .ok_or(Errno::Einval)?;
@@ -184,7 +185,7 @@ impl WorkIntervalSubsystem {
             .lock()
             .read_user_cstring(arg_va, WORK_INTERVAL_NAME_MAX)
             .map_err(Errno::from_kern_return)?;
-        let mut g = self.intervals.lock();
+        let mut g = self.interval_shard(wi_id_arg).write();
         let ent = g.get_mut(&wi_id_arg).ok_or(Errno::Einval)?;
         ent.name = name;
         Ok(0)
@@ -217,7 +218,7 @@ impl WorkIntervalSubsystem {
             String::new()
         };
         let cflags = {
-            let mut g = self.intervals.lock();
+            let mut g = self.interval_shard(wi_id_arg).write();
             let ent = g.get_mut(&wi_id_arg).ok_or(Errno::Einval)?;
             ent.workload_id = wlid;
             ent.create_flags
@@ -248,7 +249,7 @@ impl WorkIntervalSubsystem {
             return Err(Errno::Einval);
         }
         {
-            let g = self.intervals.lock();
+            let g = self.interval_shard(wi_id_arg).read();
             let ent = g.get(&wi_id_arg).ok_or(Errno::Einval)?;
             if ent.creator_pid != proc.pid && !ent.joined_tids.contains(&caller_tid) {
                 return Err(Errno::Eperm);
@@ -275,7 +276,7 @@ impl WorkIntervalSubsystem {
         if arg_va == 0 || arg_len < WORK_INTERVAL_INSTANCE_DATA_SIZE {
             return Err(Errno::Einval);
         }
-        let g = self.intervals.lock();
+        let g = self.interval_shard(wi_id_arg).read();
         let ent = g.get(&wi_id_arg).ok_or(Errno::Einval)?;
         if ent.creator_pid != proc.pid && !ent.joined_tids.contains(&caller_tid) {
             return Err(Errno::Eperm);
@@ -304,7 +305,7 @@ impl WorkIntervalSubsystem {
         let finish = u64::from_le_bytes(raw[24..32].try_into().unwrap());
         let deadline = u64::from_le_bytes(raw[32..40].try_into().unwrap());
         let missed = {
-            let mut g = self.intervals.lock();
+            let mut g = self.interval_shard(wi_id_arg).write();
             let ent = g.get_mut(&wi_id_arg).ok_or(Errno::Einval)?;
             if ent.creator_pid != proc.pid && !ent.joined_tids.contains(&caller_tid) {
                 return Err(Errno::Eperm);

@@ -3,11 +3,11 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
 use rxnu_hal::smp_tlb::service_local_tlb_shootdown_poll;
-use rxnu_hal::sync::Revocable;
+use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_storage::StorageError;
 
@@ -265,4 +265,78 @@ impl NvmeAdminState {
         }
         Err(KernReturn::Failure)
     }
+}
+
+/// 64-byte cache-line-aligned per-queue lock slot preventing false sharing between
+/// adjacent NVMe hardware I/O Submission/Completion Queue pairs.
+#[repr(align(64))]
+pub struct AlignedQueueSlot<T> {
+    lock: IrqSpinLock<T>,
+    submits: AtomicU64,
+    spillovers: AtomicU64,
+}
+
+impl<T> AlignedQueueSlot<T> {
+    pub fn new(inner: T) -> Self {
+        Self {
+            lock: IrqSpinLock::new(inner),
+            submits: AtomicU64::new(0),
+            spillovers: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
+        self.lock.try_lock()
+    }
+
+    #[inline]
+    pub fn lock(&self) -> IrqSpinGuard<'_, T> {
+        self.lock.lock()
+    }
+
+    #[inline]
+    pub fn record_submit(&self, is_spillover: bool) {
+        self.submits.fetch_add(1, Ordering::Relaxed);
+        if is_spillover {
+            self.spillovers.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.submits.load(Ordering::Acquire),
+            self.spillovers.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Selects the per-CPU primary I/O queue slot and probes sibling slots via `try_lock`
+/// when contended before blocking on the primary slot.
+///
+/// Returns `(selected_queue_index, is_spillover, guard)`.
+#[inline]
+pub fn acquire_io_queue_slot<T>(
+    queues: &[AlignedQueueSlot<T>],
+    preferred_cpu: usize,
+) -> (usize, bool, IrqSpinGuard<'_, T>) {
+    let n = queues.len();
+    debug_assert!(n > 0);
+    let primary = preferred_cpu % n;
+    if let Some(guard) = queues[primary].try_lock() {
+        queues[primary].record_submit(false);
+        return (primary, false, guard);
+    }
+    if n > 1 {
+        for off in 1..n {
+            let idx = (primary + off) % n;
+            if let Some(guard) = queues[idx].try_lock() {
+                queues[idx].record_submit(true);
+                return (idx, true, guard);
+            }
+        }
+    }
+    let guard = queues[primary].lock();
+    queues[primary].record_submit(false);
+    (primary, false, guard)
 }

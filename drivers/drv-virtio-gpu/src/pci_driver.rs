@@ -12,11 +12,12 @@ use bus_pcie::{
     PciBus, PciDevice, PciMatchRule, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG,
 };
+use core::sync::atomic::{AtomicBool, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::mm::{alloc_frame, PAGE_SIZE};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::edid::{
@@ -35,19 +36,24 @@ use crate::{
 
 pub struct VirtioGpuDriver {
     vtd: Arc<IntelVtdEngine>,
-    bound_gpu: IrqSpinLock<Option<Arc<VirtioGpuController>>>,
+    has_bound_gpu: AtomicBool,
+    bound_gpu: IrqRwLock<Option<Arc<VirtioGpuController>>>,
 }
 
 impl VirtioGpuDriver {
     pub fn new(vtd: Arc<IntelVtdEngine>) -> Arc<Self> {
         Arc::new(Self {
             vtd,
-            bound_gpu: IrqSpinLock::new(None),
+            has_bound_gpu: AtomicBool::new(false),
+            bound_gpu: IrqRwLock::new(None),
         })
     }
 
     pub fn controller(&self) -> Option<Arc<VirtioGpuController>> {
-        self.bound_gpu.lock().clone()
+        if !self.has_bound_gpu.load(Ordering::Acquire) {
+            return None;
+        }
+        self.bound_gpu.read().clone()
     }
 }
 
@@ -371,7 +377,8 @@ impl Driver<PciBus> for VirtioGpuDriver {
         pci_driver_p65::probe_display_and_edid(&mut hw_state, edid_negotiated);
 
         let ctrl = VirtioGpuController::from_probed(dev.bdf, num_scanouts, hw_state);
-        *self.bound_gpu.lock() = Some(Arc::clone(&ctrl));
+        *self.bound_gpu.write() = Some(Arc::clone(&ctrl));
+        self.has_bound_gpu.store(true, Ordering::Release);
         Ok(ctrl)
     }
 }

@@ -17,3 +17,6 @@ pub const PSEM_HANDLE_BASE: i32 = 0x4000;
 /// Distinct upper tag bit for `SchedProcState::BlockedSemaphore { sem_kuid }` so POSIX named
 /// semaphore wakeups never collide with Mach `semaphore_create` KUIDs.
 pub const PSEM_KUID_TAG: u64 = 1u64 << 61;
+
+/// Number of 64B cache-line-aligned `IrqRwLock` shards backing `PosixSemSubsystem`.
+pub const POSIX_SEM_SHARDS: usize = 16;

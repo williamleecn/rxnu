@@ -91,6 +91,183 @@ impl GuardedFdSubsystem {
 
         entry.guard_id = new_guard;
         entry.guard_flags = new_flags;
+        if new_guard != 0 {
+            self.upsert_guard_entry(pid, fd, new_guard, new_flags);
+        } else if self.active_guards.load(Ordering::Acquire) != 0 {
+            let _ = self.remove_guard(pid, fd);
+        }
+        self.guard_changes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn active_guard_count(&self) -> usize {
+        self.active_guards.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn shard_for(&self, pid: u32, fd: i32) -> &GuardedFdShard {
+        &self.shards[guarded_fd_shard_index(pid, fd)]
+    }
+
+    fn upsert_guard_entry(&self, pid: u32, fd: i32, guard_id: u64, guard_flags: u32) {
+        let mut m = self.shard_for(pid, fd).map.write();
+        let prev = m.insert(
+            (pid, fd),
+            FdGuardEntry {
+                guard_id,
+                guard_flags,
+            },
+        );
+        if prev.is_none() {
+            self.active_guards.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Registers a `(pid, fd)` guard in its SplitMix64-selected 64B-aligned `IrqRwLock` shard.
+    pub fn register_guard(
+        &self,
+        pid: u32,
+        fd: i32,
+        guard_id: u64,
+        guard_flags: u32,
+    ) -> BsdResult<()> {
+        if (guard_flags & !GUARD_ALL_VALID_MASK) != 0 || (guard_id == 0 && guard_flags != 0) {
+            return Err(Errno::Einval);
+        }
+        if guard_id == 0 {
+            return Ok(());
+        }
+        self.upsert_guard_entry(pid, fd, guard_id, guard_flags);
+        self.guarded_opens.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Lock-free zero-guard fast-path lookup for `(pid, fd)` using shared `IrqRwLock::read()`.
+    #[inline]
+    pub fn lookup_guard(&self, pid: u32, fd: i32) -> Option<FdGuardEntry> {
+        if self.active_guards.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.shard_for(pid, fd).map.read().get(&(pid, fd)).copied()
+    }
+
+    /// Removes a `(pid, fd)` guard from its shard, decrementing `active_guards` when present.
+    #[inline]
+    pub fn remove_guard(&self, pid: u32, fd: i32) -> Option<FdGuardEntry> {
+        if self.active_guards.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let removed = self.shard_for(pid, fd).map.write().remove(&(pid, fd));
+        if removed.is_some() {
+            self.active_guards.fetch_sub(1, Ordering::AcqRel);
+        }
+        removed
+    }
+
+    /// Checks and optionally closes a sharded `(pid, fd)` guard.
+    /// Returns immediately with zero locks on unguarded `close(fd)` when `active_guards == 0`.
+    #[inline]
+    pub fn check_close_by_key(
+        &self,
+        pid: u32,
+        fd: i32,
+        supplied_guard: Option<u64>,
+    ) -> BsdResult<()> {
+        if self.active_guards.load(Ordering::Acquire) == 0 {
+            return if supplied_guard.is_some() {
+                Err(Errno::Einval)
+            } else {
+                Ok(())
+            };
+        }
+        let entry = self.shard_for(pid, fd).map.read().get(&(pid, fd)).copied();
+        match (entry, supplied_guard) {
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err(Errno::Einval),
+            (Some(e), None) => {
+                if (e.guard_flags & GUARD_CLOSE) != 0 {
+                    self.record_violation(pid, fd, KGUARD_EXC_CLOSE, e.guard_id, 0);
+                    Err(Errno::Eperm)
+                } else {
+                    Ok(())
+                }
+            }
+            (Some(e), Some(g)) => {
+                if g != e.guard_id {
+                    self.record_violation(pid, fd, KGUARD_EXC_MISMATCH, e.guard_id, g);
+                    return Err(Errno::Eperm);
+                }
+                let _ = self.remove_guard(pid, fd);
+                self.guarded_closes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically rotates or removes a sharded `(pid, fd)` guard under its single-shard write lock.
+    pub fn change_guard_by_key(
+        &self,
+        pid: u32,
+        fd: i32,
+        cur_guard: u64,
+        cur_flags: u32,
+        new_guard: u64,
+        new_flags: u32,
+    ) -> BsdResult<()> {
+        if (cur_flags & !GUARD_ALL_VALID_MASK) != 0 || (new_flags & !GUARD_ALL_VALID_MASK) != 0 {
+            return Err(Errno::Einval);
+        }
+        if (cur_guard == 0 && cur_flags != 0) || (new_guard == 0 && new_flags != 0) {
+            return Err(Errno::Einval);
+        }
+        let mut m = self.shard_for(pid, fd).map.write();
+        let (existing_id, existing_flags) = m
+            .get(&(pid, fd))
+            .map(|e| (e.guard_id, e.guard_flags))
+            .unwrap_or((0, 0));
+        if existing_id != cur_guard {
+            drop(m);
+            self.record_violation(pid, fd, KGUARD_EXC_MISMATCH, existing_id, cur_guard);
+            return Err(Errno::Eperm);
+        }
+        if existing_flags != cur_flags {
+            drop(m);
+            self.record_violation(
+                pid,
+                fd,
+                KGUARD_EXC_MISMATCH,
+                existing_flags as u64,
+                cur_flags as u64,
+            );
+            return Err(Errno::Eperm);
+        }
+        match (existing_id == 0, new_guard == 0) {
+            (true, false) => {
+                m.insert(
+                    (pid, fd),
+                    FdGuardEntry {
+                        guard_id: new_guard,
+                        guard_flags: new_flags,
+                    },
+                );
+                self.active_guards.fetch_add(1, Ordering::AcqRel);
+            }
+            (false, true) => {
+                let _ = m.remove(&(pid, fd));
+                self.active_guards.fetch_sub(1, Ordering::AcqRel);
+            }
+            (false, false) => {
+                m.insert(
+                    (pid, fd),
+                    FdGuardEntry {
+                        guard_id: new_guard,
+                        guard_flags: new_flags,
+                    },
+                );
+            }
+            (true, true) => {}
+        }
         self.guard_changes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

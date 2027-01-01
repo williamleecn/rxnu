@@ -57,3 +57,6 @@ pub const PERSONA_OP_PIDINFO: u32 = 6;
 pub const PERSONA_OP_FIND: u32 = 7;
 pub const PERSONA_OP_GETPATH: u32 = 8;
 pub const PERSONA_OP_FIND_BY_TYPE: u32 = 9;
+
+/// Number of 64B cache-line-aligned `IrqRwLock` shards backing `CoalitionPersonaSubsystem`.
+pub const COALITION_PERSONA_SHARDS: usize = 16;

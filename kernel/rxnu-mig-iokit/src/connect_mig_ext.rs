@@ -110,7 +110,7 @@ impl IokitMigServer {
         };
         let struct_in_bytes: &[u8] = ool_guard.as_ref().map_or(inband_in_slice, |v| v.as_slice());
 
-        let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
+        let (uc, _) = lookup_user_client_kobj(self, task, req_hdr.msgh_remote_port)?;
         resolve_iosurface_lookup_inputs(
             task,
             uc.as_ref(),
@@ -246,7 +246,7 @@ impl IokitMigServer {
         };
         let struct_in_bytes: &[u8] = ool_guard.as_ref().map_or(inband_in_slice, |v| v.as_slice());
 
-        let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
+        let (uc, _) = lookup_user_client_kobj(self, task, req_hdr.msgh_remote_port)?;
         resolve_iosurface_lookup_inputs(
             task,
             uc.as_ref(),

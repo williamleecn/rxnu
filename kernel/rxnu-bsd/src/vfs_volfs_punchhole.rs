@@ -15,8 +15,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 pub const F_PREALLOCATE_DARWIN: i32 = 42;
 pub const F_PUNCHHOLE_DARWIN: i32 = 99;
@@ -34,26 +34,73 @@ pub const FSTORE_WIRE_SIZE: usize = 32;
 pub const FPUNCHHOLE_WIRE_SIZE: usize = 24;
 pub const FTRIMACTIVEFILE_WIRE_SIZE: usize = 16;
 pub const DATA_VOLUME_FSID0: u64 = 0x0100_0010;
+pub const VOLFS_SPARSE_SHARDS: usize = 16;
 
-static LIVE_VOLFS_RAMFS: IrqSpinLock<Vec<Weak<RamFs>>> = IrqSpinLock::new(Vec::new());
+static LIVE_VOLFS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LIVE_VOLFS_RAMFS: IrqRwLock<Vec<Weak<RamFs>>> = IrqRwLock::new(Vec::new());
+
+#[repr(align(64))]
+pub struct AlignedVolfsPreallocShard(IrqRwLock<BTreeMap<String, u64>>);
+
+impl AlignedVolfsPreallocShard {
+    pub const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[repr(align(64))]
+pub struct AlignedVolfsHolesShard(IrqRwLock<BTreeMap<String, Vec<(u64, u64)>>>);
+
+impl AlignedVolfsHolesShard {
+    pub const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+fn volfs_path_shard(path: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (VOLFS_SPARSE_SHARDS - 1)
+}
 
 pub(crate) fn register_volfs_ramfs(vfs: &Arc<RamFs>) {
-    let mut g = LIVE_VOLFS_RAMFS.lock();
+    let mut g = LIVE_VOLFS_RAMFS.write();
     g.retain(|w| w.strong_count() > 0);
     if g.len() >= 128 {
         let drop_cnt = g.len() - 64;
         g.drain(0..drop_cnt);
     }
     g.push(Arc::downgrade(vfs));
+    LIVE_VOLFS_COUNT.store(g.len(), Ordering::Release);
 }
 
 pub(crate) fn try_resolve_volfs_global(path: &str) -> Option<String> {
     let (fsid, ino, _rest) = parse_volfs_components(path)?;
-    let instances: Vec<Arc<RamFs>> = {
-        let mut g = LIVE_VOLFS_RAMFS.lock();
-        g.retain(|w| w.strong_count() > 0);
-        g.iter().rev().filter_map(|w| w.upgrade()).collect()
+    if LIVE_VOLFS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let (instances, has_dead): (Vec<Arc<RamFs>>, bool) = {
+        let g = LIVE_VOLFS_RAMFS.read();
+        let mut dead = false;
+        let mut live = Vec::with_capacity(g.len());
+        for w in g.iter().rev() {
+            if let Some(arc) = w.upgrade() {
+                live.push(arc);
+            } else {
+                dead = true;
+            }
+        }
+        (live, dead)
     };
+    if has_dead {
+        let mut g = LIVE_VOLFS_RAMFS.write();
+        g.retain(|w| w.strong_count() > 0);
+        LIVE_VOLFS_COUNT.store(g.len(), Ordering::Release);
+    }
     if ino == 2 && (fsid == DATA_VOLUME_FSID0 || (fsid & 0xFFFF_FFFF) == DATA_VOLUME_FSID0) {
         for vfs in &instances {
             if vfs.has_data_volume_firmlinks() {
@@ -106,8 +153,10 @@ pub struct VolfsSparseEngine {
     punchhole_bytes_zeroed: AtomicU64,
     trim_active_calls: AtomicU64,
     trim_active_bytes_total: AtomicU64,
-    prealloc_by_path: IrqSpinLock<BTreeMap<String, u64>>,
-    punched_holes_by_path: IrqSpinLock<BTreeMap<String, Vec<(u64, u64)>>>,
+    prealloc_entry_count: AtomicUsize,
+    hole_entry_count: AtomicUsize,
+    prealloc_shards: [AlignedVolfsPreallocShard; VOLFS_SPARSE_SHARDS],
+    hole_shards: [AlignedVolfsHolesShard; VOLFS_SPARSE_SHARDS],
 }
 
 impl Default for VolfsSparseEngine {
@@ -126,8 +175,10 @@ impl VolfsSparseEngine {
             punchhole_bytes_zeroed: AtomicU64::new(0),
             trim_active_calls: AtomicU64::new(0),
             trim_active_bytes_total: AtomicU64::new(0),
-            prealloc_by_path: IrqSpinLock::new(BTreeMap::new()),
-            punched_holes_by_path: IrqSpinLock::new(BTreeMap::new()),
+            prealloc_entry_count: AtomicUsize::new(0),
+            hole_entry_count: AtomicUsize::new(0),
+            prealloc_shards: [const { AlignedVolfsPreallocShard::new() }; VOLFS_SPARSE_SHARDS],
+            hole_shards: [const { AlignedVolfsHolesShard::new() }; VOLFS_SPARSE_SHARDS],
         }
     }
 
@@ -143,21 +194,50 @@ impl VolfsSparseEngine {
         }
     }
 
+    #[inline]
+    pub fn hole_entry_count(&self) -> usize {
+        self.hole_entry_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn prealloc_entry_count(&self) -> usize {
+        self.prealloc_entry_count.load(Ordering::Acquire)
+    }
+
+    pub fn shard_addrs(&self) -> ([usize; VOLFS_SPARSE_SHARDS], [usize; VOLFS_SPARSE_SHARDS]) {
+        let mut p = [0usize; VOLFS_SPARSE_SHARDS];
+        let mut h = [0usize; VOLFS_SPARSE_SHARDS];
+        let mut i = 0;
+        while i < VOLFS_SPARSE_SHARDS {
+            p[i] = (&self.prealloc_shards[i] as *const AlignedVolfsPreallocShard) as usize;
+            h[i] = (&self.hole_shards[i] as *const AlignedVolfsHolesShard) as usize;
+            i += 1;
+        }
+        (p, h)
+    }
+
     pub(super) fn record_preallocate(&self, path: &str, bytes_alloc: u64) {
         self.preallocate_calls.fetch_add(1, Ordering::AcqRel);
         self.preallocated_bytes_total.fetch_add(bytes_alloc, Ordering::AcqRel);
-        let mut g = self.prealloc_by_path.lock();
-        let entry = g.entry(String::from(path)).or_insert(0);
-        *entry = (*entry).max(bytes_alloc);
+        let idx = volfs_path_shard(path);
+        let mut g = self.prealloc_shards[idx].0.write();
+        if let Some(entry) = g.get_mut(path) {
+            *entry = (*entry).max(bytes_alloc);
+        } else {
+            g.insert(String::from(path), bytes_alloc);
+            self.prealloc_entry_count.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub(super) fn record_punchhole(&self, path: &str, offset: u64, length: u64, zeroed: u64) {
         self.punchhole_calls.fetch_add(1, Ordering::AcqRel);
         self.punchhole_bytes_zeroed.fetch_add(zeroed, Ordering::AcqRel);
-        let mut g = self.punched_holes_by_path.lock();
+        let idx = volfs_path_shard(path);
+        let mut g = self.hole_shards[idx].0.write();
         let list = g.entry(String::from(path)).or_default();
         if list.len() < 256 {
             list.push((offset, length));
+            self.hole_entry_count.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -254,10 +334,37 @@ impl RamFs {
     }
 
     pub fn preallocated_bytes_for_path(&self, path: &str) -> u64 {
-        self.volfs_sparse.prealloc_by_path.lock().get(path).copied().unwrap_or(0)
+        if self.volfs_sparse.prealloc_entry_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.volfs_sparse.prealloc_shards[volfs_path_shard(path)]
+            .0
+            .read()
+            .get(path)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn punched_hole_ranges_for_path(&self, path: &str) -> Vec<(u64, u64)> {
-        self.volfs_sparse.punched_holes_by_path.lock().get(path).cloned().unwrap_or_default()
+        if self.volfs_sparse.hole_entry_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.volfs_sparse.hole_shards[volfs_path_shard(path)]
+            .0
+            .read()
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn volfs_hole_entry_count(&self) -> usize {
+        self.volfs_sparse.hole_entry_count()
+    }
+
+    pub fn volfs_sparse_shard_addrs(
+        &self,
+    ) -> ([usize; VOLFS_SPARSE_SHARDS], [usize; VOLFS_SPARSE_SHARDS]) {
+        self.volfs_sparse.shard_addrs()
     }
 }

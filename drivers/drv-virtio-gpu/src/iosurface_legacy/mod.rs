@@ -12,13 +12,49 @@ pub use user_client::{
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::io::IoMem;
 use rxnu_hal::mm::{PhysFrame, PAGE_SIZE};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 
 use crate::hw::VirtioGpuController;
+
+/// Number of cache-line-aligned shards backing the `IOSurface` registry.
+pub const IOSURFACE_SHARDS: usize = 16;
+
+/// SplitMix64 hash mapping `surface_id` to one of [`IOSURFACE_SHARDS`].
+#[inline]
+pub const fn iosurface_shard_index(surface_id: u32) -> usize {
+    let mut z = (surface_id as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z as usize) & (IOSURFACE_SHARDS - 1)
+}
+
+#[inline]
+pub(super) const fn pack_display_mode(width: u32, height: u32) -> u64 {
+    ((width as u64) << 32) | (height as u64)
+}
+
+#[inline]
+pub(super) const fn unpack_display_mode(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+}
+
+#[repr(align(64))]
+pub(super) struct IoSurfaceShard {
+    pub(super) map: IrqRwLock<BTreeMap<u32, Arc<IoSurfaceEntry>>>,
+}
+
+impl IoSurfaceShard {
+    const fn new() -> Self {
+        Self {
+            map: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
 
 pub(super) struct IoSurfaceEntry {
     pub(super) width: u32,
@@ -35,11 +71,55 @@ pub(super) struct IoSurfaceEntry {
 pub(super) struct IoSurfaceRootInner {
     next_id: AtomicU32,
     pub(super) primary_scanout_id: AtomicU32,
-    pub(super) surfaces: IrqSpinLock<BTreeMap<u32, Arc<IoSurfaceEntry>>>,
-    pub(super) bound_gpu: IrqSpinLock<Option<Arc<VirtioGpuController>>>,
-    active_mode: IrqSpinLock<(u32, u32)>,
+    pub(super) shards: [IoSurfaceShard; IOSURFACE_SHARDS],
+    pub(super) surface_count: AtomicUsize,
+    pub(super) has_bound_gpu: AtomicBool,
+    pub(super) bound_gpu: IrqRwLock<Option<Arc<VirtioGpuController>>>,
+    pub(super) active_mode: AtomicU64,
     mode_switches: AtomicU64,
-    mode_surface_pair: IrqSpinLock<Option<(u32, u32)>>,
+    pub(super) mode_surface_pair: IrqRwLock<Option<(u32, u32)>>,
+}
+
+impl IoSurfaceRootInner {
+    #[inline]
+    pub(super) fn shard(&self, surface_id: u32) -> &IoSurfaceShard {
+        &self.shards[iosurface_shard_index(surface_id)]
+    }
+
+    #[inline]
+    pub(super) fn get_surface(&self, surface_id: u32) -> Option<Arc<IoSurfaceEntry>> {
+        self.shard(surface_id).map.read().get(&surface_id).cloned()
+    }
+
+    #[inline]
+    pub(super) fn insert_surface(&self, surface_id: u32, entry: Arc<IoSurfaceEntry>) {
+        if self
+            .shard(surface_id)
+            .map
+            .write()
+            .insert(surface_id, entry)
+            .is_none()
+        {
+            self.surface_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove_surface(&self, surface_id: u32) -> Option<Arc<IoSurfaceEntry>> {
+        let removed = self.shard(surface_id).map.write().remove(&surface_id);
+        if removed.is_some() {
+            self.surface_count.fetch_sub(1, Ordering::AcqRel);
+        }
+        removed
+    }
+
+    #[inline]
+    pub(super) fn bound_gpu_clone(&self) -> Option<Arc<VirtioGpuController>> {
+        if !self.has_bound_gpu.load(Ordering::Acquire) {
+            return None;
+        }
+        self.bound_gpu.read().clone()
+    }
 }
 
 /// VirtIO-GPU scanout & zero-copy `IOSurface` buffer manager.
@@ -60,29 +140,55 @@ impl IoSurfaceRootService {
             inner: Arc::new(IoSurfaceRootInner {
                 next_id: AtomicU32::new(1),
                 primary_scanout_id: AtomicU32::new(0),
-                surfaces: IrqSpinLock::new(BTreeMap::new()),
-                bound_gpu: IrqSpinLock::new(None),
-                active_mode: IrqSpinLock::new((1280, 800)),
+                shards: [const { IoSurfaceShard::new() }; IOSURFACE_SHARDS],
+                surface_count: AtomicUsize::new(0),
+                has_bound_gpu: AtomicBool::new(false),
+                bound_gpu: IrqRwLock::new(None),
+                active_mode: AtomicU64::new(pack_display_mode(1280, 800)),
                 mode_switches: AtomicU64::new(0),
-                mode_surface_pair: IrqSpinLock::new(None),
+                mode_surface_pair: IrqRwLock::new(None),
             }),
         }
     }
 
+    /// Returns the alignment (in bytes) of each `IOSurface` registry shard.
+    pub const fn shard_alignment() -> usize {
+        core::mem::align_of::<IoSurfaceShard>()
+    }
+
+    /// Returns the lock-free count of currently live `IOSurface` entries across all shards.
+    pub fn active_surface_count(&self) -> usize {
+        self.inner.surface_count.load(Ordering::Acquire)
+    }
+
+    /// Returns the per-shard entry counts by taking shared read locks across each shard.
+    pub fn shard_counts(&self) -> [usize; IOSURFACE_SHARDS] {
+        let mut counts = [0usize; IOSURFACE_SHARDS];
+        for (idx, shard) in self.inner.shards.iter().enumerate() {
+            counts[idx] = shard.map.read().len();
+        }
+        counts
+    }
+
+    /// Releases a surface by ID if present, updating the atomic surface counter.
+    pub fn release_surface(&self, surface_id: u32) -> bool {
+        self.inner.remove_surface(surface_id).is_some()
+    }
+
     pub fn primary_scanout_surface_id(&self) -> u32 {
-        self.inner
-            .primary_scanout_id
-            .load(core::sync::atomic::Ordering::Acquire)
+        self.inner.primary_scanout_id.load(Ordering::Acquire)
     }
 
     pub fn bind_virtio_gpu(&self, gpu: Arc<VirtioGpuController>) {
-        *self.inner.bound_gpu.lock() = Some(gpu);
+        *self.inner.bound_gpu.write() = Some(gpu);
+        self.inner.has_bound_gpu.store(true, Ordering::Release);
     }
 
     pub fn surface_phys_frames(&self, surface_id: u32) -> Option<(Vec<u64>, usize)> {
         self.inner
-            .surfaces
-            .lock()
+            .shard(surface_id)
+            .map
+            .read()
             .get(&surface_id)
             .map(|ent| (ent.phys_addrs.clone(), ent.alloc_bytes))
     }
@@ -92,24 +198,26 @@ impl IoSurfaceRootService {
         &self,
         surface_id: u32,
     ) -> Option<(Vec<u64>, u32, u32, u32, bool)> {
-        self.inner.surfaces.lock().get(&surface_id).map(|ent| {
-            (
-                ent.phys_addrs.clone(),
-                ent.width,
-                ent.height,
-                ent.stride,
-                ent.has_live_frames,
-            )
-        })
+        self.inner
+            .shard(surface_id)
+            .map
+            .read()
+            .get(&surface_id)
+            .map(|ent| {
+                (
+                    ent.phys_addrs.clone(),
+                    ent.width,
+                    ent.height,
+                    ent.stride,
+                    ent.has_live_frames,
+                )
+            })
     }
 
     pub fn fill_surface_solid_bgra(&self, surface_id: u32, bgra_pixel: u32) -> Result<(), KernReturn> {
         let ent = self
             .inner
-            .surfaces
-            .lock()
-            .get(&surface_id)
-            .cloned()
+            .get_surface(surface_id)
             .ok_or(KernReturn::IoNotFound)?;
         if !ent.has_live_frames {
             return Ok(());
@@ -136,10 +244,7 @@ impl IoSurfaceRootService {
     ) -> Result<(), KernReturn> {
         let ent = self
             .inner
-            .surfaces
-            .lock()
-            .get(&surface_id)
-            .cloned()
+            .get_surface(surface_id)
             .ok_or(KernReturn::IoNotFound)?;
         if rx >= ent.width || ry >= ent.height || rw == 0 || rh == 0 {
             return Err(KernReturn::IoBadArgument);
@@ -183,10 +288,7 @@ impl IoSurfaceRootService {
     ) -> Result<(), KernReturn> {
         let ent = self
             .inner
-            .surfaces
-            .lock()
-            .get(&surface_id)
-            .cloned()
+            .get_surface(surface_id)
             .ok_or(KernReturn::IoNotFound)?;
         if !ent.has_live_frames || ent.width == 0 || ent.height == 0 {
             return Ok(());
@@ -234,7 +336,7 @@ impl IoSurfaceRootService {
         };
         rxnu_hal::boot_proto::draw_boot_logo(&fb_info, &mut put);
         rxnu_hal::boot_proto::draw_boot_progress_bar(&fb_info, progress_pct, &mut put);
-        if self.inner.bound_gpu.lock().is_some() {
+        if self.inner.has_bound_gpu.load(Ordering::Acquire) {
             let _ = self.present_surface_to_scanout(surface_id)?;
         }
         Ok(())
@@ -243,16 +345,11 @@ impl IoSurfaceRootService {
     pub fn present_surface_to_scanout(&self, surface_id: u32) -> Result<u64, KernReturn> {
         let ent = self
             .inner
-            .surfaces
-            .lock()
-            .get(&surface_id)
-            .cloned()
+            .get_surface(surface_id)
             .ok_or(KernReturn::IoNotFound)?;
         let gpu = self
             .inner
-            .bound_gpu
-            .lock()
-            .clone()
+            .bound_gpu_clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.present_iosurface_zero_copy(
             surface_id,
@@ -274,16 +371,11 @@ impl IoSurfaceRootService {
     ) -> Result<(u64, u64), KernReturn> {
         let ent = self
             .inner
-            .surfaces
-            .lock()
-            .get(&surface_id)
-            .cloned()
+            .get_surface(surface_id)
             .ok_or(KernReturn::IoNotFound)?;
         let gpu = self
             .inner
-            .bound_gpu
-            .lock()
-            .clone()
+            .bound_gpu_clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.present_iosurface_damage_rect(
             surface_id,
@@ -306,16 +398,11 @@ impl IoSurfaceRootService {
     ) -> Result<(u64, u64), KernReturn> {
         let ent = self
             .inner
-            .surfaces
-            .lock()
-            .get(&surface_id)
-            .cloned()
+            .get_surface(surface_id)
             .ok_or(KernReturn::IoNotFound)?;
         let gpu = self
             .inner
-            .bound_gpu
-            .lock()
-            .clone()
+            .bound_gpu_clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.present_iosurface_damage_rects(
             surface_id,
@@ -337,9 +424,7 @@ impl IoSurfaceRootService {
     ) -> Result<u64, KernReturn> {
         let gpu = self
             .inner
-            .bound_gpu
-            .lock()
-            .clone()
+            .bound_gpu_clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.install_default_cursor(x, y, hot_x, hot_y)
     }
@@ -359,9 +444,7 @@ impl IoSurfaceRootService {
     ) -> Result<u64, KernReturn> {
         let gpu = self
             .inner
-            .bound_gpu
-            .lock()
-            .clone()
+            .bound_gpu_clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.install_cursor_bgra(width, height, bgra_pixels, x, y, hot_x, hot_y)
     }
@@ -370,9 +453,7 @@ impl IoSurfaceRootService {
     pub fn hide_hardware_cursor(&self) -> Result<u64, KernReturn> {
         let gpu = self
             .inner
-            .bound_gpu
-            .lock()
-            .clone()
+            .bound_gpu_clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.hide_cursor()
     }
@@ -381,9 +462,7 @@ impl IoSurfaceRootService {
     pub fn move_hardware_cursor(&self, x: u32, y: u32) -> Result<u64, KernReturn> {
         let gpu = self
             .inner
-            .bound_gpu
-            .lock()
-            .clone()
+            .bound_gpu_clone()
             .ok_or(KernReturn::NotSupported)?;
         gpu.move_cursor(x, y)
     }

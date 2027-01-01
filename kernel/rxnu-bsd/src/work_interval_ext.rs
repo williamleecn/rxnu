@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Stage M67 (`v12.2.0`) — `#530 kqueue_workloop_ctl` Dynamic QoS Workloop Binding, Per-Process
-//! Work-Interval Cleanup, & `sysctl kern.work_interval_summary` (`[1, 148]`) Formatter.
+//! Stage M67 (`v12.2.0`) / Wave 8 — `#530 kqueue_workloop_ctl` Dynamic QoS Workloop Binding,
+//! Per-Process Sharded Work-Interval Cleanup, & `sysctl kern.work_interval_summary` (`[1, 148]`).
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use rxnu_hal::arch::SyscallFrame;
@@ -58,8 +59,8 @@ impl WorkIntervalSubsystem {
                 }
                 let wi_id = if (flags & KQ_WORKLOOP_CREATE_WORK_INTERVAL) != 0 && wi_port != 0 {
                     Some(
-                        self.port_map
-                            .lock()
+                        self.port_shard(proc.pid, wi_port)
+                            .read()
                             .get(&(proc.pid, wi_port))
                             .copied()
                             .ok_or(Errno::Einval)?,
@@ -77,8 +78,8 @@ impl WorkIntervalSubsystem {
                     }
                     if let Some(wid) = wi_id {
                         let cflags = self
-                            .intervals
-                            .lock()
+                            .interval_shard(wid)
+                            .write()
                             .get_mut(&wid)
                             .map(|e| {
                                 e.joined_tids.insert(caller_tid);
@@ -100,7 +101,7 @@ impl WorkIntervalSubsystem {
                         proc.vfs.register_kqueue_watcher_for_pid(proc.pid, &created);
                         created
                     });
-                self.workloops.lock().insert(
+                let prev = self.workloop_shard(proc.pid, wl_id).write().insert(
                     (proc.pid, wl_id),
                     WorkloopCtlRecord {
                         pid: proc.pid,
@@ -114,6 +115,9 @@ impl WorkIntervalSubsystem {
                         bound_tid,
                     },
                 );
+                if prev.is_none() {
+                    self.active_workloops.fetch_add(1, Ordering::Relaxed);
+                }
                 self.workloop_creates.fetch_add(1, Ordering::Relaxed);
                 Ok(0)
             }
@@ -131,7 +135,12 @@ impl WorkIntervalSubsystem {
                 };
                 if wl_id != 0 {
                     proc.workloop_kqueues.lock().remove(&wl_id);
-                    if let Some(rec) = self.workloops.lock().remove(&(proc.pid, wl_id)) {
+                    if let Some(rec) = self
+                        .workloop_shard(proc.pid, wl_id)
+                        .write()
+                        .remove(&(proc.pid, wl_id))
+                    {
+                        self.active_workloops.fetch_sub(1, Ordering::Relaxed);
                         if let Some(btid) = rec.bound_tid {
                             set_thread_qos_override_priority(btid, 0);
                         }
@@ -145,31 +154,46 @@ impl WorkIntervalSubsystem {
     }
 
     pub fn cleanup_for_pid(&self, pid: u32) {
-        let mut removed_kuids = alloc::vec::Vec::new();
-        self.intervals.lock().retain(|_, e| {
-            if e.creator_pid == pid {
-                if e.port_kuid != 0 {
-                    removed_kuids.push(e.port_kuid);
+        let mut removed_kuids = Vec::new();
+        let mut removed_wi = 0u64;
+        for shard in &self.intervals {
+            shard.0.write().retain(|_, e| {
+                if e.creator_pid == pid {
+                    if e.port_kuid != 0 {
+                        removed_kuids.push(e.port_kuid);
+                    }
+                    removed_wi += 1;
+                    false
+                } else {
+                    true
                 }
-                false
-            } else {
-                true
-            }
-        });
-        if !removed_kuids.is_empty() {
-            let mut km = self.port_kuid_map.lock();
-            for k in removed_kuids {
-                km.remove(&k);
-            }
+            });
         }
-        self.port_map.lock().retain(|&(p, _), _| p != pid);
-        self.workloops.lock().retain(|&(p, _), _| p != pid);
+        if removed_wi > 0 {
+            self.active_intervals.fetch_sub(removed_wi, Ordering::Relaxed);
+        }
+        for k in removed_kuids {
+            self.port_kuid_shard(k).write().remove(&k);
+        }
+        for shard in &self.port_map {
+            shard.0.write().retain(|&(p, _), _| p != pid);
+        }
+        let mut removed_wl = 0u64;
+        for shard in &self.workloops {
+            let mut g = shard.0.write();
+            let before = g.len();
+            g.retain(|&(p, _), _| p != pid);
+            removed_wl += (before - g.len()) as u64;
+        }
+        if removed_wl > 0 {
+            self.active_workloops.fetch_sub(removed_wl, Ordering::Relaxed);
+        }
     }
 
     /// Formats `sysctl kern.work_interval_summary` (`[1, 148]`).
     pub fn telemetry_summary(&self) -> String {
-        let active_wi = self.intervals.lock().len();
-        let active_wl = self.workloops.lock().len();
+        let active_wi = self.active_intervals.load(Ordering::Acquire);
+        let active_wl = self.active_workloops.load(Ordering::Acquire);
         format!(
             "active_wi={} created={} destroyed={} joins={} leaves={} notifications={} on_time={} deadline_misses={} active_workloops={} wl_creates={} wl_destroys={}",
             active_wi,

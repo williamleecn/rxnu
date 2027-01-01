@@ -15,14 +15,15 @@ impl NecpSubsystem {
             self.lookup_pid_fd(proc.pid, frame.arg0_rdi as i32).ok_or(Errno::Ebadf)?
         };
         let (session_id, session_priority) = {
-            let guards = self.session_handles.lock();
+            let guards = self.session_shard(hid).handles.read();
             if let Some(sfd) = guards.get(&hid) {
                 if sfd.locked_to_pid.is_some_and(|lp| lp != proc.pid) {
                     return Err(Errno::Eperm);
                 }
                 (sfd.session_id, sfd.priority)
             } else {
-                return Err(if self.client_handles.lock().contains_key(&hid) { Errno::Einval } else { Errno::Ebadf });
+                drop(guards);
+                return Err(if self.client_shard(hid).handles.read().contains_key(&hid) { Errno::Einval } else { Errno::Ebadf });
             }
         };
 
@@ -38,7 +39,7 @@ impl NecpSubsystem {
                 let pid_out = self.next_policy_id.fetch_add(1, Ordering::Relaxed);
                 let policy = NecpKernelPolicy::from_spec_tlvs(pid_out, session_id, session_priority, &in_bytes)?;
                 {
-                    let mut guards = self.session_handles.lock();
+                    let mut guards = self.session_shard(hid).handles.write();
                     let sfd = guards.get_mut(&hid).ok_or(Errno::Ebadf)?;
                     if sfd.staged_policies.len() >= NECP_MAX_POLICIES_PER_SESSION {
                         return Err(Errno::Enomem);
@@ -56,16 +57,17 @@ impl NecpSubsystem {
                 }
                 let id_b = Self::read_user(proc, in_uptr, NECP_POLICY_ID_BYTES)?;
                 let pol_id = u32::from_le_bytes([id_b[0], id_b[1], id_b[2], id_b[3]]);
-                let snap = {
-                    let guards = self.session_handles.lock();
+                let staged_snap = {
+                    let guards = self.session_shard(hid).handles.read();
                     let sfd = guards.get(&hid).ok_or(Errno::Ebadf)?;
-                    if let Some(p) = sfd.staged_policies.get(&pol_id) {
-                        p.encode_tlv_snapshot()
-                    } else if let Some(p) = self.kernel_policies.read().get(&pol_id) {
-                        p.encode_tlv_snapshot()
-                    } else {
-                        return Err(Errno::Enoent);
-                    }
+                    sfd.staged_policies.get(&pol_id).map(|p| p.encode_tlv_snapshot())
+                };
+                let snap = if let Some(s) = staged_snap {
+                    s
+                } else if let Some(p) = self.kernel_policies.read().get(&pol_id) {
+                    p.encode_tlv_snapshot()
+                } else {
+                    return Err(Errno::Enoent);
                 };
                 if out_len < snap.len() {
                     return Err(Errno::Enomem);
@@ -79,10 +81,18 @@ impl NecpSubsystem {
                 }
                 let id_b = Self::read_user(proc, in_uptr, NECP_POLICY_ID_BYTES)?;
                 let pol_id = u32::from_le_bytes([id_b[0], id_b[1], id_b[2], id_b[3]]);
-                let removed_staged = self.session_handles.lock().get_mut(&hid).ok_or(Errno::Ebadf)?.staged_policies.remove(&pol_id).is_some();
+                let removed_staged = self.session_shard(hid).handles.write().get_mut(&hid).ok_or(Errno::Ebadf)?.staged_policies.remove(&pol_id).is_some();
                 let removed_active = {
                     let mut kp = self.kernel_policies.write();
-                    if kp.get(&pol_id).map(|p| p.session_id) == Some(session_id) { kp.remove(&pol_id).is_some() } else { false }
+                    let removed = if kp.get(&pol_id).map(|p| p.session_id) == Some(session_id) {
+                        kp.remove(&pol_id).is_some()
+                    } else {
+                        false
+                    };
+                    if removed {
+                        self.policy_count.store(kp.len(), Ordering::Release);
+                    }
+                    removed
                 };
                 if !removed_staged && !removed_active {
                     return Err(Errno::Enoent);
@@ -91,7 +101,7 @@ impl NecpSubsystem {
             }
             NECP_SESSION_ACTION_POLICY_APPLY_ALL => {
                 let (to_publish, newly_applied) = {
-                    let mut guards = self.session_handles.lock();
+                    let mut guards = self.session_shard(hid).handles.write();
                     let sfd = guards.get_mut(&hid).ok_or(Errno::Ebadf)?;
                     let prio = sfd.priority;
                     let mut newly = 0u64;
@@ -112,6 +122,7 @@ impl NecpSubsystem {
                     for pol in to_publish {
                         kp.insert(pol.policy_id, pol);
                     }
+                    self.policy_count.store(kp.len(), Ordering::Release);
                 }
                 if newly_applied > 0 {
                     self.applied_policies.fetch_add(newly_applied, Ordering::Relaxed);
@@ -123,8 +134,9 @@ impl NecpSubsystem {
                     return Err(Errno::Einval);
                 }
                 let mut ids: Vec<(u32, u32)> = self
-                    .session_handles
-                    .lock()
+                    .session_shard(hid)
+                    .handles
+                    .read()
                     .get(&hid)
                     .ok_or(Errno::Ebadf)?
                     .staged_policies
@@ -142,8 +154,12 @@ impl NecpSubsystem {
                 Ok(out.len() as i64)
             }
             NECP_SESSION_ACTION_POLICY_DELETE_ALL => {
-                self.session_handles.lock().get_mut(&hid).ok_or(Errno::Ebadf)?.staged_policies.clear();
-                self.kernel_policies.write().retain(|_, p| p.session_id != session_id);
+                self.session_shard(hid).handles.write().get_mut(&hid).ok_or(Errno::Ebadf)?.staged_policies.clear();
+                {
+                    let mut kp = self.kernel_policies.write();
+                    kp.retain(|_, p| p.session_id != session_id);
+                    self.policy_count.store(kp.len(), Ordering::Release);
+                }
                 Ok(0)
             }
             NECP_SESSION_ACTION_SET_SESSION_PRIORITY => {
@@ -156,7 +172,7 @@ impl NecpSubsystem {
                     return Err(Errno::Einval);
                 }
                 {
-                    let mut guards = self.session_handles.lock();
+                    let mut guards = self.session_shard(hid).handles.write();
                     let sfd = guards.get_mut(&hid).ok_or(Errno::Ebadf)?;
                     sfd.priority = prio;
                     for pol in sfd.staged_policies.values_mut() {
@@ -171,7 +187,7 @@ impl NecpSubsystem {
                 Ok(0)
             }
             NECP_SESSION_ACTION_LOCK_SESSION_TO_PROC => {
-                self.session_handles.lock().get_mut(&hid).ok_or(Errno::Ebadf)?.locked_to_pid = Some(proc.pid);
+                self.session_shard(hid).handles.write().get_mut(&hid).ok_or(Errno::Ebadf)?.locked_to_pid = Some(proc.pid);
                 Ok(0)
             }
             _ => Err(Errno::Einval),
@@ -179,15 +195,15 @@ impl NecpSubsystem {
     }
 
     pub fn open_client_count(&self) -> usize {
-        self.client_handles.lock().len()
+        self.client_shards.iter().map(|s| s.handles.read().len()).sum()
     }
 
     pub fn open_session_count(&self) -> usize {
-        self.session_handles.lock().len()
+        self.session_shards.iter().map(|s| s.handles.read().len()).sum()
     }
 
     pub fn active_policy_count(&self) -> usize {
-        self.kernel_policies.read().len()
+        self.policy_count.load(Ordering::Acquire)
     }
 
     pub fn policy_evals(&self) -> u64 {
@@ -200,9 +216,9 @@ impl NecpSubsystem {
 
     /// Formats `sysctl kern.necp_summary` (`[1, 152]`).
     pub fn telemetry_summary(&self) -> String {
-        let open_clients = self.client_handles.lock().len();
-        let open_sessions = self.session_handles.lock().len();
-        let active_policies = self.kernel_policies.read().len();
+        let open_clients = self.open_client_count();
+        let open_sessions = self.open_session_count();
+        let active_policies = self.active_policy_count();
         format!(
             "open_clients={} open_sessions={} active_policies={} applied_policies={} clients_registered={} active_flows={} match_evals={} pass_matches={} drop_matches={} en1_scoped_matches={}",
             open_clients,

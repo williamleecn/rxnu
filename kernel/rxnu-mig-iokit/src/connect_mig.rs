@@ -47,9 +47,13 @@ fn parse_optional_complex_prefix(
 }
 
 fn lookup_user_client_kobj(
+    server: &IokitMigServer,
     task: &MachTaskContext,
     port_name: PortName,
 ) -> Result<(Arc<dyn UserClient>, Option<Arc<RegistryEntry>>), KernReturn> {
+    if let Some(entry) = server.lookup_connection(task.pid, port_name) {
+        return Ok((entry.client, entry.service_entry));
+    }
     let port = task.ipc.lock().lookup_send(port_name)?;
     let KernelObject::IoUserClient(ref k_uc) = *port.kobject() else {
         return Err(KernReturn::InvalidRight);
@@ -58,7 +62,16 @@ fn lookup_user_client_kobj(
         .as_any()
         .downcast_ref::<UserClientKObject>()
         .ok_or(KernReturn::InvalidRight)?;
-    Ok((Arc::clone(uc_kobj.client()), uc_kobj.service_entry()))
+    let uc = Arc::clone(uc_kobj.client());
+    let svc_entry = uc_kobj.service_entry();
+    server.register_connection(
+        task.pid,
+        port_name,
+        Arc::clone(&port),
+        Arc::clone(&uc),
+        svc_entry.clone(),
+    );
+    Ok((uc, svc_entry))
 }
 
 fn lookup_service_entry(
@@ -78,6 +91,7 @@ fn lookup_service_entry(
 }
 
 fn open_user_client_for_task(
+    server: &IokitMigServer,
     task: &Arc<MachTaskContext>,
     service_port: PortName,
     connect_type: u32,
@@ -91,12 +105,20 @@ fn open_user_client_for_task(
         is_root: eff_uid == 0,
     };
     let client_port = entry.open_user_client(&creds, connect_type, init_props)?;
+    let mut cached_uc = None;
+    let mut cached_svc = None;
     if let KernelObject::IoUserClient(ref k_uc) = *client_port.kobject() {
         if let Some(uc_kobj) = k_uc.as_any().downcast_ref::<UserClientKObject>() {
             uc_kobj.client().bind_owner_task(Arc::clone(task));
+            cached_uc = Some(Arc::clone(uc_kobj.client()));
+            cached_svc = uc_kobj.service_entry();
         }
     }
-    task.ipc.lock().insert_send_right(client_port)
+    let conn_name = task.ipc.lock().insert_send_right(Arc::clone(&client_port))?;
+    if let Some(uc) = cached_uc {
+        server.register_connection(task.pid, conn_name, client_port, uc, cached_svc);
+    }
+    Ok(conn_name)
 }
 
 impl IokitMigServer {
@@ -125,8 +147,13 @@ impl IokitMigServer {
         } else {
             0
         };
-        let conn_name =
-            open_user_client_for_task(task, req_hdr.msgh_remote_port, connect_type, None)?;
+        let conn_name = open_user_client_for_task(
+            self,
+            task,
+            req_hdr.msgh_remote_port,
+            connect_type,
+            None,
+        )?;
         Ok(Self::encode_single_port_complex_reply(req_hdr, conn_name, None))
     }
 
@@ -136,7 +163,7 @@ impl IokitMigServer {
         task: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
-        let (_uc, entry_opt) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
+        let (_uc, entry_opt) = lookup_user_client_kobj(self, task, req_hdr.msgh_remote_port)?;
         let entry = entry_opt.ok_or(KernReturn::IoNotFound)?;
         let svc_name = task.ipc.lock().insert_send_right(entry.into_service_port())?;
         Ok(Self::encode_single_port_complex_reply(req_hdr, svc_name, None))
@@ -158,8 +185,8 @@ impl IokitMigServer {
         }
         let peer_desc =
             MachPortDescriptorWire::decode(r.read_bytes(MachPortDescriptorWire::SIZE)?)?;
-        let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
-        let (peer_uc, _) = lookup_user_client_kobj(task, peer_desc.name)?;
+        let (uc, _) = lookup_user_client_kobj(self, task, req_hdr.msgh_remote_port)?;
+        let (peer_uc, _) = lookup_user_client_kobj(self, task, peer_desc.name)?;
         uc.add_client(&peer_uc)?;
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
@@ -219,6 +246,7 @@ impl IokitMigServer {
         r.skip_ndr()?;
         let connect_type = r.read_u32()?;
         let conn_name = open_user_client_for_task(
+            self,
             task,
             req_hdr.msgh_remote_port,
             connect_type,
@@ -255,7 +283,7 @@ impl IokitMigServer {
         let _req_size = r.read_u64()?;
         let flags = r.read_u32()?;
 
-        let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
+        let (uc, _) = lookup_user_client_kobj(self, task, req_hdr.msgh_remote_port)?;
         let desc = uc.client_memory_descriptor(memory_type, flags)?;
         let writable = desc.writable && (flags & K_IO_MAP_READ_ONLY) == 0;
         let fixed_va = ((flags & K_IO_MAP_ANYWHERE) == 0 && req_addr != 0).then_some(req_addr);
@@ -268,6 +296,7 @@ impl IokitMigServer {
         let out_va = mapped_va.saturating_add(byte_off as u64);
         let avail = mapped_size.saturating_sub(byte_off);
         let out_size = (if desc.byte_len == 0 { avail } else { desc.byte_len.min(avail) }) as u64;
+        self.record_memory_entry(target_task.pid, req_hdr.msgh_remote_port, memory_type, out_va);
 
         let mut out = Vec::with_capacity(MIG_2863_REPLY_PACKED_BYTES);
         MachMsgHeaderWire {
@@ -301,7 +330,7 @@ impl IokitMigServer {
         };
         let mut r = WireReader::new(body, start);
         r.skip_ndr()?;
-        let _memory_type = r.read_u32()?;
+        let memory_type = r.read_u32()?;
         if r.remaining() >= MIG_2864_TAIL_PADDED_BYTES {
             let _pad = r.read_u32()?;
         } else if r.remaining() < MIG_2864_TAIL_PACKED_BYTES {
@@ -309,6 +338,7 @@ impl IokitMigServer {
         }
         let address = r.read_u64()?;
         target_task.vm.lock().unmap_region(address)?;
+        self.remove_memory_entry(target_task.pid, req_hdr.msgh_remote_port, memory_type);
         evict_iosurface_task_va_by_addr(target_task.pid, address);
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }
@@ -338,7 +368,7 @@ impl IokitMigServer {
         }
         let reference = r.read_u64()?;
 
-        let (uc, _) = lookup_user_client_kobj(task, req_hdr.msgh_remote_port)?;
+        let (uc, _) = lookup_user_client_kobj(self, task, req_hdr.msgh_remote_port)?;
         uc.register_notification_port(notification_type, port_desc.name, reference)?;
         if port_desc.name != PortName::NULL {
             let notify_port = task.ipc.lock().lookup_receive_or_send(port_desc.name)?;

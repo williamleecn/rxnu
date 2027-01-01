@@ -133,20 +133,20 @@ impl UserClient for IoSurfaceRootUserClient {
             }
             K_IOSURFACE_RELEASE => {
                 let id = args.scalars_in[0] as u32;
-                let existed = self.svc.inner.surfaces.lock().remove(&id).is_some();
+                let existed = self.svc.inner.remove_surface(id).is_some();
                 args.scalars_out.push(u64::from(existed));
                 Ok(())
             }
             K_IOSURFACE_LOCK => {
                 let id = args.scalars_in[0] as u32;
-                let g = self.svc.inner.surfaces.lock();
+                let g = self.svc.inner.shard(id).map.read();
                 let ent = g.get(&id).ok_or(KernReturn::IoNotFound)?;
                 args.scalars_out.push(ent.seed.load(Ordering::Acquire) as u64);
                 Ok(())
             }
             K_IOSURFACE_UNLOCK => {
                 let id = args.scalars_in[0] as u32;
-                let g = self.svc.inner.surfaces.lock();
+                let g = self.svc.inner.shard(id).map.read();
                 let ent = g.get(&id).ok_or(KernReturn::IoNotFound)?;
                 let next_seed = ent.seed.fetch_add(1, Ordering::AcqRel) + 1;
                 args.scalars_out.push(next_seed as u64);
@@ -154,7 +154,7 @@ impl UserClient for IoSurfaceRootUserClient {
             }
             K_IOSURFACE_LOOKUP => {
                 let id = args.scalars_in[0] as u32;
-                let g = self.svc.inner.surfaces.lock();
+                let g = self.svc.inner.shard(id).map.read();
                 let ent = g.get(&id).ok_or(KernReturn::IoNotFound)?;
                 args.scalars_out.push(ent.width as u64);
                 args.scalars_out.push(ent.height as u64);
@@ -231,7 +231,7 @@ impl UserClient for IoSurfaceRootUserClient {
         memory_type: u32,
         _flags: u32,
     ) -> Result<SharedMemGrant, KernReturn> {
-        let g = self.svc.inner.surfaces.lock();
+        let g = self.svc.inner.shard(memory_type).map.read();
         let ent = g.get(&memory_type).ok_or(KernReturn::IoNotFound)?;
         Ok(SharedMemGrant {
             phys_frames: ent.phys_addrs.clone(),
@@ -253,10 +253,9 @@ impl ServiceInstance for IoSurfaceRootService {
         out.insert("IOSurfaceVersion", OsValue::u32(372));
         out.insert(
             "AllocatedSurfaces",
-            OsValue::u64(self.inner.surfaces.lock().len() as u64),
+            OsValue::u64(self.inner.surface_count.load(Ordering::Acquire) as u64),
         );
-        let gpu_opt = self.inner.bound_gpu.lock().clone();
-        if let Some(gpu) = gpu_opt {
+        if let Some(gpu) = self.inner.bound_gpu_clone() {
             let tel = gpu.telemetry();
             out.insert("VirtioGpuScanoutBound", OsValue::Bool(true));
             out.insert("DoubleBuffered", OsValue::Bool(tel.double_buffered));

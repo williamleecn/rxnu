@@ -5,8 +5,8 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 use crate::consts::AF_INET;
 use crate::consts_route::AF_INET6;

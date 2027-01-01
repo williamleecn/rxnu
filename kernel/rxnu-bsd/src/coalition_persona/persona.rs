@@ -85,8 +85,8 @@ impl CoalitionPersonaSubsystem {
         let euid = proc.euid.load(Ordering::Acquire);
 
         let cur_persona_id = self
-            .pid_persona
-            .lock()
+            .pid_persona_shard(proc.pid)
+            .read()
             .get(&proc.pid)
             .copied()
             .unwrap_or(if euid == 0 { PERSONA_SYSTEM_ID } else { euid });
@@ -157,7 +157,7 @@ impl CoalitionPersonaSubsystem {
                         rec.path = pstr;
                     }
                 }
-                self.personas.lock().insert(new_id, rec);
+                self.persona_shard(new_id).write().insert(new_id, rec);
                 if id_va >= 0x1000 {
                     proc.task
                         .vm
@@ -186,7 +186,7 @@ impl CoalitionPersonaSubsystem {
                 if target_id == PERSONA_SYSTEM_ID {
                     return Err(Errno::Eperm);
                 }
-                if self.personas.lock().remove(&target_id).is_none() {
+                if self.persona_shard(target_id).write().remove(&target_id).is_none() {
                     return Err(Errno::Esrch);
                 }
                 self.personas_deallocated.fetch_add(1, Ordering::Relaxed);
@@ -203,8 +203,8 @@ impl CoalitionPersonaSubsystem {
                 if info_va >= 0x1000 {
                     let ver = read_req_ver();
                     let rec = self
-                        .personas
-                        .lock()
+                        .persona_shard(cur_persona_id)
+                        .read()
                         .get(&cur_persona_id)
                         .cloned()
                         .unwrap_or_else(PersonaRecord::system_default);
@@ -230,8 +230,8 @@ impl CoalitionPersonaSubsystem {
                 };
                 if op == PERSONA_OP_PIDINFO {
                     target_id = self
-                        .pid_persona
-                        .lock()
+                        .pid_persona_shard(target_id)
+                        .read()
                         .get(&target_id)
                         .copied()
                         .unwrap_or(PERSONA_SYSTEM_ID);
@@ -239,8 +239,8 @@ impl CoalitionPersonaSubsystem {
                     target_id = cur_persona_id;
                 }
                 let rec = self
-                    .personas
-                    .lock()
+                    .persona_shard(target_id)
+                    .read()
                     .get(&target_id)
                     .cloned()
                     .ok_or(Errno::Esrch)?;
@@ -275,16 +275,17 @@ impl CoalitionPersonaSubsystem {
                         }
                     }
                 }
-                let matches_ids: Vec<u32> = self
-                    .personas
-                    .lock()
-                    .values()
-                    .filter(|p| {
-                        (want_type <= 0 || p.persona_type == want_type)
+                let mut matches_ids: Vec<u32> = Vec::new();
+                for shard in &self.personas {
+                    for p in shard.0.read().values() {
+                        if (want_type <= 0 || p.persona_type == want_type)
                             && (want_name.is_empty() || p.name == want_name)
-                    })
-                    .map(|p| p.persona_id)
-                    .collect();
+                        {
+                            matches_ids.push(p.persona_id);
+                        }
+                    }
+                }
+                matches_ids.sort_unstable();
 
                 let cap = if idlen_va >= 0x1000 {
                     proc.task
@@ -328,8 +329,8 @@ impl CoalitionPersonaSubsystem {
                     cur_persona_id
                 };
                 let rec = self
-                    .personas
-                    .lock()
+                    .persona_shard(target_id)
+                    .read()
                     .get(&target_id)
                     .cloned()
                     .ok_or(Errno::Esrch)?;

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Darwin `#496 mach_eventlink_signal`, `#497 mach_eventlink_wait_until`,
+//! Wave 8 — Sharded Darwin `#496 mach_eventlink_signal`, `#497 mach_eventlink_wait_until`,
 //! `#498 mach_eventlink_signal_wait_until`, and `sysctl kern.mach_eventlink_summary` (`[1, 167]`)
 //! handlers for `MachEventlinkSubsystem`.
 
@@ -31,13 +31,14 @@ impl MachEventlinkSubsystem {
             return Err(Errno::Ebadf);
         }
 
+        let pair_id = *self
+            .endpoint_shard(proc.pid, port_raw)
+            .read()
+            .get(&(proc.pid, port_raw))
+            .ok_or(Errno::Ebadf)?;
         let new_count = {
-            let mut tbl = self.table.write();
-            let &pair_id = tbl
-                .by_endpoint
-                .get(&(proc.pid, port_raw))
-                .ok_or(Errno::Ebadf)?;
-            let rec = tbl.pairs.get_mut(&pair_id).ok_or(Errno::Ebadf)?;
+            let mut g = self.pair_shard(pair_id).write();
+            let rec = g.get_mut(&pair_id).ok_or(Errno::Ebadf)?;
             if rec.destroyed {
                 return Ok(encode_eventlink_retval(0, EVENTLINK_ERR_DESTROYED) as i64);
             }
@@ -75,13 +76,14 @@ impl MachEventlinkSubsystem {
             return Err(Errno::Ebadf);
         }
 
+        let pair_id = *self
+            .endpoint_shard(proc.pid, port_raw)
+            .read()
+            .get(&(proc.pid, port_raw))
+            .ok_or(Errno::Ebadf)?;
         let inbound_count = {
-            let tbl = self.table.read();
-            let &pair_id = tbl
-                .by_endpoint
-                .get(&(proc.pid, port_raw))
-                .ok_or(Errno::Ebadf)?;
-            let rec = tbl.pairs.get(&pair_id).ok_or(Errno::Ebadf)?;
+            let g = self.pair_shard(pair_id).read();
+            let rec = g.get(&pair_id).ok_or(Errno::Ebadf)?;
             if rec.destroyed {
                 return Ok(encode_eventlink_retval(0, EVENTLINK_ERR_DESTROYED) as i64);
             }
@@ -123,13 +125,14 @@ impl MachEventlinkSubsystem {
             return Err(Errno::Ebadf);
         }
 
+        let pair_id = *self
+            .endpoint_shard(proc.pid, port_raw)
+            .read()
+            .get(&(proc.pid, port_raw))
+            .ok_or(Errno::Ebadf)?;
         let inbound_count = {
-            let mut tbl = self.table.write();
-            let &pair_id = tbl
-                .by_endpoint
-                .get(&(proc.pid, port_raw))
-                .ok_or(Errno::Ebadf)?;
-            let rec = tbl.pairs.get_mut(&pair_id).ok_or(Errno::Ebadf)?;
+            let mut g = self.pair_shard(pair_id).write();
+            let rec = g.get_mut(&pair_id).ok_or(Errno::Ebadf)?;
             if rec.destroyed {
                 return Ok(encode_eventlink_retval(0, EVENTLINK_ERR_DESTROYED) as i64);
             }
@@ -158,7 +161,7 @@ impl MachEventlinkSubsystem {
 
     /// Formats `sysctl kern.mach_eventlink_summary` (`[1, 167]`).
     pub fn telemetry_summary(&self) -> String {
-        let active = self.table.read().pairs.len();
+        let active = self.active_pair_count.load(Ordering::Acquire);
         format!(
             "active_pairs={} created_pairs={} destroyed={} signals={} waits={} handoffs={} timeouts={}",
             active,

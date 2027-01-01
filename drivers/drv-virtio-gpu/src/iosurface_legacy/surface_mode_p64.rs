@@ -9,18 +9,17 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use rxnu_hal::mm::{alloc_frame, alloc_frames_batch, PAGE_SIZE};
 use rxnu_mach::KernReturn;
 
-use super::{IoSurfaceEntry, IoSurfaceRootService};
+use super::{pack_display_mode, unpack_display_mode, IoSurfaceEntry, IoSurfaceRootService};
 use crate::consts::*;
 use crate::edid;
 
 impl IoSurfaceRootService {
     pub fn active_display_mode(&self) -> (u32, u32) {
-        let gpu_opt = self.inner.bound_gpu.lock().clone();
-        if let Some(gpu) = gpu_opt {
+        if let Some(gpu) = self.inner.bound_gpu_clone() {
             let t = gpu.telemetry();
             return (t.display_width, t.display_height);
         }
-        *self.inner.active_mode.lock()
+        unpack_display_mode(self.inner.active_mode.load(Ordering::Acquire))
     }
 
     /// Commits a display mode change directly onto an already-allocated primary scanout surface
@@ -35,22 +34,24 @@ impl IoSurfaceRootService {
         if !parsed.supports_mode(width, height) {
             return Err(KernReturn::IoBadArgument);
         }
-        let gpu_opt = self.inner.bound_gpu.lock().clone();
-        if let Some(gpu) = gpu_opt {
+        if let Some(gpu) = self.inner.bound_gpu_clone() {
             let _ = self.present_surface_to_scanout(surface_id)?;
             let switches = gpu.commit_display_mode(width, height)?;
-            *self.inner.active_mode.lock() = (width, height);
+            self.inner
+                .active_mode
+                .store(pack_display_mode(width, height), Ordering::Release);
             self.inner.mode_switches.store(switches, Ordering::Release);
             return Ok(());
         }
-        *self.inner.active_mode.lock() = (width, height);
+        self.inner
+            .active_mode
+            .store(pack_display_mode(width, height), Ordering::Release);
         self.inner.mode_switches.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     pub fn edid_info(&self) -> (Vec<u8>, edid::ParsedVesaEdid) {
-        let gpu_opt = self.inner.bound_gpu.lock().clone();
-        if let Some(gpu) = gpu_opt {
+        if let Some(gpu) = self.inner.bound_gpu_clone() {
             return (gpu.edid_blob(), gpu.parsed_edid());
         }
         let raw = edid::synthesize_vesa_edid_128(1280, 800).to_vec();
@@ -70,8 +71,7 @@ impl IoSurfaceRootService {
         if !parsed.supports_mode(width, height) {
             return Err(KernReturn::IoBadArgument);
         }
-        let gpu_opt = self.inner.bound_gpu.lock().clone();
-        if let Some(gpu) = gpu_opt {
+        if let Some(gpu) = self.inner.bound_gpu_clone() {
             let (front_id, _, _, _) =
                 self.create_surface(width, height, 4, IOSURFACE_PIXEL_FORMAT_BGRA)?;
             let (back_id, _, _, _) =
@@ -86,21 +86,24 @@ impl IoSurfaceRootService {
             let prev_pair = self
                 .inner
                 .mode_surface_pair
-                .lock()
+                .write()
                 .replace((front_id, back_id));
             if let Some((old_f, old_b)) = prev_pair {
                 gpu.unref_resource(old_f);
                 gpu.unref_resource(old_b);
-                let mut sg = self.inner.surfaces.lock();
-                sg.remove(&old_f);
-                sg.remove(&old_b);
+                self.inner.remove_surface(old_f);
+                self.inner.remove_surface(old_b);
             }
-            *self.inner.active_mode.lock() = (width, height);
+            self.inner
+                .active_mode
+                .store(pack_display_mode(width, height), Ordering::Release);
             self.inner.mode_switches.store(switches, Ordering::Release);
             let flips = gpu.telemetry().page_flips;
             return Ok((width, height, switches, flips));
         }
-        *self.inner.active_mode.lock() = (width, height);
+        self.inner
+            .active_mode
+            .store(pack_display_mode(width, height), Ordering::Release);
         let sw = self.inner.mode_switches.fetch_add(1, Ordering::AcqRel) + 1;
         Ok((width, height, sw, sw))
     }
@@ -162,7 +165,7 @@ impl IoSurfaceRootService {
             .ok_or(KernReturn::IoBadArgument)?;
         let total_bytes = active_bytes.max(min_backing_bytes);
         let page_cnt = total_bytes.div_ceil(PAGE_SIZE).max(1);
-        if page_cnt > 8192 || self.inner.surfaces.lock().len() >= IOSURFACE_MAX_SURFACES {
+        if page_cnt > 8192 || self.inner.surface_count.load(Ordering::Acquire) >= IOSURFACE_MAX_SURFACES {
             return Err(KernReturn::ResourceShortage);
         }
 
@@ -200,7 +203,7 @@ impl IoSurfaceRootService {
             has_live_frames: has_live,
             _owned_frames: Arc::new(owned_frames),
         });
-        self.inner.surfaces.lock().insert(id, entry);
+        self.inner.insert_surface(id, entry);
         Ok((id, alloc_bytes, stride, page_cnt))
     }
 
@@ -224,7 +227,7 @@ impl IoSurfaceRootService {
         let needed_bytes = (stride as usize)
             .checked_mul(height as usize)
             .ok_or(KernReturn::IoBadArgument)?;
-        let mut surfaces = self.inner.surfaces.lock();
+        let mut surfaces = self.inner.shard(surface_id).map.write();
         let old = surfaces
             .get(&surface_id)
             .cloned()

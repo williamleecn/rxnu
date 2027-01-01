@@ -16,7 +16,9 @@ extern crate alloc;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock};
 
 pub mod consts;
 pub mod consts_route;
@@ -96,10 +98,70 @@ pub(crate) struct NetStackInner {
     pub(crate) tcp_metrics: TcpTransportMetrics,
 }
 
+/// `IrqSpinLock<NetStackInner>` wrapper whose guard updates an `AtomicUsize` shadow count
+/// of `nic_tx_queue.len()` on drop (while the lock is still held) so idle NIC TX polls skip
+/// acquiring the spinlock completely without modifying any sibling module.
+pub(crate) struct SyncedTxQueueLock {
+    inner: IrqSpinLock<NetStackInner>,
+    pending_tx_frames: AtomicUsize,
+}
+
+impl SyncedTxQueueLock {
+    fn new(inner: NetStackInner) -> Self {
+        let initial = inner.nic_tx_queue.len();
+        Self {
+            inner: IrqSpinLock::new(inner),
+            pending_tx_frames: AtomicUsize::new(initial),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> SyncedNetStackGuard<'_> {
+        SyncedNetStackGuard {
+            guard: self.inner.lock(),
+            pending_tx_frames: &self.pending_tx_frames,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pending_tx_frame_count(&self) -> usize {
+        self.pending_tx_frames.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) struct SyncedNetStackGuard<'a> {
+    guard: IrqSpinGuard<'a, NetStackInner>,
+    pending_tx_frames: &'a AtomicUsize,
+}
+
+impl Deref for SyncedNetStackGuard<'_> {
+    type Target = NetStackInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for SyncedNetStackGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for SyncedNetStackGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.pending_tx_frames
+            .store(self.guard.nic_tx_queue.len(), Ordering::Release);
+    }
+}
+
 /// Thread-safe Network Stack + BSD Socket Table + Darwin `/dev/pf` Stateful Packet Filter Firewall.
 pub struct NetStack {
     pub pf: PfFirewall,
-    pub(crate) inner: IrqSpinLock<NetStackInner>,
+    pub(crate) inner: SyncedTxQueueLock,
 }
 
 impl NetStack {
@@ -160,7 +222,7 @@ impl NetStack {
         arp.insert([127, 0, 0, 1], [0, 0, 0, 0, 0, 1]);
         Self {
             pf: PfFirewall::new(),
-            inner: IrqSpinLock::new(NetStackInner {
+            inner: SyncedTxQueueLock::new(NetStackInner {
                 next_sock_id: 1,
                 ephemeral_port: EPHEMERAL_PORT_MIN,
                 ip_ident: 1,
@@ -237,8 +299,26 @@ impl NetStack {
         g.nic_tx_queue.push_back(frame);
     }
 
+    /// Lock-free check indicating whether at least one Ethernet frame is queued for NIC TX.
+    #[inline]
+    pub fn has_pending_tx_frames(&self) -> bool {
+        self.inner.pending_tx_frame_count() != 0
+    }
+
+    /// Lock-free snapshot of the number of Ethernet frames currently queued for NIC TX.
+    #[inline]
+    pub fn pending_tx_frame_count(&self) -> usize {
+        self.inner.pending_tx_frame_count()
+    }
+
     pub fn drain_nic_tx_frames(&self) -> Vec<Vec<u8>> {
+        if !self.has_pending_tx_frames() {
+            return Vec::new();
+        }
         let mut g = self.inner.lock();
+        if g.nic_tx_queue.is_empty() {
+            return Vec::new();
+        }
         g.nic_tx_queue.drain(..).collect()
     }
 }

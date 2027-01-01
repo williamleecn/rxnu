@@ -18,15 +18,13 @@ impl SkywalkSubsystem {
         }
 
         let (chan_id, nx_rec) = {
-            let mut g = self.inner.lock();
-            let nx = g.nexuses.get(&ch_init.ci_nx_uuid).cloned().ok_or(Errno::Enoent)?;
+            let m = self.meta.read();
+            let nx = m.nexuses.get(&ch_init.ci_nx_uuid).cloned().ok_or(Errno::Enoent)?;
             if nx.nexus_type == NEXUS_TYPE_USER_PIPE && ch_init.ci_nx_port > 1 { return Err(Errno::Einval); }
-            if g.channels.values().any(|c| c.nx_uuid == ch_init.ci_nx_uuid && c.nx_port == ch_init.ci_nx_port) {
+            if m.channel_ports.contains_key(&(ch_init.ci_nx_uuid, ch_init.ci_nx_port)) {
                 return Err(Errno::Ebusy);
             }
-            let cid = g.next_chan_id;
-            g.next_chan_id = g.next_chan_id.saturating_add(1);
-            (cid, nx)
+            (self.next_chan_id.fetch_add(1, Ordering::Relaxed), nx)
         };
 
         let backing = PosixShmObject::new(format!("/skywalk/channel/{}", chan_id), 0o600);
@@ -56,85 +54,147 @@ impl SkywalkSubsystem {
             va
         };
 
-        let mut g = self.inner.lock();
-        if !g.nexuses.contains_key(&ch_init.ci_nx_uuid) {
-            let _ = proc.task.vm.lock().unmap_range(arena_vaddr, SKYWALK_ARENA_BYTES);
-            return Err(Errno::Enoent);
-        }
-        if g.channels.values().any(|c| c.nx_uuid == ch_init.ci_nx_uuid && c.nx_port == ch_init.ci_nx_port) {
-            let _ = proc.task.vm.lock().unmap_range(arena_vaddr, SKYWALK_ARENA_BYTES);
-            return Err(Errno::Ebusy);
-        }
-        g.channels.insert(chan_id, SkywalkChannelRecord {
-            chan_handle: chan_id, owner_pid: proc.pid, nx_uuid: ch_init.ci_nx_uuid,
-            nx_port: ch_init.ci_nx_port, ring_id: ch_init.ci_ring_id, ch_mode: ch_init.ci_ch_mode,
-            num_tx_rings: nx_rec.tx_rings, num_rx_rings: nx_rec.rx_rings,
-            tx_slots: nx_rec.tx_slots, rx_slots: nx_rec.rx_slots, slot_bytes: nx_rec.slot_bytes,
-            arena_vaddr, use_hw, backing, tx_synced_pkts: 0, rx_deposited_pkts: 0,
-            rx_synced_pkts: 0, en1_bridged_pkts: 0, tx_lowat_thresh: 1, rx_lowat_thresh: 1, if_adv_interval: 100,
+        let entry = Arc::new(SkywalkChannelEntry {
+            chan_handle: chan_id,
+            owner_pid: proc.pid,
+            nx_uuid: ch_init.ci_nx_uuid,
+            nx_port: ch_init.ci_nx_port,
+            num_tx_rings: nx_rec.tx_rings,
+            num_rx_rings: nx_rec.rx_rings,
+            tx_slots: nx_rec.tx_slots,
+            rx_slots: nx_rec.rx_slots,
+            slot_bytes: nx_rec.slot_bytes,
+            arena_vaddr,
+            use_hw,
+            backing,
+            ring_lock: IrqRwLock::new(()),
+            tx_synced_pkts: AtomicU64::new(0),
+            rx_deposited_pkts: AtomicU64::new(0),
+            rx_synced_pkts: AtomicU64::new(0),
+            en1_bridged_pkts: AtomicU64::new(0),
+            tx_lowat_thresh: AtomicU32::new(1),
+            rx_lowat_thresh: AtomicU32::new(1),
+            if_adv_interval: AtomicU32::new(100),
         });
-        self.telemetry.write(g.snapshot());
+
+        let port_key = (ch_init.ci_nx_uuid, ch_init.ci_nx_port);
+        let insert_res = {
+            let mut m = self.meta.write();
+            if !m.nexuses.contains_key(&ch_init.ci_nx_uuid) {
+                Err(Errno::Enoent)
+            } else if m.channel_ports.contains_key(&port_key) {
+                Err(Errno::Ebusy)
+            } else {
+                m.channel_ports.insert(port_key, chan_id);
+                self.channel_shard(chan_id).channels.write().insert(chan_id, entry);
+                Ok(())
+            }
+        };
+        if let Err(err) = insert_res {
+            let _ = proc.task.vm.lock().unmap_range(arena_vaddr, SKYWALK_ARENA_BYTES);
+            return Err(err);
+        }
+        self.active_channels_count.fetch_add(1, Ordering::Relaxed);
+        self.publish_telemetry();
         Ok(chan_id)
     }
 
     pub fn close_nexus_ctl_handle(&self, ctl_handle: u64) {
-        let mut g = self.inner.lock();
-        if g.controllers.remove(&ctl_handle).is_some() { self.telemetry.write(g.snapshot()); }
+        let removed = self.meta.write().controllers.remove(&ctl_handle).is_some();
+        if removed {
+            self.publish_telemetry();
+        }
     }
 
     pub fn close_channel_handle(&self, chan_handle: u64) {
-        let mut g = self.inner.lock();
-        if g.channels.remove(&chan_handle).is_some() { self.telemetry.write(g.snapshot()); }
+        let removed = self.channel_shard(chan_handle).channels.write().remove(&chan_handle);
+        if let Some(ch) = removed {
+            let mut m = self.meta.write();
+            let port_key = (ch.nx_uuid, ch.nx_port);
+            if m.channel_ports.get(&port_key).copied() == Some(chan_handle) {
+                m.channel_ports.remove(&port_key);
+            }
+            drop(m);
+            self.active_channels_count.fetch_sub(1, Ordering::Relaxed);
+            self.publish_telemetry();
+        }
     }
 
     pub fn cleanup_for_pid(&self, pid: u32) {
-        let mut g = self.inner.lock();
-        let before = (g.controllers.len(), g.providers.len(), g.nexuses.len(), g.channels.len());
-        {
-            let SkywalkInner { controllers, providers, nexuses, channels, .. } = &mut *g;
-            channels.retain(|_, c| c.owner_pid != pid);
-            controllers.retain(|_, c| c.owner_pid != pid);
-            nexuses.retain(|nx_id, n| n.owner_pid != pid || channels.values().any(|c| &c.nx_uuid == nx_id));
-            providers.retain(|p_id, p| p.owner_pid != pid || nexuses.values().any(|n| &n.prov_uuid == p_id));
+        let mut removed_channels: Vec<Arc<SkywalkChannelEntry>> = Vec::new();
+        for shard in &self.channel_shards {
+            let mut g = shard.channels.write();
+            let to_drop: Vec<u64> = g.values().filter(|c| c.owner_pid == pid).map(|c| c.chan_handle).collect();
+            for cid in to_drop {
+                if let Some(ch) = g.remove(&cid) {
+                    removed_channels.push(ch);
+                }
+            }
         }
-        if before != (g.controllers.len(), g.providers.len(), g.nexuses.len(), g.channels.len()) {
-            self.telemetry.write(g.snapshot());
+        let dropped_ch_count = removed_channels.len() as u64;
+        let changed = {
+            let mut m = self.meta.write();
+            let before = (m.controllers.len(), m.providers.len(), m.nexuses.len());
+            for ch in &removed_channels {
+                let port_key = (ch.nx_uuid, ch.nx_port);
+                if m.channel_ports.get(&port_key).copied() == Some(ch.chan_handle) {
+                    m.channel_ports.remove(&port_key);
+                }
+            }
+            m.controllers.retain(|_, c| c.owner_pid != pid);
+            let SkywalkMeta { providers, nexuses, channel_ports, .. } = &mut *m;
+            nexuses.retain(|nx_id, n| n.owner_pid != pid || channel_ports.keys().any(|(u, _)| u == nx_id));
+            providers.retain(|p_id, p| p.owner_pid != pid || nexuses.values().any(|n| &n.prov_uuid == p_id));
+            self.providers_count.store(providers.len() as u64, Ordering::Relaxed);
+            self.nexuses_count.store(nexuses.len() as u64, Ordering::Relaxed);
+            dropped_ch_count > 0 || before != (m.controllers.len(), m.providers.len(), m.nexuses.len())
+        };
+        if dropped_ch_count > 0 {
+            self.active_channels_count.fetch_sub(dropped_ch_count, Ordering::Relaxed);
+        }
+        if changed {
+            self.publish_telemetry();
         }
     }
 
     /// Deposits an incoming external `en1` `VirtIO-Net` Ethernet frame into all active `NEXUS_TYPE_NET_IF` channels.
     pub fn inject_en1_rx_frame(&self, frame_bytes: &[u8]) -> usize {
         if frame_bytes.is_empty() { return 0; }
-        let targets: Vec<PeerEndpointTarget> = {
-            let g = self.inner.lock();
-            g.channels.values()
-                .filter(|c| g.nexuses.get(&c.nx_uuid).map(|n| n.nexus_type == NEXUS_TYPE_NET_IF && n.en1_bridge_enabled).unwrap_or(false))
-                .map(|c| PeerEndpointTarget {
-                    chan_handle: c.chan_handle, backing: Arc::clone(&c.backing),
-                    use_hw: c.use_hw, rx_slots: c.rx_slots, slot_bytes: c.slot_bytes,
-                }).collect()
+        let enabled_netifs: Vec<[u8; SKYWALK_UUID_BYTES]> = {
+            let m = self.meta.read();
+            m.nexuses.values()
+                .filter(|n| n.nexus_type == NEXUS_TYPE_NET_IF && n.en1_bridge_enabled)
+                .map(|n| n.nx_uuid)
+                .collect()
         };
-        let mut delivered = Vec::new();
-        for t in &targets {
-            if deposit_packet_into_rx_ring(&t.backing, t.use_hw, t.rx_slots, t.slot_bytes, frame_bytes) {
-                delivered.push(t.chan_handle);
-            }
+        if enabled_netifs.is_empty() {
+            return 0;
         }
-        if !delivered.is_empty() {
-            let mut g = self.inner.lock();
-            let count = delivered.len() as u64;
-            g.ring_rx_pkts = g.ring_rx_pkts.saturating_add(count);
-            g.ring_bytes = g.ring_bytes.saturating_add((frame_bytes.len() as u64).saturating_mul(count));
-            g.en1_bridged_pkts = g.en1_bridged_pkts.saturating_add(count);
-            for cid in &delivered {
-                if let Some(ch) = g.channels.get_mut(cid) {
-                    ch.rx_deposited_pkts = ch.rx_deposited_pkts.saturating_add(1);
-                    ch.rx_synced_pkts = ch.rx_deposited_pkts;
-                    ch.en1_bridged_pkts = ch.en1_bridged_pkts.saturating_add(1);
+        let mut targets: Vec<PeerEndpointTarget> = Vec::new();
+        for shard in &self.channel_shards {
+            let g = shard.channels.read();
+            for ch in g.values() {
+                if enabled_netifs.contains(&ch.nx_uuid) {
+                    targets.push(PeerEndpointTarget { entry: Arc::clone(ch) });
                 }
             }
-            self.telemetry.write(g.snapshot());
         }
-        delivered.len()
+        let mut delivered = 0u64;
+        for t in &targets {
+            let _rl = t.entry.ring_lock.write();
+            if deposit_packet_into_rx_ring(&t.entry.backing, t.entry.use_hw, t.entry.rx_slots, t.entry.slot_bytes, frame_bytes) {
+                let d = t.entry.rx_deposited_pkts.fetch_add(1, Ordering::Relaxed) + 1;
+                t.entry.rx_synced_pkts.store(d, Ordering::Relaxed);
+                t.entry.en1_bridged_pkts.fetch_add(1, Ordering::Relaxed);
+                delivered += 1;
+            }
+        }
+        if delivered > 0 {
+            self.ring_rx_pkts.fetch_add(delivered, Ordering::Relaxed);
+            self.ring_bytes.fetch_add((frame_bytes.len() as u64).saturating_mul(delivered), Ordering::Relaxed);
+            self.en1_bridged_pkts.fetch_add(delivered, Ordering::Relaxed);
+            self.publish_telemetry();
+        }
+        delivered as usize
     }
 }

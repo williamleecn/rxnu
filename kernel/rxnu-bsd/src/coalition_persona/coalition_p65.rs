@@ -12,8 +12,8 @@ impl CoalitionPersonaSubsystem {
         let flavor = frame.arg0_rdi as u32;
         let raw_cid = Self::read_cid_param(proc, frame.arg1_rsi)?;
         let cid = if raw_cid == 0 {
-            self.pid_coalition
-                .lock()
+            self.pid_coalition_shard(proc.pid)
+                .read()
                 .get(&proc.pid)
                 .copied()
                 .unwrap_or(COALITION_ID_KERNEL)
@@ -38,8 +38,8 @@ impl CoalitionPersonaSubsystem {
         match flavor {
             COALITION_INFO_RESOURCE_USAGE => {
                 let snap = self
-                    .coalitions
-                    .lock()
+                    .coalition_shard(cid)
+                    .read()
                     .get(&cid)
                     .cloned()
                     .ok_or(Errno::Esrch)?;
@@ -95,7 +95,7 @@ impl CoalitionPersonaSubsystem {
                     .lock()
                     .read_user_cstring(buf_va, req_sz.clamp(1, 64))
                     .map_err(Errno::from_kern_return)?;
-                let mut g = self.coalitions.lock();
+                let mut g = self.coalition_shard(cid).write();
                 let ent = g.get_mut(&cid).ok_or(Errno::Esrch)?;
                 ent.name = name;
                 Ok(0)
@@ -112,15 +112,15 @@ impl CoalitionPersonaSubsystem {
                 } else {
                     buf_va
                 };
-                let mut g = self.coalitions.lock();
+                let mut g = self.coalition_shard(cid).write();
                 let ent = g.get_mut(&cid).ok_or(Errno::Esrch)?;
                 ent.efficient = (eff_flags & COALITION_FLAGS_EFFICIENT) != 0;
                 Ok(0)
             }
             COALITION_INFO_GET_DEBUG_INFO => {
                 let snap = self
-                    .coalitions
-                    .lock()
+                    .coalition_shard(cid)
+                    .read()
                     .get(&cid)
                     .cloned()
                     .ok_or(Errno::Esrch)?;
@@ -154,7 +154,7 @@ impl CoalitionPersonaSubsystem {
                 .read_user_bytes(frame.arg2_rdx, 8)
                 .map_err(Errno::from_kern_return)?;
             let lim = i64::from_le_bytes(b.try_into().unwrap());
-            if let Some(ent) = self.coalitions.lock().get_mut(&cid) {
+            if let Some(ent) = self.coalition_shard(cid).write().get_mut(&cid) {
                 ent.logical_writes_limit = lim;
             }
         }
@@ -163,8 +163,8 @@ impl CoalitionPersonaSubsystem {
 
     /// Formats `sysctl kern.coalition_persona_summary` (`[1, 149]`).
     pub fn telemetry_summary(&self) -> String {
-        let active_coals = self.coalitions.lock().len();
-        let active_pers = self.personas.lock().len();
+        let active_coals: usize = self.coalitions.iter().map(|s| s.0.read().len()).sum();
+        let active_pers: usize = self.personas.iter().map(|s| s.0.read().len()).sum();
         format!(
             "active_coalitions={} created={} terminated={} reaped={} info_calls={} active_personas={} personas_alloc={} personas_dealloc={} persona_ops={}",
             active_coals,

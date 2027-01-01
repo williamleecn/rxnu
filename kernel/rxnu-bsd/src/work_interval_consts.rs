@@ -30,16 +30,21 @@ pub const WORK_INTERVAL_TYPE_MASK: u32 = 0xF000_0000;
 pub const WORK_INTERVAL_TYPE_DEFAULT: u32 = 0x0 << 28;
 pub const WORK_INTERVAL_TYPE_COREAUDIO: u32 = 0x1 << 28;
 pub const WORK_INTERVAL_TYPE_COREANIMATION: u32 = 0x2 << 28;
+pub const WORK_INTERVAL_TYPE_CA_RENDER_SERVER: u32 = 0x2 << 28;
 pub const WORK_INTERVAL_TYPE_CA_CLIENT: u32 = 0x3 << 28;
 pub const WORK_INTERVAL_TYPE_HID_DELIVERY: u32 = 0x4 << 28;
 pub const WORK_INTERVAL_TYPE_COREMEDIA: u32 = 0x5 << 28;
 pub const WORK_INTERVAL_TYPE_ARKIT: u32 = 0x6 << 28;
 pub const WORK_INTERVAL_TYPE_FRAME_COMPOSITOR: u32 = 0x7 << 28;
+pub const WORK_INTERVAL_TYPE_LAST: u32 = 0xF << 28;
 
 pub const WORK_INTERVAL_NOTIFICATION_SIZE: usize = 40;
 pub const WORK_INTERVAL_CREATE_PARAMS_SIZE: usize = 16;
 pub const WORK_INTERVAL_WORKLOAD_ID_PARAMS_SIZE: usize = 32;
 pub const WORK_INTERVAL_INSTANCE_DATA_SIZE: usize = 96;
+
+/// Number of 64-byte cache-line-aligned `IrqRwLock` shards backing `WorkIntervalSubsystem`.
+pub const WORK_INTERVAL_SHARDS: usize = 16;
 
 /// `kqueue_workloop_ctl` (`#530`) commands & flags (`xnu/bsd/pthread/workqueue_syscalls.h`).
 pub const KQ_WORKLOOP_CREATE: u64 = 0x01;

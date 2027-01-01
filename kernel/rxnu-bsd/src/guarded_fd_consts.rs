@@ -86,3 +86,25 @@ pub const fn decode_exc_guard_code(code: u64) -> (u32, u32, i32) {
     let target_fd = (code & EXC_GUARD_TARGET_MASK) as u32 as i32;
     (guard_type, flavor, target_fd)
 }
+
+/// Number of 64B cache-aligned `IrqRwLock` shards partitioning the `(pid, fd)` guard map.
+pub const GUARDED_FD_SHARD_COUNT: usize = 16;
+
+/// Bitmask for selecting a shard (`GUARDED_FD_SHARD_COUNT - 1`).
+pub const GUARDED_FD_SHARD_MASK: usize = GUARDED_FD_SHARD_COUNT - 1;
+
+/// SplitMix64 hash over `(pid, fd)` for balanced shard distribution across the 16 guard shards.
+#[inline]
+pub const fn splitmix64_guard_key(pid: u32, fd: i32) -> u64 {
+    let mut z = (((pid as u64) << 32) | ((fd as u32) as u64))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Returns the shard index in `0..GUARDED_FD_SHARD_COUNT` for `(pid, fd)`.
+#[inline]
+pub const fn guarded_fd_shard_index(pid: u32, fd: i32) -> usize {
+    (splitmix64_guard_key(pid, fd) as usize) & GUARDED_FD_SHARD_MASK
+}

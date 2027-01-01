@@ -13,10 +13,11 @@
 #[path = "guarded_fd_p64.rs"]
 mod guarded_fd_p64;
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 
 use crate::errno::{BsdResult, Errno};
 use crate::guarded_fd_consts::*;
@@ -108,9 +109,32 @@ impl GuardViolationRing {
     }
 }
 
-/// Kernel-wide Darwin `guarded_fd` validation, `EXC_GUARD` (`GUARD_TYPE_FD`) violation ring,
-/// and `sysctl kern.guarded_fd_summary` (`[1, 156]`) telemetry subsystem.
+/// Stored guard token and protection bitmask for a single `(pid, fd)` descriptor key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FdGuardEntry {
+    pub guard_id: u64,
+    pub guard_flags: u32,
+}
+
+/// 64-byte cache-line-aligned `IrqRwLock` shard protecting a subset of `(pid, fd)` guards.
+#[repr(align(64))]
+pub struct GuardedFdShard {
+    pub(crate) map: IrqRwLock<BTreeMap<(u32, i32), FdGuardEntry>>,
+}
+
+impl GuardedFdShard {
+    pub const fn new() -> Self {
+        Self {
+            map: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+/// Kernel-wide Darwin `guarded_fd` validation, 16-shard 64B-aligned `(pid, fd)` guard map,
+/// `EXC_GUARD` (`GUARD_TYPE_FD`) violation ring, and `sysctl kern.guarded_fd_summary` (`[1, 156]`).
 pub struct GuardedFdSubsystem {
+    shards: [GuardedFdShard; GUARDED_FD_SHARD_COUNT],
+    active_guards: AtomicUsize,
     ring: IrqSpinLock<GuardViolationRing>,
     guarded_opens: AtomicU64,
     guarded_closes: AtomicU64,
@@ -136,6 +160,8 @@ impl Default for GuardedFdSubsystem {
 impl GuardedFdSubsystem {
     pub const fn new() -> Self {
         Self {
+            shards: [const { GuardedFdShard::new() }; GUARDED_FD_SHARD_COUNT],
+            active_guards: AtomicUsize::new(0),
             ring: IrqSpinLock::new(GuardViolationRing::new()),
             guarded_opens: AtomicU64::new(0),
             guarded_closes: AtomicU64::new(0),
@@ -219,8 +245,14 @@ impl GuardedFdSubsystem {
     }
 
     /// Checks `#6 close` / `#399 close_nocancel` against `GUARD_CLOSE`.
+    /// Zero-lock fast path when `active_guards == 0` and descriptor has no `GUARD_CLOSE` flag.
     #[inline]
     pub fn check_unguarded_close(&self, pid: u32, fd: i32, entry: &FdEntry) -> BsdResult<()> {
+        if self.active_guards.load(Ordering::Acquire) == 0
+            && (entry.guard_flags & GUARD_CLOSE) == 0
+        {
+            return Ok(());
+        }
         if (entry.guard_flags & GUARD_CLOSE) != 0 {
             self.record_violation(pid, fd, KGUARD_EXC_CLOSE, entry.guard_id, 0);
             return Err(Errno::Eperm);
@@ -231,7 +263,7 @@ impl GuardedFdSubsystem {
     /// Checks `#442 guarded_close_np(fd, &guard)`:
     /// - Unguarded descriptor (`entry.guard_id == 0`) -> `Err(Errno::Einval)`.
     /// - `supplied_guard != entry.guard_id` -> records `KGUARD_EXC_MISMATCH`, returns `Err(Errno::Eperm)`.
-    /// - Matching guard -> increments `guarded_closes` and returns `Ok(())`.
+    /// - Matching guard -> removes any sharded entry, increments `guarded_closes`, returns `Ok(())`.
     #[inline]
     pub fn check_guarded_close(
         &self,
@@ -246,6 +278,9 @@ impl GuardedFdSubsystem {
         if supplied_guard != entry.guard_id {
             self.record_violation(pid, fd, KGUARD_EXC_MISMATCH, entry.guard_id, supplied_guard);
             return Err(Errno::Eperm);
+        }
+        if self.active_guards.load(Ordering::Acquire) != 0 {
+            let _ = self.remove_guard(pid, fd);
         }
         self.guarded_closes.fetch_add(1, Ordering::Relaxed);
         Ok(())
