@@ -68,20 +68,16 @@ impl XnuSyscallRouter {
                 changes.push(KeventWire::decode(chunk)?);
             }
         }
-        let mut ready = {
-            let fds_guard = proc.fds.lock();
-            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
-            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            kq.process_kevent_with_vnode_sock(
-                &proc.task.ipc.lock(),
-                Some(&poll_cb),
-                Some(&sock_cb),
-                Some(&vnode_cb),
-                &changes,
-                nevents,
-            )
-        };
+        let q_changes: Vec<KeventQosWire> = changes.iter().map(|c| KeventQosWire {
+            ident: c.ident, filter: c.filter, flags: c.flags, qos: 0, udata: c.udata,
+            fflags: c.fflags, xflags: 0, data: c.data, ext: [0; 4],
+        }).collect();
+        let probe = super::KqProbeSnapshot::capture(proc, &kq, &q_changes);
+        let mut ready: Vec<KeventWire> = probe
+            .eval(&kq, None, &q_changes, nevents, false, None)
+            .into_iter()
+            .map(|q| KeventWire { ident: q.ident, filter: q.filter, flags: q.flags, fflags: q.fflags, data: q.data, udata: q.udata })
+            .collect();
         let mut late_proc = false;
         for c in &changes {
             if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
@@ -95,18 +91,9 @@ impl XnuSyscallRouter {
             }
         }
         if late_proc && ready.len() < nevents {
-            let fds_guard = proc.fds.lock();
-            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
-            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            ready.extend(kq.process_kevent_with_vnode_sock(
-                &proc.task.ipc.lock(),
-                Some(&poll_cb),
-                Some(&sock_cb),
-                Some(&vnode_cb),
-                &[],
-                nevents - ready.len(),
-            ));
+            ready.extend(probe.eval(&kq, None, &[], nevents - ready.len(), false, None).into_iter().map(|q| {
+                KeventWire { ident: q.ident, filter: q.filter, flags: q.flags, fflags: q.fflags, data: q.data, udata: q.udata }
+            }));
         }
         if ev_ptr != 0 && !ready.is_empty() {
             let mut out_bytes = Vec::with_capacity(ready.len() * KeventWire::SIZE);
@@ -119,16 +106,20 @@ impl XnuSyscallRouter {
                 .write_user_bytes(ev_ptr, &out_bytes)
                 .map_err(Errno::from_kern_return)?;
         }
-        if !changes.is_empty() || !ready.is_empty() || kq.is_empty() {
-            let ch_t: Vec<(i16, u64, u16, u64)> = changes
-                .iter()
-                .map(|w| (w.filter, w.ident, w.flags, w.udata))
-                .collect();
-            let del_t: Vec<(i16, u64, u16, u64, i64)> = ready
-                .iter()
-                .map(|w| (w.filter, w.ident, w.flags, w.udata, w.data))
-                .collect();
+        if !changes.is_empty() || !ready.is_empty() {
+            let ch_t: Vec<(i16, u64, u16, u64)> = if changes.is_empty() {
+                Vec::new()
+            } else {
+                changes.iter().map(|w| (w.filter, w.ident, w.flags, w.udata)).collect()
+            };
+            let del_t: Vec<(i16, u64, u16, u64, i64)> = if ready.is_empty() {
+                Vec::new()
+            } else {
+                ready.iter().map(|w| (w.filter, w.ident, w.flags, w.udata, w.data)).collect()
+            };
             RamFs::record_kqueue_uptr_tuples(&kq, &ch_t, &del_t, false);
+        } else if kq.is_empty() {
+            RamFs::record_kqueue_uptr_tuples(&kq, &[], &[], false);
         }
         let wait_ns = if !ready.is_empty() || nevents == 0 {
             Some(0)
@@ -200,7 +191,7 @@ impl XnuSyscallRouter {
                 )
             }
         };
-        let kq = if kq_fd == -1 || (kevent64_flags & 0x0020) != 0 {
+        let kq = if kq_fd == -1 || (kevent64_flags & crate::kqueue::KEVENT_FLAG_WORKQ) != 0 {
             let wk = Arc::clone(&proc.workq_kqueue.lock());
             proc.vfs.bind_proc_egid_and_workq(proc.pid, &proc.egid, &wk);
             wk
@@ -219,20 +210,16 @@ impl XnuSyscallRouter {
                 changes.push(Kevent64Wire::decode(chunk)?);
             }
         }
-        let mut ready = {
-            let fds_guard = proc.fds.lock();
-            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
-            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            kq.process_kevent64_with_vnode_sock(
-                &proc.task.ipc.lock(),
-                Some(&poll_cb),
-                Some(&sock_cb),
-                Some(&vnode_cb),
-                &changes,
-                nevents,
-            )
-        };
+        let q64_changes: Vec<KeventQosWire> = changes.iter().map(|c| KeventQosWire {
+            ident: c.ident, filter: c.filter, flags: c.flags, qos: 0, udata: c.udata,
+            fflags: c.fflags, xflags: 0, data: c.data, ext: [c.ext[0], c.ext[1], 0, 0],
+        }).collect();
+        let probe = super::KqProbeSnapshot::capture(proc, &kq, &q64_changes);
+        let mut ready: Vec<Kevent64Wire> = probe
+            .eval(&kq, None, &q64_changes, nevents, false, None)
+            .into_iter()
+            .map(|q| Kevent64Wire { ident: q.ident, filter: q.filter, flags: q.flags, fflags: q.fflags, data: q.data, udata: q.udata, ext: [q.ext[0], q.ext[1]] })
+            .collect();
         let mut late_proc = false;
         for c in &changes {
             if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
@@ -246,18 +233,9 @@ impl XnuSyscallRouter {
             }
         }
         if late_proc && ready.len() < nevents {
-            let fds_guard = proc.fds.lock();
-            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
-            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            ready.extend(kq.process_kevent64_with_vnode_sock(
-                &proc.task.ipc.lock(),
-                Some(&poll_cb),
-                Some(&sock_cb),
-                Some(&vnode_cb),
-                &[],
-                nevents - ready.len(),
-            ));
+            ready.extend(probe.eval(&kq, None, &[], nevents - ready.len(), false, None).into_iter().map(|q| {
+                Kevent64Wire { ident: q.ident, filter: q.filter, flags: q.flags, fflags: q.fflags, data: q.data, udata: q.udata, ext: [q.ext[0], q.ext[1]] }
+            }));
         }
         if err_only {
             ready.retain(|ev| (ev.flags & crate::kqueue::EV_ERROR) != 0 && ev.data != 0);
@@ -358,16 +336,20 @@ impl XnuSyscallRouter {
                 .write_user_bytes(ev_ptr, &out_bytes)
                 .map_err(Errno::from_kern_return)?;
         }
-        if !changes.is_empty() || !ready.is_empty() || kq.is_empty() {
-            let ch_t: Vec<(i16, u64, u16, u64)> = changes
-                .iter()
-                .map(|w| (w.filter, w.ident, w.flags, w.udata))
-                .collect();
-            let del_t: Vec<(i16, u64, u16, u64, i64)> = ready
-                .iter()
-                .map(|w| (w.filter, w.ident, w.flags, w.udata, w.data))
-                .collect();
+        if !changes.is_empty() || !ready.is_empty() {
+            let ch_t: Vec<(i16, u64, u16, u64)> = if changes.is_empty() {
+                Vec::new()
+            } else {
+                changes.iter().map(|w| (w.filter, w.ident, w.flags, w.udata)).collect()
+            };
+            let del_t: Vec<(i16, u64, u16, u64, i64)> = if ready.is_empty() {
+                Vec::new()
+            } else {
+                ready.iter().map(|w| (w.filter, w.ident, w.flags, w.udata, w.data)).collect()
+            };
             RamFs::record_kqueue_uptr_tuples(&kq, &ch_t, &del_t, false);
+        } else if kq.is_empty() {
+            RamFs::record_kqueue_uptr_tuples(&kq, &[], &[], false);
         }
         let wait_ns = if !ready.is_empty() || nevents == 0 || (kevent64_flags & 0x0003) != 0 {
             Some(0)

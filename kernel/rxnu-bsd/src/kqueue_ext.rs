@@ -76,7 +76,8 @@ impl KqueueInstance {
     #[allow(clippy::too_many_arguments)]
     fn process_qos_inner(
         &self,
-        ipc: &IpcSpace,
+        ipc: Option<&IpcSpace>,
+        mp_snap: Option<&MachPortPollSnapshot>,
         fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
         fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
         fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
@@ -350,14 +351,18 @@ impl KqueueInstance {
 
         if max_events == 0 || error_events_only || ready.len() >= max_events {
             if !changes.is_empty() {
-                self.refresh_summary(&g);
+                self.refresh_summary(&mut g);
             }
             return ready;
+        }
+        if !changes.is_empty() {
+            self.refresh_summary(&mut g);
         }
         let poll_now_ns = if changes.is_empty() { now_ns } else { monotonic_ns() };
         let polled = self.poll_ready_knotes(
             &mut g,
             ipc,
+            mp_snap,
             fd_poll,
             fd_sock_poll,
             fd_vnode_path,
@@ -368,7 +373,7 @@ impl KqueueInstance {
             in_flight_owner_tid,
         );
         if !changes.is_empty() || !polled.is_empty() {
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
         if ready.is_empty() {
             polled

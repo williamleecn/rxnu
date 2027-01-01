@@ -10,7 +10,6 @@ use super::{
     NOTE_EXITSTATUS, NOTE_FORK, NOTE_READCLOSED, NOTE_RENAME, NOTE_RESUME, NOTE_TRACK,
     NOTE_WL_THREAD_REQUEST, NOTE_WRITECLOSED, SOCKEV_CONNECTED, SOCKEV_DISCONNECTED,
 };
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rxnu_mach::{IpcSpace, PortName};
@@ -71,7 +70,7 @@ impl KqueueInstance {
             g.entry(ckey).or_insert(ckn);
         }
         if changed || g.range((EVFILT_PROC, pid as u64, 0)..=(EVFILT_PROC, pid as u64, u64::MAX)).next().is_some() {
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
     }
 
@@ -94,7 +93,7 @@ impl KqueueInstance {
             changed = true;
         }
         if changed {
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
     }
 
@@ -118,7 +117,7 @@ impl KqueueInstance {
             }
         }
         if matched_any {
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
         matched_any
     }
@@ -143,7 +142,7 @@ impl KqueueInstance {
             }
         }
         if matched_any {
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
         matched_any
     }
@@ -172,8 +171,9 @@ impl KqueueInstance {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn poll_ready_knotes(
         &self,
-        g: &mut BTreeMap<(i16, u64, u64), Knote>,
-        ipc: &IpcSpace,
+        g: &mut super::KnoteTable,
+        ipc: Option<&IpcSpace>,
+        mp_snap: Option<&super::MachPortPollSnapshot>,
         fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
         fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
         fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
@@ -187,8 +187,10 @@ impl KqueueInstance {
         let mut oneshot_inline = [(0i16, 0u64, 0u64); 8];
         let mut oneshot_inline_len = 0usize;
         let mut oneshot_spill: Vec<(i16, u64, u64)> = Vec::new();
-
-        for (&key, kn) in g.iter_mut() {
+        let et_ns = self.earliest_timer_ns.load(core::sync::atomic::Ordering::Acquire);
+        let candidates = g.collect_poll_candidates(poll_now_ns, et_ns);
+        for key in candidates {
+            let Some(kn) = g.get_mut(&key) else { continue; };
             if ready.len() >= max_events {
                 break;
             }
@@ -329,23 +331,17 @@ impl KqueueInstance {
             }
 
             if kn.filter == EVFILT_MACHPORT {
-                let pname = PortName(kn.ident as u32);
+                let pid_raw = kn.ident as u32;
                 if (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0 {
-                    if let Some(member) = ipc.first_ready_member_on_port_or_pset(pname) {
-                        let data_val = member.raw() as i64;
-                        kn.data = data_val;
-                        kn.triggered = true;
-                    } else {
-                        kn.triggered = false;
-                    }
+                    let mbr = mp_snap.and_then(|s| s.first_ready_member(pid_raw)).or_else(|| {
+                        ipc.and_then(|sp| sp.first_ready_member_on_port_or_pset(PortName(pid_raw)))
+                    });
+                    kn.triggered = mbr.map(|m| { kn.data = m.raw() as i64; true }).unwrap_or(false);
                 } else {
-                    let pending = ipc.pending_messages_on_port_or_pset(pname).unwrap_or(0);
-                    if pending > 0 {
-                        kn.data = pending as i64;
-                        kn.triggered = true;
-                    } else {
-                        kn.triggered = false;
-                    }
+                    let cnt = mp_snap.map(|s| s.pending_count(pid_raw)).unwrap_or_else(|| {
+                        ipc.and_then(|sp| sp.pending_messages_on_port_or_pset(PortName(pid_raw)).ok()).unwrap_or(0)
+                    });
+                    kn.triggered = if cnt > 0 { kn.data = cnt as i64; true } else { false };
                 }
             }
 
@@ -461,6 +457,8 @@ impl KqueueInstance {
                 } else {
                     oneshot_spill.push(key);
                 }
+            } else {
+                g.sync_key_indices(key);
             }
         }
 
@@ -479,11 +477,13 @@ impl KqueueInstance {
                 }
             }
         }
-        for key in &oneshot_inline[..oneshot_inline_len] {
-            g.remove(key);
+        for &key in &oneshot_inline[..oneshot_inline_len] {
+            g.remove(&key);
+            g.sync_key_indices(key);
         }
-        for key in &oneshot_spill {
-            g.remove(key);
+        for &key in &oneshot_spill {
+            g.remove(&key);
+            g.sync_key_indices(key);
         }
         ready
     }

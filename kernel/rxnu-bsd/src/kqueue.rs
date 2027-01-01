@@ -13,11 +13,14 @@ mod kqueue_ext;
 mod kqueue_legacy;
 #[path = "kqueue_notify_poll.rs"]
 mod kqueue_notify_poll;
+#[path = "kqueue_ready_ext.rs"]
+mod kqueue_ready_ext;
+pub use kqueue_ready_ext::{KqueuePollTargets, MachPortPollSnapshot};
+use kqueue_ready_ext::KnoteTable;
 #[path = "kqueue_workloop.rs"]
 mod kqueue_workloop;
 
 pub use crate::kqueue_consts::*;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -103,7 +106,7 @@ pub(self) fn push_error_if_room(
 
 /// Kernel `kqueue` instance supporting `kevent` (`#363`), `kevent64` (`#369`) & `kevent_qos` (`#374`).
 pub struct KqueueInstance {
-    notes: IrqSpinLock<BTreeMap<(i16, u64, u64), Knote>>,
+    notes: IrqSpinLock<KnoteTable>,
     in_flight_oneshots: IrqSpinLock<Vec<(u64, i16, u64, u64)>>,
     wl_state_va: AtomicU64,
     owner_pid: AtomicU32,
@@ -120,7 +123,7 @@ pub struct KqueueInstance {
 impl KqueueInstance {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            notes: IrqSpinLock::new(BTreeMap::new()),
+            notes: IrqSpinLock::new(KnoteTable::new()),
             in_flight_oneshots: IrqSpinLock::new(Vec::new()),
             wl_state_va: AtomicU64::new(0),
             owner_pid: AtomicU32::new(0),
@@ -141,7 +144,8 @@ impl KqueueInstance {
     }
 
     /// Recomputes O(1) lock-free atomic summaries while holding `self.notes.lock()`.
-    fn refresh_summary(&self, g: &BTreeMap<(i16, u64, u64), Knote>) {
+    fn refresh_summary(&self, g: &mut KnoteTable) {
+        g.rebuild_indices();
         let mut vnodes = 0u32;
         let mut flags = 0u32;
         let mut mp_cnt = 0u32;
@@ -354,7 +358,7 @@ impl KqueueInstance {
                 if enabled && kn.defer_delete {
                     kn.triggered = true;
                 }
-                self.refresh_summary(&g);
+                self.refresh_summary(&mut g);
             }
             return;
         }
@@ -367,7 +371,7 @@ impl KqueueInstance {
             changed = true;
         }
         if changed {
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
     }
 
@@ -386,7 +390,7 @@ impl KqueueInstance {
                 && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
         });
         if g.len() != before {
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
         drop(g);
         self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _)| {

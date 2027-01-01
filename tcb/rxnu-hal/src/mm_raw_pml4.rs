@@ -10,18 +10,21 @@ pub struct PagePerms {
     pub executable: bool,
     pub user: bool,
     pub uncacheable: bool,
+    pub write_combining: bool,
 }
 
 impl PagePerms {
-    pub const KERNEL_RO: Self = Self { writable: false, executable: false, user: false, uncacheable: false };
-    pub const KERNEL_RW: Self = Self { writable: true, executable: false, user: false, uncacheable: false };
-    pub const KERNEL_RX: Self = Self { writable: false, executable: true, user: false, uncacheable: false };
-    pub const KERNEL_MMIO_UC: Self = Self { writable: true, executable: false, user: false, uncacheable: true };
-    pub const USER_RO_COMMPAGE: Self = Self { writable: false, executable: false, user: true, uncacheable: false };
-    pub const USER_RX: Self = Self { writable: false, executable: true, user: true, uncacheable: false };
-    pub const USER_RO: Self = Self { writable: false, executable: false, user: true, uncacheable: false };
-    pub const USER_RW: Self = Self { writable: true, executable: false, user: true, uncacheable: false };
-    pub const USER_RWX: Self = Self { writable: true, executable: true, user: true, uncacheable: false };
+    pub const KERNEL_RO: Self = Self { writable: false, executable: false, user: false, uncacheable: false, write_combining: false };
+    pub const KERNEL_RW: Self = Self { writable: true, executable: false, user: false, uncacheable: false, write_combining: false };
+    pub const KERNEL_RX: Self = Self { writable: false, executable: true, user: false, uncacheable: false, write_combining: false };
+    pub const KERNEL_MMIO_UC: Self = Self { writable: true, executable: false, user: false, uncacheable: true, write_combining: false };
+    /// Write-Combining (`IA32_PAT` PA4 = `0x01`, `PTE_PAT` = bit 7) for linear VRAM framebuffers.
+    pub const KERNEL_FB_WC: Self = Self { writable: true, executable: false, user: false, uncacheable: false, write_combining: true };
+    pub const USER_RO_COMMPAGE: Self = Self { writable: false, executable: false, user: true, uncacheable: false, write_combining: false };
+    pub const USER_RX: Self = Self { writable: false, executable: true, user: true, uncacheable: false, write_combining: false };
+    pub const USER_RO: Self = Self { writable: false, executable: false, user: true, uncacheable: false, write_combining: false };
+    pub const USER_RW: Self = Self { writable: true, executable: false, user: true, uncacheable: false, write_combining: false };
+    pub const USER_RWX: Self = Self { writable: true, executable: true, user: true, uncacheable: false, write_combining: false };
 
     #[inline]
     pub const fn to_pte_bits(self) -> Result<u64, HalError> {
@@ -29,7 +32,7 @@ impl PagePerms {
     }
 
     pub const fn to_pte_bits_allow_user_jit(self, allow_user_jit: bool) -> Result<u64, HalError> {
-        if self.writable && self.executable && !(allow_user_jit && self.user && !self.uncacheable) {
+        if self.writable && self.executable && !(allow_user_jit && self.user && !self.uncacheable && !self.write_combining) {
             return Err(HalError::WxViolation);
         }
         let mut bits = PTE_PRESENT;
@@ -41,6 +44,8 @@ impl PagePerms {
         }
         if self.uncacheable {
             bits |= PTE_PWT | PTE_PCD;
+        } else if self.write_combining {
+            bits |= PTE_PAT;
         }
         if !self.user {
             bits |= PTE_GLOBAL;
@@ -53,7 +58,7 @@ impl PagePerms {
 
     /// Encodes a borrowed immutable user read-only leaf PTE (`PTE_BORROWED_RO = 0x200`).
     pub const fn to_borrowed_ro_pte_bits(self) -> Result<u64, HalError> {
-        if self.writable || !self.user || self.uncacheable {
+        if self.writable || !self.user || self.uncacheable || self.write_combining {
             return Err(HalError::InvalidArgument);
         }
         match self.to_pte_bits() {

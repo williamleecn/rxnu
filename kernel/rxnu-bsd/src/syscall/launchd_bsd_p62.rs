@@ -221,7 +221,7 @@ impl XnuSyscallRouter {
             SYS_MAC_EXECVE => {
                 match proc.vfs.phase24.mac_exec_v23.handle_sys_mac_execve(proc, frame) {
                     Ok(v) => Ok(v),
-                    Err(Errno::Einval | Errno::Efault) if is_native && proc.pid == 1 => Ok(0),
+                    Err(Errno::Einval | Errno::Efault) if is_native && proc.pid == 1 && frame.arg0_rdi == 0 => Ok(0),
                     Err(e) => Err(e),
                 }
             }

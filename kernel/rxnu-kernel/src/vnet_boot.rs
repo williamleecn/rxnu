@@ -16,6 +16,9 @@ use rio_kit::{BusManager, IoRegistry, RegistryEntry};
 use rxnu_bsd::vfs::register_hw_vnet_hooks;
 use rxnu_hal::iommu::IntelVtdEngine;
 use rxnu_hal::kprintln;
+use rxnu_hal::smp_tlb::{
+    any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
+};
 use rxnu_hal::sync::IrqSpinLock;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -29,9 +32,12 @@ fn prod_hw_skywalk_en1_bridge_hook(eth_frame: &[u8]) -> Option<Vec<u8>> {
     if ctrl.transmit_ethernet_frame(eth_frame).is_err() {
         return None;
     }
-    for _ in 0..30_000 {
+    for poll_iter in 0..4_096u32 {
         if let Some(rx) = ctrl.poll_receive_ethernet_frame() {
             return Some(rx);
+        }
+        if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+            let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
         }
         core::hint::spin_loop();
     }

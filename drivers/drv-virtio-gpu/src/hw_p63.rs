@@ -12,6 +12,51 @@ use crate::{
     encode_transfer_to_host_2d,
 };
 
+fn rect_area(r: (u32, u32, u32, u32)) -> u64 {
+    (r.2 as u64).saturating_mul(r.3 as u64)
+}
+
+fn rect_union(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let min_x = a.0.min(b.0);
+    let min_y = a.1.min(b.1);
+    let max_x = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+    let max_y = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
+    (min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+fn coalesce_damage_rects(clipped: &[(u32, u32, u32, u32)]) -> Vec<(u32, u32, u32, u32)> {
+    if clipped.len() <= 1 {
+        return clipped.to_vec();
+    }
+    let mut bbox = clipped[0];
+    let mut sum_area = rect_area(clipped[0]);
+    for &r in &clipped[1..] {
+        bbox = rect_union(bbox, r);
+        sum_area = sum_area.saturating_add(rect_area(r));
+    }
+    if rect_area(bbox).saturating_mul(100) <= sum_area.saturating_mul(135) {
+        return alloc::vec![bbox];
+    }
+    let mut merged: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(clipped.len());
+    for &r in clipped {
+        let r_area = rect_area(r);
+        let mut combined = false;
+        for existing in &mut merged {
+            let u = rect_union(*existing, r);
+            let pair_sum = rect_area(*existing).saturating_add(r_area);
+            if rect_area(u).saturating_mul(100) <= pair_sum.saturating_mul(135) {
+                *existing = u;
+                combined = true;
+                break;
+            }
+        }
+        if !combined {
+            merged.push(r);
+        }
+    }
+    merged
+}
+
 impl VirtioGpuController {
     /// Maps `phys_pages` zero-copy into Intel VT-d Domain 7 and executes the full-frame
     /// VirtIO-GPU 2D hardware scanout pipeline!
@@ -163,6 +208,7 @@ impl VirtioGpuController {
             return Ok((st.damage_rect_flushes, st.page_flips));
         }
 
+        let coalesced = coalesce_damage_rects(&clipped);
         let full_frame_bytes = (width as u64) * (height as u64) * 4;
         let pitch_pixels = (stride_bytes / 4).max(width);
         let resource_id = surface_id.max(1);
@@ -176,7 +222,7 @@ impl VirtioGpuController {
             phys_pages,
         )?;
 
-        for &(rx, ry, eff_w, eff_h) in &clipped {
+        for &(rx, ry, eff_w, eff_h) in &coalesced {
             let byte_off = compute_damage_rect_byte_offset(stride_bytes, rx, ry);
             let transfer_cmd =
                 encode_transfer_to_host_2d(resource_id, byte_off, rx, ry, eff_w, eff_h);
@@ -195,7 +241,7 @@ impl VirtioGpuController {
             st.active_resource_id = resource_id;
         }
 
-        for &(rx, ry, eff_w, eff_h) in &clipped {
+        for &(rx, ry, eff_w, eff_h) in &coalesced {
             let flush_cmd = encode_resource_flush(resource_id, rx, ry, eff_w, eff_h);
             Self::submit_expect_ok_nodata_locked(&mut st, &flush_cmd)?;
         }

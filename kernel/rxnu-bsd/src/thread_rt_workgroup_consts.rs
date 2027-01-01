@@ -61,14 +61,25 @@ pub const THREAD_IOPOLICY: u32 = 6;
 /// `osfmk/mach/thread_policy.h`: `THREAD_POLICY_STATE` (`7`).
 pub const THREAD_POLICY_STATE: u32 = 7;
 
-/// `osfmk/mach/thread_policy.h`: `THREAD_QOS_POLICY` (`8`).
+/// Legacy Stage M128 alias (`8`); canonical XNU `thread_policy.h` value is `THREAD_QOS_POLICY_XNU` (`9`).
 pub const THREAD_QOS_POLICY: u32 = 8;
 
-/// `osfmk/mach/thread_policy.h`: `THREAD_THROUGHPUT_QOS_POLICY` (`9`, 1 `u32` word).
+/// Legacy Stage M128 alias (`9`) retained for `m128_thread_rt_workgroup_tests`.
+/// Canonical XNU `thread_policy.h` value is `THREAD_THROUGHPUT_QOS_POLICY_XNU` (`8`).
 pub const THREAD_THROUGHPUT_QOS_POLICY: u32 = 9;
 
-/// `osfmk/mach/thread_policy.h`: `THREAD_LATENCY_QOS_POLICY` (`10`, 1 `u32` word).
+/// Legacy Stage M128 alias (`10`) retained for `m128_thread_rt_workgroup_tests`.
+/// Canonical XNU `thread_policy.h` value is `THREAD_LATENCY_QOS_POLICY_XNU` (`7`).
 pub const THREAD_LATENCY_QOS_POLICY: u32 = 10;
+
+/// Canonical XNU `osfmk/mach/thread_policy.h` value `7` (`THREAD_LATENCY_QOS_POLICY`).
+pub const THREAD_LATENCY_QOS_POLICY_XNU: u32 = 7;
+
+/// Canonical XNU `osfmk/mach/thread_policy.h` value `8` (`THREAD_THROUGHPUT_QOS_POLICY`).
+pub const THREAD_THROUGHPUT_QOS_POLICY_XNU: u32 = 8;
+
+/// Canonical XNU `osfmk/mach/thread_policy.h` value `9` (`THREAD_QOS_POLICY`, matching `qos_clutch_consts.rs`).
+pub const THREAD_QOS_POLICY_XNU: u32 = 9;
 
 /// Word count (`1`) for `THREAD_EXTENDED_POLICY`.
 pub const THREAD_EXTENDED_POLICY_COUNT: usize = 1;

@@ -140,9 +140,17 @@ pub fn encode_darwin_rusage64(proc: &BsdProcess, who: i32) -> BsdResult<[u8; DAR
             let maj_f = vm.file_faults_resolved;
             (res_pages, min_f, maj_f)
         };
-        let now_ns = monotonic_ns().max(1_500_000);
-        let user_ns = (now_ns / 4).max(1_000_000);
-        let sys_ns = (now_ns / 8).max(500_000);
+        let (user_ns, sys_ns, nvcsw, nivcsw) = match crate::sched::proc_rusage::get_proc_cpu_accounting(proc.pid) {
+            Some((u, s, v, iv)) if u > 0 || s > 0 => (u.max(1_000), s.max(1_000), v.max(1), iv),
+            Some((_, _, v, iv)) => {
+                let now_ns = monotonic_ns().max(1_500_000);
+                ((now_ns / 4).max(1_000_000), (now_ns / 8).max(500_000), v.max(1), iv)
+            }
+            None => {
+                let now_ns = monotonic_ns().max(1_500_000);
+                ((now_ns / 4).max(1_000_000), (now_ns / 8).max(500_000), 1, 0)
+            }
+        };
         let ipc_msgs = proc.vfs.rlimit_ledger.effective_nofile_limit(proc.pid) as i64;
         write_i64_le(&mut ru, RU_OFF_UTIME_SEC, (user_ns / 1_000_000_000) as i64);
         write_i64_le(&mut ru, RU_OFF_UTIME_USEC, ((user_ns / 1_000) % 1_000_000) as i64);
@@ -153,7 +161,8 @@ pub fn encode_darwin_rusage64(proc: &BsdProcess, who: i32) -> BsdResult<[u8; DAR
         write_i64_le(&mut ru, RU_OFF_MAJFLT, majflt as i64);
         write_i64_le(&mut ru, RU_OFF_MSGSND, (ipc_msgs > 0) as i64);
         write_i64_le(&mut ru, RU_OFF_MSGRCV, (ipc_msgs > 0) as i64);
-        write_i64_le(&mut ru, RU_OFF_NVCSW, 1);
+        write_i64_le(&mut ru, RU_OFF_NVCSW, nvcsw as i64);
+        write_i64_le(&mut ru, RU_OFF_NIVCSW, nivcsw as i64);
     } else {
         let child_count = proc
             .vfs

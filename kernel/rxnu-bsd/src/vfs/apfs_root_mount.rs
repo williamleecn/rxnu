@@ -20,8 +20,39 @@ use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 16_384;
 const APFS_ROOT_METADATA_READAHEAD_BLOCKS: usize = 16;
 
-static GLOBAL_APFS_OID_PATH_MAP: IrqRwLock<BTreeMap<(u64, u64), String>> =
-    IrqRwLock::new(BTreeMap::new());
+struct OidPathFifoCache {
+    map: BTreeMap<(u64, u64), String>,
+    order: alloc::collections::VecDeque<(u64, u64)>,
+}
+
+impl OidPathFifoCache {
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), order: alloc::collections::VecDeque::new() }
+    }
+    fn get(&self, key: &(u64, u64)) -> Option<&String> {
+        self.map.get(key)
+    }
+    fn contains_key(&self, key: &(u64, u64)) -> bool {
+        self.map.contains_key(key)
+    }
+    fn insert_fifo(&mut self, key: (u64, u64), path: String) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        while self.map.len() >= 32_768 {
+            if let Some(evict) = self.order.pop_front() {
+                self.map.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(key, path);
+        self.order.push_back(key);
+    }
+}
+
+static GLOBAL_APFS_OID_PATH_MAP: IrqRwLock<OidPathFifoCache> =
+    IrqRwLock::new(OidPathFifoCache::new());
 
 pub(super) fn record_apfs_oid_path(volume_cache_ns: u64, oid: u64, path: &str) {
     if oid >= 2 && path.starts_with('/') && !path.contains('\0') {
@@ -30,13 +61,7 @@ pub(super) fn record_apfs_oid_path(volume_cache_ns: u64, oid: u64, path: &str) {
             return;
         }
         let owned_path = String::from(path);
-        let mut g = GLOBAL_APFS_OID_PATH_MAP.write();
-        if g.len() >= 32_768 && !g.contains_key(&key) {
-            if let Some(&first_k) = g.keys().next() {
-                g.remove(&first_k);
-            }
-        }
-        g.entry(key).or_insert(owned_path);
+        GLOBAL_APFS_OID_PATH_MAP.write().insert_fifo(key, owned_path);
     }
 }
 

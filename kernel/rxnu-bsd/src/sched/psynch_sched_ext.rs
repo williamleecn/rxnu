@@ -111,7 +111,7 @@ pub(super) fn handle_psynch_rw_trap(
                 rw_wc,
                 tid,
                 is_pshared,
-                |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
+                |wtid| is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, false, key),
             );
             block_or_grant_rw_decision_locked(sched, proc, frame, gs_now, tid, key, dec)
         }
@@ -137,7 +137,7 @@ pub(super) fn handle_psynch_rw_trap(
                 rw_wc,
                 tid,
                 is_pshared,
-                |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
+                |wtid| is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, false, key),
             );
             block_or_grant_rw_decision_locked(sched, proc, frame, gs_now, tid, key, dec)
         }
@@ -161,7 +161,7 @@ pub(super) fn handle_psynch_rw_trap(
                 rw_wc,
                 tid,
                 is_pshared,
-                |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
+                |wtid| is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, false, key),
                 thread_effective_priority,
             );
             let bits = apply_rw_unlock_decision_locked(sched, key, dec);
@@ -177,7 +177,7 @@ pub(super) fn handle_psynch_rw_trap(
                 return SyscallAction::ReturnToUser(0);
             };
             let dec = global_psynch_rw_downgrade(key, lgenval, tid, is_pshared, |wtid| {
-                is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key)
+                is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, false, key)
             });
             let bits = apply_rw_unlock_decision_locked(sched, key, dec);
             SyscallAction::ReturnToUser(bits as i64)
@@ -196,7 +196,7 @@ pub(super) fn handle_psynch_rw_trap(
                 );
             };
             let dec = global_psynch_rw_upgrade(key, lgenval, tid, is_pshared, |wtid| {
-                is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key)
+                is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, false, key)
             });
             block_or_grant_rw_decision_locked(sched, proc, frame, gs_now, tid, key, dec)
         }
@@ -216,7 +216,7 @@ pub(super) fn handle_psynch_rw_trap(
                 lgenval,
                 tid,
                 is_pshared,
-                |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
+                |wtid| is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, false, key),
                 thread_effective_priority,
             );
             let bits = apply_rw_unlock_decision_locked(sched, key, dec);

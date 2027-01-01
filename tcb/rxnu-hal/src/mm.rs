@@ -22,6 +22,8 @@ const PTE_PWT: u64 = 1 << 3;
 const PTE_PCD: u64 = 1 << 4;
 const PTE_ACCESSED_DIRTY_MASK: u64 = (1 << 5) | (1 << 6);
 const PTE_HUGE: u64 = 1 << 7;
+/// On 4-KiB leaf PTEs bit 7 is `PAT` (selecting `IA32_PAT` PA4 when `PWT=0, PCD=0`).
+const PTE_PAT: u64 = 1 << 7;
 const PTE_GLOBAL: u64 = 1 << 8;
 /// Intel SDM x86_64 4-KiB leaf PTE OS-available bit `Bit 9` (`0x200`) marking non-owned immutable
 /// read-only `GLOBAL_FILE_PAGE_CACHE` physical frames (`W^X` enforced: never writable).
@@ -111,6 +113,7 @@ impl Pmap {
     }
 
     pub fn map_4k(&self, vaddr: u64, phys_addr: u64, perms: PagePerms) -> Result<(), HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         let pml4_pa = self.pml4_phys();
         let _ = unsafe { raw_map_4k_in_pml4(pml4_pa, vaddr, phys_addr, perms, None)? };
         if vaddr == COMM_PAGE64_BASE_ADDR && perms.user {
@@ -120,18 +123,21 @@ impl Pmap {
     }
 
     pub fn map_4k_user_jit(&self, vaddr: VirtAddr, paddr: PhysAddr, perms: PagePerms) -> Result<(), HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         let pml4_pa = self.pml4_phys();
         let _ = unsafe { raw_map_4k_in_pml4_opts(pml4_pa, vaddr, paddr, perms, true, None)? };
         Ok(())
     }
 
     pub fn map_4k_slice(&self, start_vaddr: u64, phys_addrs: &[u64], perms: PagePerms) -> Result<(), HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         let pml4_pa = self.pml4_phys();
         let _ = unsafe { user_pmap::raw_map_4k_slice_in_pml4(pml4_pa, start_vaddr, phys_addrs, perms, None)? };
         Ok(())
     }
 
     pub fn map_4k_borrowed_ro_slice(&self, start_vaddr: u64, phys_addrs: &[u64], perms: PagePerms) -> Result<usize, HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         let pml4_pa = self.pml4_phys();
         let (newly, _) = unsafe { user_pmap::raw_map_4k_borrowed_ro_slice_in_pml4(pml4_pa, start_vaddr, phys_addrs, perms, None)? };
         Ok(newly)
@@ -146,6 +152,7 @@ impl Pmap {
     }
 
     pub fn unmap_range_4k_no_flush(&self, start_vaddr: u64, page_count: usize) -> (usize, Option<(u64, u64)>) {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         unsafe { user_pmap::raw_unmap_range_4k_in_pml4(self.pml4_phys(), start_vaddr, page_count, true) }
     }
 
@@ -156,22 +163,27 @@ impl Pmap {
         unmap: bool,
         ro_perms: PagePerms,
     ) -> Result<(usize, Option<(u64, u64)>), HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         unsafe { user_pmap::raw_update_borrowed_ro_range_in_pml4(self.pml4_phys(), start_vaddr, page_count, unmap, ro_perms) }
     }
 
     pub fn set_perms_4k(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         unsafe { user_pmap::raw_set_perms_4k_in_pml4(self.pml4_phys(), vaddr, perms, true) }
     }
 
     pub fn set_perms_4k_no_flush(&self, vaddr: u64, perms: PagePerms) -> Result<(), HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         unsafe { user_pmap::raw_set_perms_4k_in_pml4(self.pml4_phys(), vaddr, perms, false) }
     }
 
     pub fn set_perms_4k_user_jit_no_shootdown(&self, vaddr: VirtAddr, perms: PagePerms) -> Result<bool, HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         unsafe { user_pmap::raw_set_perms_4k_user_jit_no_flush_in_pml4(self.pml4_phys(), vaddr, perms) }
     }
 
     pub fn unmap_4k(&self, vaddr: u64) -> Result<u64, HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         let pa = unsafe { raw_unmap_4k_in_pml4(self.pml4_phys(), vaddr, true)? };
         if vaddr == COMM_PAGE64_BASE_ADDR {
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
@@ -180,6 +192,7 @@ impl Pmap {
     }
 
     pub fn unmap_4k_no_flush(&self, vaddr: u64) -> Result<u64, HalError> {
+        let _pmap_guard = KERNEL_PMAP_LOCK.lock();
         let pa = unsafe { raw_unmap_4k_in_pml4(self.pml4_phys(), vaddr, false)? };
         if vaddr == COMM_PAGE64_BASE_ADDR {
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
@@ -275,6 +288,8 @@ fn flush_tlb_page(vaddr: u64) {
     let _ = vaddr;
 }
 
+/// Serializes mutating page-table operations on `KERNEL_PMAP` (dropped before any cross-CPU TLB shootdown).
+pub static KERNEL_PMAP_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 pub static KERNEL_PMAP: Pmap = Pmap::new();
 
 #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "rkext-guest"))]

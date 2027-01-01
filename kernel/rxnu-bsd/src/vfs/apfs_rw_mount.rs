@@ -89,9 +89,7 @@ impl MountedRwApfsDataVolume {
                 }
             }
             RwApfsBackend::Native(vol) => {
-                if let Some(guard) = vol.try_lock() {
-                    guard.flush().map_err(map_apfs_err)?;
-                }
+                vol.lock().flush().map_err(map_apfs_err)?;
             }
         }
         Ok(())

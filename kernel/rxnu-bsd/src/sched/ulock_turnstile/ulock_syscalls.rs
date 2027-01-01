@@ -19,31 +19,15 @@ use crate::sched::{SchedProcState, SchedulerInner, GLOBAL_PREEMPT_SCHED};
 
 #[inline]
 fn is_valid_ulock_opcode(op: u32) -> bool {
-    matches!(
-        op,
-        UL_COMPARE_AND_WAIT
-            | UL_UNFAIR_LOCK
-            | UL_COMPARE_AND_WAIT_SHARED
-            | UL_UNFAIR_LOCK64_SHARED
-            | UL_COMPARE_AND_WAIT64
-            | UL_COMPARE_AND_WAIT64_SHARED
-    )
+    matches!(op, UL_COMPARE_AND_WAIT | UL_UNFAIR_LOCK | UL_COMPARE_AND_WAIT_SHARED | UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT64 | UL_COMPARE_AND_WAIT64_SHARED)
 }
-
 #[inline]
 fn is_shared_ulock_opcode(op: u32) -> bool {
-    matches!(
-        op,
-        UL_COMPARE_AND_WAIT_SHARED | UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT64_SHARED
-    )
+    matches!(op, UL_COMPARE_AND_WAIT_SHARED | UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT64_SHARED)
 }
-
 #[inline]
 fn is_64bit_ulock_opcode(op: u32) -> bool {
-    matches!(
-        op,
-        UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT64 | UL_COMPARE_AND_WAIT64_SHARED
-    )
+    matches!(op, UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT64 | UL_COMPARE_AND_WAIT64_SHARED)
 }
 
 #[inline]
@@ -90,21 +74,23 @@ fn resolve_unfair_lock_owner_tid(
             }
         }
     }
-    // For cross-process `UL_UNFAIR_LOCK64_SHARED`, resolve against peer tasks' IPC spaces!
+    // Cross-process `UL_UNFAIR_LOCK64_SHARED`: probe each unique peer PID's IPC space once.
     if op == UL_UNFAIR_LOCK64_SHARED {
         if let Some(sched) = sched_opt {
+            let mut checked = [0u32; 16];
+            let mut checked_len = 0usize;
             for t in &sched.tasks {
-                if t.tid == caller_tid || matches!(t.state, SchedProcState::Exited(_)) {
+                let p_pid = t.proc.pid;
+                if t.tid == caller_tid || matches!(t.state, SchedProcState::Exited(_))
+                    || (owner_pid_hint != 0 && p_pid != owner_pid_hint)
+                    || checked[..checked_len].contains(&p_pid)
+                {
                     continue;
                 }
-                if owner_pid_hint != 0 && t.proc.pid != owner_pid_hint {
-                    continue;
-                }
+                if checked_len < checked.len() { checked[checked_len] = p_pid; checked_len += 1; }
                 if let Ok(p) = t.proc.task.ipc.lock().lookup_receive_or_send(port_name) {
                     if let KernelObject::Thread { tid, .. } = p.kobject() {
-                        if *tid == t.tid {
-                            return Some(t.tid);
-                        }
+                        if *tid != caller_tid { return Some(*tid); }
                     }
                 }
             }
@@ -130,9 +116,8 @@ fn is_tid_running_on_any_cpu(sched: &SchedulerInner, otid: u64) -> bool {
         return false;
     }
     sched
-        .tasks
-        .iter()
-        .any(|t| t.tid == otid && t.state == SchedProcState::Running)
+        .find_task_idx_by_tid(otid)
+        .is_some_and(|i| sched.tasks[i].state == SchedProcState::Running)
 }
 
 fn check_ulock_memory_matches(
@@ -161,20 +146,11 @@ static ULOCK_WAIT_IN_FLIGHT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 struct UlockWaitInFlightGuard;
-
 impl UlockWaitInFlightGuard {
-    #[inline]
-    fn enter() -> Self {
-        ULOCK_WAIT_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
+    #[inline] fn enter() -> Self { ULOCK_WAIT_IN_FLIGHT.fetch_add(1, Ordering::SeqCst); Self }
 }
-
 impl Drop for UlockWaitInFlightGuard {
-    #[inline]
-    fn drop(&mut self) {
-        ULOCK_WAIT_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-    }
+    #[inline] fn drop(&mut self) { ULOCK_WAIT_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst); }
 }
 
 pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> SyscallAction {
@@ -223,24 +199,17 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     // sibling thread of the same process (`CR3`) is actively executing on another hardware core
     // (e.g. `WindowServer` `CA::OGL::SW` `dispatch_apply` workers completing in 2–15 us), spin
     // briefly (~20 us) BEFORE locking `GLOBAL_PREEMPT_SCHED` and context-switching!
-    let eligible_spin_op = matches!(
-        op,
-        UL_UNFAIR_LOCK | UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT | UL_COMPARE_AND_WAIT64
-    );
+    let eligible_spin_op = matches!(op, UL_UNFAIR_LOCK | UL_UNFAIR_LOCK64_SHARED | UL_COMPARE_AND_WAIT | UL_COMPARE_AND_WAIT64);
     if eligible_spin_op && crate::sched::ap_preempt::is_ap_preempt_session_active() {
         let cr3 = proc.cr3_phys();
         let cur_cpu = rxnu_hal::arch::current_cpu_slot();
         let peer_mask = rxnu_hal::smp_tlb::cpus_matching_cr3_mask(cr3) & !(1u64 << cur_cpu);
         if peer_mask != 0 {
             ULOCK_ADAPTIVE_SPINS.fetch_add(1, Ordering::Relaxed);
-            let spin_budget_ns = if (op_flags & ULF_WAIT_ADAPTIVE_SPIN) != 0 {
-                35_000u64
-            } else {
-                20_000u64
-            };
+            let spin_budget_ns = if (op_flags & ULF_WAIT_ADAPTIVE_SPIN) != 0 { 35_000u64 } else { 20_000u64 };
             let spin_deadline = monotonic_ns().saturating_add(spin_budget_ns);
-            for _ in 0..32 {
-                for _ in 0..48 {
+            for _ in 0..8 {
+                for _ in 0..192 {
                     core::hint::spin_loop();
                 }
                 if let Ok(false) = check_ulock_memory_matches(&proc, op, uaddr, expected) {
@@ -341,12 +310,7 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     register_turnstile_waiter_with_hint(key, waiter_tid, owner_tid, cur);
     drop(_in_flight_guard);
 
-    let st = SchedProcState::BlockedUlock {
-        key,
-        deadline_ns,
-        no_errno,
-        interruptible,
-    };
+    let st = SchedProcState::BlockedUlock { key, deadline_ns, no_errno, interruptible };
     if let Some(act) = try_block_task_or_restore(sched, cur, saved, st, deadline_ns.is_some()) {
         return act;
     }
@@ -405,16 +369,10 @@ pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
         };
         let target_tid = if wake_thread_flag {
             let pname = PortName(frame.arg2_rdx as u32);
-            let resolved = proc
-                .task
-                .ipc
-                .lock()
-                .lookup_receive_or_send(pname)
-                .ok()
-                .and_then(|p| match p.kobject() {
-                    KernelObject::Thread { tid, .. } => Some(*tid),
-                    _ => None,
-                });
+            let resolved = proc.task.ipc.lock().lookup_receive_or_send(pname).ok().and_then(|p| match p.kobject() {
+                KernelObject::Thread { tid, .. } => Some(*tid),
+                _ => None,
+            });
             match resolved {
                 Some(tid) => Some(tid),
                 None => return ulock_err_action(Errno::Esrch, no_errno),
@@ -469,9 +427,8 @@ pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
                 })
                 .map(|_| hint_idx)
                 .or_else(|| {
-                    sched.tasks.iter().position(|t| {
-                        t.tid == want_tid
-                            && matches!(t.state, SchedProcState::BlockedUlock { key: k, .. } if k == key)
+                    sched.find_task_idx_by_tid(want_tid).filter(|&i| {
+                        matches!(sched.tasks[i].state, SchedProcState::BlockedUlock { key: k, .. } if k == key)
                     })
                 });
             if let Some(pos) = target_pos {
@@ -480,15 +437,7 @@ pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
                 t.ctx.rflags &= !1u64;
                 let mut handed = false;
                 if can_handoff && !t.proc.task.is_task_or_thread_suspended(t.tid) {
-                    if let Some((target_cpu, needs_ipi)) =
-                        crate::sched::ap_preempt::try_claim_idle_ap_and_handoff(
-                            cur_cpu,
-                            pos,
-                            t.tid,
-                            t.ctx,
-                            Arc::clone(&t.proc),
-                        )
-                    {
+                    if let Some((target_cpu, needs_ipi)) = crate::sched::ap_preempt::try_claim_idle_ap_and_handoff(cur_cpu, pos, t.tid, t.ctx, Arc::clone(&t.proc)) {
                         t.state = SchedProcState::Running;
                         sched.smp_balancer.clear_ready_idx(pos);
                         if needs_ipi {

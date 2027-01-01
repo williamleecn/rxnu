@@ -1,7 +1,6 @@
 //! Shared `HidEventWire` wire format, `EV_ABS` coordinate scaling, and `HidEventQueue`
 //! bridging VirtIO evdev input to `drv_iographics::IoHidSystemService`.
 
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -61,7 +60,7 @@ impl HidEventWire {
     }
 }
 
-type CursorMoveCallback = Box<dyn Fn(u32, u32) + Send + Sync>;
+type CursorMoveCallback = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
 pub struct HidEventQueue {
     events: IrqSpinLock<VecDeque<HidEventWire>>,
@@ -161,7 +160,7 @@ impl HidEventQueue {
     where
         F: Fn(u32, u32) + Send + Sync + 'static,
     {
-        *self.cursor_hook.lock() = Some(Box::new(hook));
+        *self.cursor_hook.lock() = Some(Arc::new(hook));
     }
 
     pub fn pointer_position(&self) -> (u32, u32) {
@@ -229,7 +228,8 @@ impl HidEventQueue {
 
         if moved || (ev_type == HID_EV_SYN && code == 0) {
             let (px, py) = self.pointer_position();
-            if let Some(ref cb) = *self.cursor_hook.lock() {
+            let hook = self.cursor_hook.lock().clone();
+            if let Some(cb) = hook {
                 cb(px, py);
             }
         }
@@ -284,7 +284,8 @@ impl HidEventQueue {
             svc.post_evdev_abs_xy(abs_x, abs_y, ts);
         }
         let (px, py) = self.pointer_position();
-        if let Some(ref cb) = *self.cursor_hook.lock() {
+        let hook = self.cursor_hook.lock().clone();
+        if let Some(cb) = hook {
             cb(px, py);
         }
     }

@@ -15,7 +15,7 @@ pub const BOOT_LOGO_Y_OFFSET_UP: usize = 28;
 pub const BOOT_BAR_GAP_Y: usize = 44;
 
 /// 4x4 supersampled 88x104 anti-aliased logo alpha mask encoded as `(run_len, alpha)` pairs.
-const BOOT_LOGO_RLE: &[(u8, u8)] = &[
+pub const BOOT_LOGO_RLE: &[(u8, u8)] = &[
     (234,0), (1,48), (1,112), (1,159), (1,48), (81,0), (1,16), (1,112), (1,223), (3,255),
     (1,64), (80,0), (1,112), (1,239), (5,255), (1,64), (78,0), (1,32), (1,191), (7,255),
     (1,64), (77,0), (1,48), (1,239), (8,255), (77,0), (1,96), (9,255), (1,223), (76,0),
@@ -170,45 +170,5 @@ where
                 put_pixel(x, y, pack_boot_gray_pixel(luma as u8));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::PixelFormat;
-
-    #[test]
-    fn test_boot_logo_rle_coverage_and_progress_bar() {
-        let total_px: usize = BOOT_LOGO_RLE.iter().map(|&(c, _)| c as usize).sum();
-        assert_eq!(total_px, BOOT_LOGO_WIDTH * BOOT_LOGO_HEIGHT);
-
-        let fb = FramebufferInfo {
-            phys_addr: 0xC000_0000,
-            size_bytes: 1280 * 800 * 4,
-            width: 1280,
-            height: 800,
-            pixels_per_scanline: 1280,
-            format: PixelFormat::Bgrx8888,
-        };
-        let mut logo_painted = 0usize;
-        draw_boot_logo(&fb, |x, y, px| {
-            assert!(x < 1280 && y < 800);
-            assert_ne!(px & 0x00FF_FFFF, 0);
-            logo_painted += 1;
-        });
-        assert!(logo_painted > 3000, "logo_painted={logo_painted}");
-
-        let mut bar_white = 0usize;
-        let mut bar_track = 0usize;
-        draw_boot_progress_bar(&fb, 50, |x, y, px| {
-            assert!(x < 1280 && y < 800);
-            if (px & 0xFF) > 150 {
-                bar_white += 1;
-            } else {
-                bar_track += 1;
-            }
-        });
-        assert!(bar_white > 500 && bar_track > 500);
     }
 }

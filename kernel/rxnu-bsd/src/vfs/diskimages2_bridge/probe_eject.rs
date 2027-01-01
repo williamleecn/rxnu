@@ -1,298 +1,31 @@
 #![forbid(unsafe_code)]
 
-//! Apple `DiskImages2` (`AppleDiskImagesController` / `DIDeviceIOUserClient`) VFS Block Device,
-//! GPT/APM/Raw Partition Prober, `IOMedia` Subtree Publisher, and `DKIOCEJECT` Lifecycle Bridge.
+//! DiskImages2 GPT/APM/Raw Partition Prober, APFS Container Synthesizer & `DKIOCEJECT` Lifecycle.
 
-use super::disk_consts::{
+use super::{
+    build_iomedia_icon_dict, format_guid_mixed_endian, format_uuid_be,
+    gpt_type_guid_to_darwin_content, insert_disk_dev_pair, ActiveDi2Unit, ACTIVE_DI2_UNITS,
+};
+use crate::errno::{BsdResult, Errno};
+use crate::vfs::disk_consts::{
     APFS_CONTAINER_BLOCK_SIZE, DISK_MAJOR_DARWIN, SUPERS_IOMEDIA, SUPERS_IOSTORAGE, UUID_STR_APFS,
     UUID_STR_APFS_CONTAINER_MEDIA, UUID_STR_APFS_VOLUME,
 };
-use super::disk_dev::{DiskBackingKind, VirtualDiskDevice};
-use super::disk_dev_apfs::{
+use crate::vfs::disk_dev_apfs::{
     new_apfs_container_entry, new_storage_class_entry, AppleApfsContainerService,
 };
-use super::{RamFs, VfsEntry};
-use crate::errno::{BsdResult, Errno};
-use alloc::collections::BTreeMap;
+use crate::vfs::RamFs;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
-use rio_kit::{
-    DiskImages2AttachResult, DiskImages2ConnectRequest, DiskImages2Session, IoRegistry,
-    RegistryEntry,
-};
+use rio_kit::{DiskImages2Session, IoRegistry, RegistryEntry};
 use rxnu_apfs::NativeApfsContainer;
-use rxnu_hal::sync::IrqSpinLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
-use rxnu_storage::{
-    parse_gpt_from_device, BlockDevice, PartitionSlice, StorageError, APPLE_APFS_PART_TYPE_GUID,
-    APPLE_HFS_PLUS_PART_TYPE_GUID, EFI_SYSTEM_PART_TYPE_GUID, MSFT_BASIC_DATA_PART_TYPE_GUID,
-    SECTOR_SIZE,
-};
-
-const APPLE_BOOT_PART_TYPE_GUID: [u8; 16] = [
-    0x74, 0x6F, 0x6F, 0x42, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
-];
-
-/// `rxnu_storage::BlockDevice` backed by userland `/usr/libexec/diskimagesiod` via `DiskImages2Session`.
-pub struct DiskImages2BlockDevice {
-    session: Arc<DiskImages2Session>,
-}
-
-impl DiskImages2BlockDevice {
-    pub fn new(session: Arc<DiskImages2Session>) -> Arc<Self> {
-        Arc::new(Self { session })
-    }
-}
-
-impl BlockDevice for DiskImages2BlockDevice {
-    #[inline]
-    fn total_sectors(&self) -> u64 {
-        self.session.total_bytes() / (SECTOR_SIZE as u64)
-    }
-
-    fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError> {
-        if (dst.len() % SECTOR_SIZE) != 0 {
-            return Err(StorageError::UnalignedBuffer);
-        }
-        let secs = (dst.len() / SECTOR_SIZE) as u64;
-        if lba.checked_add(secs).ok_or(StorageError::OutOfBounds)? > self.total_sectors() {
-            return Err(StorageError::OutOfBounds);
-        }
-        self.session
-            .read_bytes(lba.saturating_mul(SECTOR_SIZE as u64), dst)
-            .map_err(|_| StorageError::IoError)
-    }
-
-    fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), StorageError> {
-        if self.session.read_only {
-            return Err(StorageError::ReadOnly);
-        }
-        if (src.len() % SECTOR_SIZE) != 0 {
-            return Err(StorageError::UnalignedBuffer);
-        }
-        let secs = (src.len() / SECTOR_SIZE) as u64;
-        if lba.checked_add(secs).ok_or(StorageError::OutOfBounds)? > self.total_sectors() {
-            return Err(StorageError::OutOfBounds);
-        }
-        self.session
-            .write_bytes(lba.saturating_mul(SECTOR_SIZE as u64), src)
-            .map_err(|_| StorageError::IoError)
-    }
-
-    fn flush(&self) -> Result<(), StorageError> {
-        self.session.flush().map_err(|_| StorageError::IoError)
-    }
-}
-
-struct ActiveDi2Unit {
-    registry: Weak<IoRegistry>,
-    device_entry: Arc<RegistryEntry>,
-    whole_iomedia: Arc<RegistryEntry>,
-    slice_iomedia: Vec<Arc<RegistryEntry>>,
-    synth_units: Vec<u32>,
-    synth_iomedia: Vec<Arc<RegistryEntry>>,
-    blk_dev: Arc<dyn BlockDevice>,
-    session: Arc<DiskImages2Session>,
-    block_size: u32,
-    read_only: bool,
-    slice_count: u32,
-}
-
-static ACTIVE_DI2_UNITS: IrqSpinLock<BTreeMap<u32, ActiveDi2Unit>> =
-    IrqSpinLock::new(BTreeMap::new());
-
-fn format_guid_mixed_endian(g: &[u8; 16]) -> String {
-    let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
-    let d2 = u16::from_le_bytes([g[4], g[5]]);
-    let d3 = u16::from_le_bytes([g[6], g[7]]);
-    format!(
-        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
-    )
-}
-
-fn format_uuid_be(u: &[u8; 16]) -> String {
-    format!(
-        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13],
-        u[14], u[15]
-    )
-}
-
-fn gpt_type_guid_to_darwin_content(guid: &[u8; 16]) -> &'static str {
-    if *guid == APPLE_HFS_PLUS_PART_TYPE_GUID {
-        "Apple_HFS"
-    } else if *guid == APPLE_APFS_PART_TYPE_GUID {
-        "Apple_APFS"
-    } else if *guid == EFI_SYSTEM_PART_TYPE_GUID {
-        "EFI"
-    } else if *guid == MSFT_BASIC_DATA_PART_TYPE_GUID {
-        "Microsoft Basic Data"
-    } else if *guid == APPLE_BOOT_PART_TYPE_GUID {
-        "Apple_Boot"
-    } else {
-        ""
-    }
-}
-
-fn build_iomedia_icon_dict() -> OsValue {
-    OsValue::Dict(vec![
-        (
-            String::from("CFBundleIdentifier"),
-            OsValue::string("com.apple.iokit.IOStorageFamily"),
-        ),
-        (
-            String::from("IOBundleResourceFile"),
-            OsValue::string("Removable.icns"),
-        ),
-    ])
-}
-
-fn insert_disk_dev_pair(
-    vfs: &RamFs,
-    bsd_name: String,
-    unit: u32,
-    minor: u32,
-    writable: bool,
-    block_size: u32,
-    block_count: u64,
-    base_bytes: u64,
-    payload_dev: Arc<dyn BlockDevice>,
-) {
-    let backing = Arc::new(DiskBackingKind::PartitionView {
-        block_count,
-        payload_dev: Some(payload_dev),
-        synthetic_magic: None,
-    });
-    let blk_path = format!("/dev/{}", bsd_name);
-    let raw_path = format!("/dev/r{}", bsd_name);
-    let blk_dev = VirtualDiskDevice::new_node(
-        bsd_name.clone(),
-        blk_path.clone(),
-        unit,
-        minor,
-        false,
-        writable,
-        true,
-        block_size,
-        block_count,
-        base_bytes,
-        Arc::clone(&backing),
-    );
-    let raw_dev = VirtualDiskDevice::new_node(
-        bsd_name,
-        raw_path.clone(),
-        unit,
-        minor,
-        true,
-        writable,
-        true,
-        block_size,
-        block_count,
-        base_bytes,
-        backing,
-    );
-    let mut g = vfs.files.write();
-    RamFs::ensure_parent_dirs_pub(&mut g, &blk_path);
-    g.insert(blk_path, VfsEntry::DiskDevice(blk_dev));
-    g.insert(raw_path, VfsEntry::DiskDevice(raw_dev));
-}
-
-/// Called from `DIDeviceIOUserClient` selector `0` (`driverConnect`).
-/// Provisions whole-disk `/dev/[r]diskN` + `IOBlockStorageDriver -> IOMedia (Whole)` WITHOUT
-/// issuing any block reads yet (because `diskimagesiod` starts its `ExecutionEngine` right after).
-pub fn connect_diskimages2_device(
-    vfs: &Arc<RamFs>,
-    req: DiskImages2ConnectRequest,
-) -> Result<DiskImages2AttachResult, KernReturn> {
-    let unit = vfs.next_dynamic_disk_unit.fetch_add(1, Ordering::AcqRel);
-    let minor = unit.saturating_mul(16);
-    let bsd_name = format!("disk{}", unit);
-    let total_bytes = req.block_count.saturating_mul(req.block_size as u64);
-    let blk_dev: Arc<dyn BlockDevice> = DiskImages2BlockDevice::new(Arc::clone(&req.session));
-
-    insert_disk_dev_pair(
-        vfs,
-        bsd_name.clone(),
-        unit,
-        minor,
-        !req.read_only,
-        req.block_size,
-        req.block_count,
-        0,
-        Arc::clone(&blk_dev),
-    );
-
-    let mut drv_props = PropMap::new();
-    drv_props.insert(
-        "CFBundleIdentifier",
-        OsValue::string("com.apple.iokit.IOStorageFamily"),
-    );
-    drv_props.insert("IOName", OsValue::string("IOBlockStorageDriver"));
-    let blk_drv = RegistryEntry::new("IOBlockStorageDriver", "IOBlockStorageDriver", drv_props);
-    RegistryEntry::attach_child(&req.device_entry, Arc::clone(&blk_drv));
-
-    let uuid_str = if req.instance_uuid.iter().any(|&b| b != 0) {
-        format_uuid_be(&req.instance_uuid)
-    } else {
-        format!("52584E55-4449-3200-8000-{:012X}", unit as u64)
-    };
-    let mut media_props = PropMap::new();
-    media_props.insert(
-        "CFBundleIdentifier",
-        OsValue::string("com.apple.iokit.IOStorageFamily"),
-    );
-    media_props.insert("IOName", OsValue::string("IOMedia"));
-    media_props.insert("BSD Name", OsValue::string(&bsd_name));
-    media_props.insert("BSD Major", OsValue::u64(DISK_MAJOR_DARWIN as u64));
-    media_props.insert("BSD Minor", OsValue::u64(minor as u64));
-    media_props.insert("BSD Unit", OsValue::u64(unit as u64));
-    media_props.insert("Base", OsValue::u64(0));
-    media_props.insert("Size", OsValue::u64(total_bytes));
-    media_props.insert("Preferred Block Size", OsValue::u64(req.block_size as u64));
-    media_props.insert("Content", OsValue::string(""));
-    media_props.insert("Content Hint", OsValue::string(""));
-    media_props.insert("Whole", OsValue::Bool(true));
-    media_props.insert("Leaf", OsValue::Bool(true));
-    media_props.insert("Writable", OsValue::Bool(!req.read_only));
-    media_props.insert("Removable", OsValue::Bool(true));
-    media_props.insert("Ejectable", OsValue::Bool(true));
-    media_props.insert("Open", OsValue::Bool(false));
-    media_props.insert("UUID", OsValue::string(&uuid_str));
-    media_props.insert("IOMediaIcon", build_iomedia_icon_dict());
-    if !req.image_url.is_empty() {
-        media_props.insert("image-path", OsValue::string(&req.image_url));
-    }
-    let whole_iomedia = RegistryEntry::new("Apple Disk Image Media", "IOMedia", media_props);
-    RegistryEntry::attach_child(&blk_drv, Arc::clone(&whole_iomedia));
-
-    ACTIVE_DI2_UNITS.lock().insert(
-        unit,
-        ActiveDi2Unit {
-            registry: Arc::downgrade(&req.registry),
-            device_entry: req.device_entry,
-            whole_iomedia: Arc::clone(&whole_iomedia),
-            slice_iomedia: Vec::new(),
-            synth_units: Vec::new(),
-            synth_iomedia: Vec::new(),
-            blk_dev,
-            session: req.session,
-            block_size: req.block_size,
-            read_only: req.read_only,
-            slice_count: 0,
-        },
-    );
-
-    Ok(DiskImages2AttachResult {
-        bsd_unit: unit,
-        whole_iomedia,
-    })
-}
+use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, SECTOR_SIZE};
 
 struct ProbedPart {
     slice_idx: u32,
@@ -337,11 +70,7 @@ fn probe_apm_partitions(dev: &dyn BlockDevice) -> Option<Vec<ProbedPart>> {
             slice_idx,
             first_lba: p_start,
             last_lba: p_start + p_cnt - 1,
-            name: if p_name.is_empty() {
-                p_type.clone()
-            } else {
-                p_name
-            },
+            name: if p_name.is_empty() { p_type.clone() } else { p_name },
             content: p_type,
             uuid: format!("52584E55-4150-4D00-8000-{:012X}", slice_idx as u64),
         });
@@ -367,20 +96,11 @@ fn synthesize_di2_apfs_container(
     let Ok(vol) = container.open_volume(0) else {
         return;
     };
-    let vol_name = if vol.volume_name().is_empty() {
-        String::from("Untitled")
-    } else {
-        String::from(vol.volume_name())
-    };
+    let vol_name = if vol.volume_name().is_empty() { String::from("Untitled") } else { String::from(vol.volume_name()) };
     let vol_uuid = format_uuid_be(&vol.apsb().vol_uuid);
     let vol_role = vol.apsb().role as u64;
-    let vol_used_bytes = vol
-        .apsb()
-        .fs_alloc_count
-        .saturating_mul(cont_bs)
-        .min(store_bytes);
-    let (_, case_insensitive) =
-        rxnu_apfs::hash::drec_mode_from_incompat(vol.apsb().incompat_features);
+    let vol_used_bytes = vol.apsb().fs_alloc_count.saturating_mul(cont_bs).min(store_bytes);
+    let (_, case_insensitive) = rxnu_apfs::hash::drec_mode_from_incompat(vol.apsb().incompat_features);
     drop(vol);
 
     let synth_unit = vfs.next_dynamic_disk_unit.fetch_add(1, Ordering::AcqRel);
@@ -389,40 +109,14 @@ fn synthesize_di2_apfs_container(
     let vol_bsd = format!("disk{}s1", synth_unit);
     let synth_blocks = (store_bytes / cont_bs).max(1);
 
-    insert_disk_dev_pair(
-        vfs,
-        synth_bsd.clone(),
-        synth_unit,
-        synth_minor,
-        !read_only,
-        cont_bs as u32,
-        synth_blocks,
-        0,
-        Arc::clone(&store_dev),
-    );
-    insert_disk_dev_pair(
-        vfs,
-        vol_bsd.clone(),
-        synth_unit,
-        synth_minor.saturating_add(1),
-        !read_only,
-        cont_bs as u32,
-        synth_blocks,
-        0,
-        store_dev,
-    );
+    insert_disk_dev_pair(vfs, synth_bsd.clone(), synth_unit, synth_minor, !read_only, cont_bs as u32, synth_blocks, 0, Arc::clone(&store_dev));
+    insert_disk_dev_pair(vfs, vol_bsd.clone(), synth_unit, synth_minor.saturating_add(1), !read_only, cont_bs as u32, synth_blocks, 0, store_dev);
 
     store_media.set_property("Leaf", OsValue::Bool(false));
 
     let mut scheme_props = PropMap::new();
     scheme_props.insert("Content Mask", OsValue::string(UUID_STR_APFS));
-    let apfs_scheme = new_storage_class_entry(
-        "AppleAPFSContainerScheme",
-        "AppleAPFSContainerScheme",
-        SUPERS_IOSTORAGE,
-        "com.apple.filesystems.apfs",
-        scheme_props,
-    );
+    let apfs_scheme = new_storage_class_entry("AppleAPFSContainerScheme", "AppleAPFSContainerScheme", SUPERS_IOSTORAGE, "com.apple.filesystems.apfs", scheme_props);
     RegistryEntry::attach_child(store_media, Arc::clone(&apfs_scheme));
 
     let mut media_props = PropMap::new();
@@ -446,13 +140,7 @@ fn synthesize_di2_apfs_container(
     media_props.insert("UUID", OsValue::string(&cont_uuid));
     media_props.insert("EncryptionBlockSize", OsValue::u64(cont_bs));
     media_props.insert("IOMediaIcon", build_iomedia_icon_dict());
-    let apfs_media = new_storage_class_entry(
-        "AppleAPFSMedia",
-        "AppleAPFSMedia",
-        SUPERS_IOMEDIA,
-        "com.apple.filesystems.apfs",
-        media_props,
-    );
+    let apfs_media = new_storage_class_entry("AppleAPFSMedia", "AppleAPFSMedia", SUPERS_IOMEDIA, "com.apple.filesystems.apfs", media_props);
     RegistryEntry::attach_child(&apfs_scheme, Arc::clone(&apfs_media));
 
     let mut container_props = PropMap::new();
@@ -460,17 +148,7 @@ fn synthesize_di2_apfs_container(
     container_props.insert("AppleAPFSContainerBlockSize", OsValue::u64(cont_bs));
     container_props.insert("CapacityCeiling", OsValue::u64(store_bytes));
     container_props.insert("DesignatedPhysicalStore", OsValue::string(store_uuid));
-    let apfs_container = new_apfs_container_entry(
-        AppleApfsContainerService::new_dynamic_volume(
-            store_bytes,
-            vol_used_bytes,
-            synth_bsd.clone(),
-            vol_bsd.clone(),
-            vol_uuid.clone(),
-            vol_role as u16,
-        ),
-        container_props,
-    );
+    let apfs_container = new_apfs_container_entry(AppleApfsContainerService::new_dynamic_volume(store_bytes, vol_used_bytes, synth_bsd.clone(), vol_bsd.clone(), vol_uuid.clone(), vol_role as u16), container_props);
     RegistryEntry::attach_child(&apfs_media, Arc::clone(&apfs_container));
 
     let mut vol_props = PropMap::new();
@@ -504,13 +182,7 @@ fn synthesize_di2_apfs_container(
     vol_props.insert("IOLocation", OsValue::string("1"));
     vol_props.insert("IOMediaIcon", build_iomedia_icon_dict());
     let vol_node_name = format!("{}@1", vol_name);
-    let apfs_vol = new_storage_class_entry(
-        &vol_node_name,
-        "AppleAPFSVolume",
-        SUPERS_IOMEDIA,
-        "com.apple.filesystems.apfs",
-        vol_props,
-    );
+    let apfs_vol = new_storage_class_entry(&vol_node_name, "AppleAPFSVolume", SUPERS_IOMEDIA, "com.apple.filesystems.apfs", vol_props);
     RegistryEntry::attach_child(&apfs_container, Arc::clone(&apfs_vol));
 
     out_synth_units.push(synth_unit);
@@ -533,12 +205,7 @@ pub fn probe_diskimages2_partitions(
         let Some(u) = g.get(&unit) else {
             return Err(KernReturn::IoNotFound);
         };
-        (
-            Arc::clone(&u.whole_iomedia),
-            Arc::clone(&u.blk_dev),
-            u.block_size,
-            u.read_only,
-        )
+        (Arc::clone(&u.whole_iomedia), Arc::clone(&u.blk_dev), u.block_size, u.read_only)
     };
 
     let mut scheme_info: Option<(&'static str, &'static str, Vec<ProbedPart>)> = None;
@@ -555,28 +222,16 @@ pub fn probe_diskimages2_partitions(
                 slice_idx,
                 first_lba: p.first_lba,
                 last_lba: p.last_lba,
-                name: if p.name.is_empty() {
-                    format!("disk{}s{}", unit, slice_idx)
-                } else {
-                    p.name.clone()
-                },
+                name: if p.name.is_empty() { format!("disk{}s{}", unit, slice_idx) } else { p.name.clone() },
                 content: String::from(content),
                 uuid: format_guid_mixed_endian(&p.unique_guid),
             });
         }
         if !parts.is_empty() {
-            scheme_info = Some((
-                "GUID_partition_scheme",
-                "IOGUIDPartitionScheme",
-                parts,
-            ));
+            scheme_info = Some(("GUID_partition_scheme", "IOGUIDPartitionScheme", parts));
         }
     } else if let Some(apm_parts) = probe_apm_partitions(blk_dev.as_ref()) {
-        scheme_info = Some((
-            "Apple_partition_scheme",
-            "IOApplePartitionScheme",
-            apm_parts,
-        ));
+        scheme_info = Some(("Apple_partition_scheme", "IOApplePartitionScheme", apm_parts));
     }
 
     let mut created_slices: Vec<Arc<RegistryEntry>> = Vec::new();
@@ -590,20 +245,14 @@ pub fn probe_diskimages2_partitions(
         whole_iomedia.set_property("Leaf", OsValue::Bool(false));
 
         let mut scheme_props = PropMap::new();
-        scheme_props.insert(
-            "CFBundleIdentifier",
-            OsValue::string("com.apple.iokit.IOStorageFamily"),
-        );
+        scheme_props.insert("CFBundleIdentifier", OsValue::string("com.apple.iokit.IOStorageFamily"));
         scheme_props.insert("IOName", OsValue::string(scheme_cls));
         scheme_props.insert("Content Mask", OsValue::string(scheme_content));
         let scheme_node = RegistryEntry::new(scheme_cls, scheme_cls, scheme_props);
         RegistryEntry::attach_child(&whole_iomedia, Arc::clone(&scheme_node));
 
         for p in parts {
-            let Ok(slice_raw) = PartitionSlice::new(Arc::clone(&blk_dev), p.first_lba, p.last_lba)
-            else {
-                continue;
-            };
+            let Ok(slice_raw) = PartitionSlice::new(Arc::clone(&blk_dev), p.first_lba, p.last_lba) else { continue; };
             let slice_dev: Arc<dyn BlockDevice> = slice_raw;
             let slice_sectors = slice_dev.total_sectors();
             let slice_bytes = slice_sectors.saturating_mul(SECTOR_SIZE as u64);
@@ -612,23 +261,10 @@ pub fn probe_diskimages2_partitions(
             let minor = unit.saturating_mul(16).saturating_add(p.slice_idx);
             let bsd_name = format!("disk{}s{}", unit, p.slice_idx);
 
-            insert_disk_dev_pair(
-                vfs,
-                bsd_name.clone(),
-                unit,
-                minor,
-                !read_only,
-                block_size,
-                slice_blocks.max(1),
-                base_bytes,
-                Arc::clone(&slice_dev),
-            );
+            insert_disk_dev_pair(vfs, bsd_name.clone(), unit, minor, !read_only, block_size, slice_blocks.max(1), base_bytes, Arc::clone(&slice_dev));
 
             let mut sp = PropMap::new();
-            sp.insert(
-                "CFBundleIdentifier",
-                OsValue::string("com.apple.iokit.IOStorageFamily"),
-            );
+            sp.insert("CFBundleIdentifier", OsValue::string("com.apple.iokit.IOStorageFamily"));
             sp.insert("IOName", OsValue::string("IOMedia"));
             sp.insert("BSD Name", OsValue::string(&bsd_name));
             sp.insert("BSD Major", OsValue::u64(DISK_MAJOR_DARWIN as u64));
@@ -651,16 +287,7 @@ pub fn probe_diskimages2_partitions(
             let slice_media = RegistryEntry::new(&p.name, "IOMedia", sp);
             RegistryEntry::attach_child(&scheme_node, Arc::clone(&slice_media));
             if p.content == "Apple_APFS" {
-                synthesize_di2_apfs_container(
-                    vfs,
-                    &slice_media,
-                    &p.uuid,
-                    slice_dev,
-                    slice_bytes,
-                    read_only,
-                    &mut synth_units,
-                    &mut synth_media,
-                );
+                synthesize_di2_apfs_container(vfs, &slice_media, &p.uuid, slice_dev, slice_bytes, read_only, &mut synth_units, &mut synth_media);
             }
             created_slices.push(slice_media);
             max_slice = max_slice.max(p.slice_idx);
@@ -680,16 +307,7 @@ pub fn probe_diskimages2_partitions(
                     .and_then(|v| v.as_str().map(String::from))
                     .unwrap_or_else(|| format!("52584E55-4449-3200-8000-{:012X}", unit as u64));
                 let raw_bytes = blk_dev.total_sectors().saturating_mul(SECTOR_SIZE as u64);
-                synthesize_di2_apfs_container(
-                    vfs,
-                    &whole_iomedia,
-                    &raw_uuid,
-                    Arc::clone(&blk_dev),
-                    raw_bytes,
-                    read_only,
-                    &mut synth_units,
-                    &mut synth_media,
-                );
+                synthesize_di2_apfs_container(vfs, &whole_iomedia, &raw_uuid, Arc::clone(&blk_dev), raw_bytes, read_only, &mut synth_units, &mut synth_media);
             }
         }
     }
@@ -737,9 +355,7 @@ fn teardown_active_di2_unit(
             }
         }
     }
-    let reg_arc = registry_opt
-        .cloned()
-        .or_else(|| active.registry.upgrade());
+    let reg_arc = registry_opt.cloned().or_else(|| active.registry.upgrade());
     if let Some(reg) = reg_arc {
         for sm in active.synth_iomedia.iter().rev() {
             reg.notify_service_terminated(sm);
@@ -794,10 +410,7 @@ pub fn try_eject_diskimages2_unit(
     if check_units.iter().any(|&u| vfs.is_bsd_disk_unit_mounted(u)) {
         return Err(Errno::Ebusy);
     }
-    let removed = ACTIVE_DI2_UNITS.lock().remove(&target_unit);
-    let Some(active) = removed else {
-        return Ok(false);
-    };
+    let Some(active) = ACTIVE_DI2_UNITS.lock().remove(&target_unit) else { return Ok(false); };
     teardown_active_di2_unit(vfs, registry_opt, target_unit, active);
     Ok(true)
 }

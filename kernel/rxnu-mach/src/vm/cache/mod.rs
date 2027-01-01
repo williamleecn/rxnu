@@ -136,6 +136,7 @@ impl VmProt {
             executable: self.executable,
             user: true,
             uncacheable: false,
+        write_combining: false,
         })
     }
 
@@ -146,6 +147,7 @@ impl VmProt {
             executable: self.executable,
             user: true,
             uncacheable: false,
+        write_combining: false,
         }
     }
 }

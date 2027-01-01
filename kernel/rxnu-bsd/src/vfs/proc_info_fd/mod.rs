@@ -166,6 +166,9 @@ impl RamFs {
             PROC_PIDWORKQUEUEINFO => {
                 Some(Ok(wq_fdext_p65::query_proc_workqueue_info(self, pid, meta, buffersize)))
             }
+            PROC_PID_RUSAGE => {
+                Some(self.rlimit_ledger.encode_proc_pid_rusage(self, pid, arg as i32, buffersize))
+            }
             PROC_PIDLISTFILEPORTS => {
                 if arg != 0 {
                     self.query_proc_thread_or_exitreason_info(pid, meta, PROC_PIDTHREADID64INFO, arg, buffersize)
@@ -357,7 +360,7 @@ impl RamFs {
                 | PROC_PIDLISTDYNKQUEUES | PROC_PIDDYLDINFO | PROC_PIDPLATFORMINFO | PROC_PIDWORKQUEUEINFO
                 | PROC_PIDLISTTHREADS | PROC_PIDLISTTHREADIDS | PROC_PIDTHREADINFO
                 | PROC_PIDTHREADID64INFO | PROC_PIDTHREADPATHINFO | PROC_PIDTHREADSCHEDINFO | PROC_PIDTHREADCOUNTS
-                | PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO
+                | PROC_PIDEXITREASONINFO | PROC_PIDEXITREASONBASICINFO | PROC_PID_RUSAGE
         ) || (flavor == PROC_PIDLISTFILEPORTS && arg != 0);
         let pid = if callnum == PROC_INFO_CALL_PIDINFO && raw_pid == 0 && allow_self_zero {
             proc.pid as i32

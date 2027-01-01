@@ -103,8 +103,7 @@ pub(crate) struct GlobalSandboxTelemetry {
 static GLOBAL_SANDBOX: IrqSpinLock<Option<Arc<GlobalSandboxTelemetry>>> = IrqSpinLock::new(None);
 
 pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
-    let mut g = GLOBAL_SANDBOX.lock();
-    if let Some(existing) = g.as_ref() {
+    if let Some(existing) = GLOBAL_SANDBOX.lock().as_ref() {
         return Arc::clone(existing);
     }
     let created = Arc::new(GlobalSandboxTelemetry {
@@ -119,8 +118,8 @@ pub(crate) fn global_sandbox() -> Arc<GlobalSandboxTelemetry> {
         signing_id_containers: IrqSpinLock::new(BTreeMap::new()),
         protected_app_containers: IrqSpinLock::new(BTreeSet::new()),
     });
-    *g = Some(Arc::clone(&created));
-    created
+    let mut g = GLOBAL_SANDBOX.lock();
+    Arc::clone(g.get_or_insert(created))
 }
 
 pub fn clear_sandbox_pid_entry(pid: u32) {

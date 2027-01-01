@@ -14,7 +14,7 @@ pub use crate::codesign_consts::*;
 use crate::dylib_cache::read_source_reusing_caches;
 use crate::errno::{BsdResult, Errno};
 use crate::mach_fat::{select_x86_64_fat_slice, unwrap_fat_macho_source};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -54,8 +54,12 @@ static GLOBAL_CS_SIG_CACHE: IrqSpinLock<BTreeMap<(u64, bool), Option<Arc<MachOCo
     IrqSpinLock::new(BTreeMap::new());
 static GLOBAL_VERIFIED_CS_PAGES: IrqRwLock<BTreeMap<(u64, [u8; CS_CDHASH_LEN]), Vec<u64>>> =
     IrqRwLock::new(BTreeMap::new());
+static GLOBAL_VERIFIED_CS_ORDER: IrqSpinLock<VecDeque<(u64, [u8; CS_CDHASH_LEN])>> =
+    IrqSpinLock::new(VecDeque::new());
 static GLOBAL_FAT_SLICE_PARENTS: IrqRwLock<BTreeMap<u64, (u64, u64, u64)>> =
     IrqRwLock::new(BTreeMap::new());
+static GLOBAL_FAT_SLICE_ORDER: IrqSpinLock<VecDeque<u64>> =
+    IrqSpinLock::new(VecDeque::new());
 
 fn record_fat_slice_parent(slice_cid: u64, raw_cid: u64, slice_off: u64, raw_flen: u64) {
     if slice_cid == 0 || raw_cid == 0 || slice_cid == raw_cid {
@@ -65,10 +69,14 @@ fn record_fat_slice_parent(slice_cid: u64, raw_cid: u64, slice_off: u64, raw_fle
         return;
     }
     let mut g = GLOBAL_FAT_SLICE_PARENTS.write();
-    if g.len() >= MAX_VERIFIED_CS_PAGE_ENTRIES && !g.contains_key(&slice_cid) {
-        if let Some(&first_k) = g.keys().next() {
-            g.remove(&first_k);
+    if !g.contains_key(&slice_cid) {
+        let mut order = GLOBAL_FAT_SLICE_ORDER.lock();
+        if g.len() >= MAX_VERIFIED_CS_PAGE_ENTRIES {
+            if let Some(old_k) = order.pop_front() {
+                g.remove(&old_k);
+            }
         }
+        order.push_back(slice_cid);
     }
     g.insert(slice_cid, (raw_cid, slice_off, raw_flen));
 }
@@ -115,12 +123,17 @@ pub(super) fn mark_cs_page_verified(cid: u64, cdhash: &[u8; CS_CDHASH_LEN], page
     }
     let (word, bit) = (page_idx / 64, 1u64 << (page_idx % 64));
     let mut g = GLOBAL_VERIFIED_CS_PAGES.write();
-    if g.len() >= MAX_VERIFIED_CS_PAGE_ENTRIES && !g.contains_key(&(cid, *cdhash)) {
-        if let Some(first_k) = g.keys().next().cloned() {
-            g.remove(&first_k);
+    let key = (cid, *cdhash);
+    if !g.contains_key(&key) {
+        let mut order = GLOBAL_VERIFIED_CS_ORDER.lock();
+        if g.len() >= MAX_VERIFIED_CS_PAGE_ENTRIES {
+            if let Some(old_k) = order.pop_front() {
+                g.remove(&old_k);
+            }
         }
+        order.push_back(key);
     }
-    let vec_bits = g.entry((cid, *cdhash)).or_default();
+    let vec_bits = g.entry(key).or_default();
     if vec_bits.len() <= word {
         vec_bits.resize(word + 1, 0);
     }
@@ -171,10 +184,10 @@ pub struct MachOCodeSignature {
     pub cdhash: [u8; CS_CDHASH_LEN],
     pub code_limit: u64,
     pub page_size: usize,
-    pub page_sha256_hashes: Vec<[u8; CS_SHA256_DIGEST_LEN]>,
+    pub page_sha256_hashes: Arc<Vec<[u8; CS_SHA256_DIGEST_LEN]>>,
     pub xml_entitlements_blob: Option<Vec<u8>>,
-    pub der_entitlements_blob: Option<Vec<u8>>,
-    pub raw_superblob: Vec<u8>,
+    pub der_entitlements_blob: Option<Arc<Vec<u8>>>,
+    pub raw_superblob: Arc<Vec<u8>>,
 }
 
 impl Default for MachOCodeSignature {
@@ -188,10 +201,10 @@ impl Default for MachOCodeSignature {
             cdhash: [0u8; CS_CDHASH_LEN],
             code_limit: 0,
             page_size: 4096,
-            page_sha256_hashes: Vec::new(),
+            page_sha256_hashes: Arc::new(Vec::new()),
             xml_entitlements_blob: None,
             der_entitlements_blob: None,
-            raw_superblob: Vec::new(),
+            raw_superblob: Arc::new(Vec::new()),
         }
     }
 }
@@ -276,7 +289,7 @@ impl MachOCodeSignature {
             } else if slot_type == CSSLOT_ENTITLEMENTS && sub_magic == CSMAGIC_EMBEDDED_ENTITLEMENTS {
                 xml_ent = Some(sub_slice.to_vec());
             } else if slot_type == CSSLOT_DER_ENTITLEMENTS && sub_magic == CSMAGIC_EMBEDDED_DER_ENTITLEMENTS {
-                der_ent = Some(sub_slice.to_vec());
+                der_ent = Some(Arc::new(sub_slice.to_vec()));
             } else if slot_type == CSSLOT_SIGNATURESLOT && sub_magic == CSMAGIC_BLOBWRAPPER {
                 has_cms_sig = sub_len > 8;
             }
@@ -290,7 +303,7 @@ impl MachOCodeSignature {
         superblob: &[u8],
         cd: &[u8],
         xml_ent: Option<Vec<u8>>,
-        der_ent: Option<Vec<u8>>,
+        der_ent: Option<Arc<Vec<u8>>>,
         has_cms_sig: bool,
         is_apple_platform: bool,
     ) -> BsdResult<Self> {
@@ -382,10 +395,10 @@ impl MachOCodeSignature {
             cdhash,
             code_limit,
             page_size,
-            page_sha256_hashes,
+            page_sha256_hashes: Arc::new(page_sha256_hashes),
             xml_entitlements_blob: xml_ent,
             der_entitlements_blob: der_ent,
-            raw_superblob: superblob.to_vec(),
+            raw_superblob: Arc::new(superblob.to_vec()),
         })
     }
 }

@@ -2,14 +2,9 @@
 
 //! Preemptive Scheduler Ring 3 Syscall Bridge (`fork`/`wait4`/`waitid`/`select`/`poll`/`kevent`/`pthread`/`workq`/`ulock`).
 
-#[path = "spawn_fork_bridge.rs"]
-mod spawn_fork_bridge;
-
-#[path = "syscall_post_wake.rs"]
-mod syscall_post_wake;
-
-#[path = "syscall_bridge_p63.rs"]
-mod syscall_bridge_p63;
+#[path = "spawn_fork_bridge.rs"] mod spawn_fork_bridge;
+#[path = "syscall_post_wake.rs"] mod syscall_post_wake;
+#[path = "syscall_bridge_p63.rs"] mod syscall_bridge_p63;
 
 use super::*;
 
@@ -37,7 +32,10 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
     } else {
         None
     };
+    let sys_t0 = monotonic_ns();
     let act = preempt_syscall_bridge_inner(frame);
+    let active_pid = ap_preempt::current_cpu_active_pid();
+    if active_pid != 0 { proc_rusage::record_proc_sys_slice(active_pid, monotonic_ns().saturating_sub(sys_t0)); }
     ap_preempt::flush_deferred_ap_wake_on_current_cpu();
     if let Some((pid, tid, true)) = trace_ctx {
         rxnu_trace::record_bridge_action(pid, tid, decode_xnu_syscall(frame.raw_rax), frame, &act);

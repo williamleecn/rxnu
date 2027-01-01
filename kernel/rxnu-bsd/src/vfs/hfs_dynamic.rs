@@ -314,6 +314,15 @@ impl RamFs {
         true
     }
 
+    /// Rejects any write or metadata mutation targeting a read-only dynamic HFS+ mount.
+    #[inline]
+    pub(crate) fn check_dynamic_hfs_writable(&self, norm_path: &str) -> BsdResult<()> {
+        if self.match_dynamic_hfs_mount(norm_path).is_some() {
+            return Err(Errno::Erofs);
+        }
+        Ok(())
+    }
+
     pub(crate) fn append_dynamic_hfs_statfs_entries(&self, out: &mut Vec<VfsMountStatEntry>) {
         let mut snap: Vec<(String, Arc<MountedDynamicHfsVolume>)> =
             self.hfs_dynamic_mounts.lock().clone();

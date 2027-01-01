@@ -229,7 +229,8 @@ impl SlabBumpHeap {
 pub struct LockedKernelHeap(pub IrqSpinLock<SlabBumpHeap>);
 
 /// XNU `zalloc.c` Per-CPU lock-free Magazine Cache (`zalloc_cached_get_pcpu_cache`) for the
-/// 9 small size classes (`16 B ..= 4096 B`), eliminating cross-CPU global heap spinlock contention.
+/// 12 size classes (`16 B ..= 32768 B`), eliminating cross-CPU global heap spinlock contention
+/// including 8–32 KiB IPC kmsg, decompression, and VFS buffers with bounded per-CPU caps.
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 mod pcpu_mag {
     use super::{FreeBlock, LockedKernelHeap};
@@ -239,9 +240,9 @@ mod pcpu_mag {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    pub(super) const MAG_CLASSES: usize = 9; // 16 B ..= 4096 B
-    const MAG_REFILL_BATCH: [u16; MAG_CLASSES] = [16, 16, 16, 16, 16, 16, 16, 8, 8];
-    const MAG_HIGH_WATER: [u16; MAG_CLASSES] = [48, 48, 48, 48, 48, 48, 48, 24, 16];
+    pub(super) const MAG_CLASSES: usize = 12; // 16 B ..= 32768 B
+    const MAG_REFILL_BATCH: [u16; MAG_CLASSES] = [16, 16, 16, 16, 16, 16, 16, 8, 8, 4, 2, 2];
+    const MAG_HIGH_WATER: [u16; MAG_CLASSES] = [48, 48, 48, 48, 48, 48, 48, 24, 16, 12, 8, 8];
 
     #[repr(C, align(64))]
     struct PerCpuMag {

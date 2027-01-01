@@ -93,6 +93,7 @@ fn test_phase58_ev_dispatch2_inflight_oneshot_einprogress_and_serial_workq_keven
             sleep_is_post_syscall: false,
         }],
         current_idx: 0,
+            tid_to_idx: std::collections::BTreeMap::new(),
         context_switches: 0,
         workq_pool: std::collections::BTreeMap::new(),
         workq_pending_plain: std::collections::BTreeMap::new(),

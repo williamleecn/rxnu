@@ -36,8 +36,17 @@ pub const MIG_TASK_GENERATE_CORPSE: u32 = 3432;
 pub const MIG_TASK_MAP_CORPSE_INFO: u32 = 3433;
 /// `MIG 3434`: `task_register_dyld_image_infos`.
 pub const MIG_TASK_REGISTER_DYLD_IMAGE_INFOS: u32 = 3434;
-/// `MIG 3435`: `task_map_corpse_info_64` (64-bit KCData forensic aperture).
+/// `MIG 3435`: `task_map_corpse_info_64` (legacy Stage M131 alias retained for `m131_mach_corpse_kcdata_tests`).
 pub const MIG_TASK_MAP_CORPSE_INFO_64: u32 = 3435;
+
+/// Canonical XNU `osfmk/mach/task.defs` routine `3442` (`task_generate_corpse`).
+pub const MIG_TASK_GENERATE_CORPSE_XNU: u32 = 3442;
+/// Canonical XNU `osfmk/mach/task.defs` routine `3443` (`task_map_corpse_info`).
+pub const MIG_TASK_MAP_CORPSE_INFO_XNU: u32 = 3443;
+/// Canonical XNU `osfmk/mach/task.defs` routine `3444` (`task_register_dyld_image_infos`).
+pub const MIG_TASK_REGISTER_DYLD_IMAGE_INFOS_XNU: u32 = 3444;
+/// Canonical XNU `osfmk/mach/task.defs` routine `3450` (`task_map_corpse_info_64`).
+pub const MIG_TASK_MAP_CORPSE_INFO_64_XNU: u32 = 3450;
 
 /// `MIG 2405`: `mach_exception_raise` (64-bit `mach_exception_data_t` codes, default behavior).
 pub const MIG_MACH_EXCEPTION_RAISE: u32 = 2405;

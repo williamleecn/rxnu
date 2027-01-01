@@ -184,7 +184,7 @@ impl XnuSyscallRouter {
 
             SYS_COALITION => proc.vfs.coalition_persona.handle_coalition(proc, frame),
             SYS_COALITION_INFO => proc.vfs.coalition_persona.handle_coalition_info(proc, frame),
-            532 => proc.vfs.coalition_persona.handle_coalition_ledger(proc, frame),
+            SYS_COALITION_LEDGER => proc.vfs.coalition_persona.handle_coalition_ledger(proc, frame),
             SYS_PERSONA => proc.vfs.coalition_persona.handle_persona(proc, frame),
 
             // Phase XVIII (`M86..M90`, `v16.1.0..v17.0.0` GA):
@@ -230,7 +230,8 @@ impl XnuSyscallRouter {
             ),
             // Unused MAC slots (`391..=393`) and `fsync_nocancel` (`408`).
             // Note: `#409` is `SYS_CONNECT_NOCANCEL` — MUST reach `net_kq::SYS_CONNECT_NOCANCEL`!
-            391..=393 | 408 => Ok(0),
+            391..=393 => Ok(0),
+            SYS_FSYNC_NOCANCEL => super::fs_link_flock_pipe_p69::handle_sys_fsync_p69(proc, frame),
 
             // Stage M71 (`v13.1.0`): Darwin `necp` (`#460`, `#501`, `#502`, `#522`, `#523`)
             // Enabled for both native macOS 26 binaries (`libnetwork.dylib` / `mDNSResponder` /
@@ -292,7 +293,7 @@ impl XnuSyscallRouter {
             }
 
             // Stage M70 (`v13.0.0` GA): OpenBSM Audit (`#350..#359`, `#428`, `#429`, `#432`)
-            350 | SYS_AUDITON | 353..=359 | SYS_AUDIT_SESSION_SELF | 429 | 432 => {
+            SYS_AUDIT | SYS_AUDITON | 353..=359 | SYS_AUDIT_SESSION_SELF | SYS_AUDIT_SESSION_JOIN | SYS_AUDIT_SESSION_PORT => {
                 proc.vfs.bsm_audit.handle_audit_syscall(proc, num, frame)
             }
 

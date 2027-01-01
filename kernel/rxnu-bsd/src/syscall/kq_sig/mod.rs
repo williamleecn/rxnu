@@ -11,6 +11,74 @@ pub(crate) struct KeventEvalOutcome {
     pub earliest_timer_dl_ns: Option<u64>,
 }
 
+pub(super) struct KqProbeSnapshot {
+    pub fd_poll: Vec<(i32, (usize, bool))>,
+    pub fd_sock: Vec<(i32, Option<rxnu_net::SockEventState>)>,
+    pub fd_vnode: Vec<(i32, Option<String>)>,
+    pub mp_snap: Option<crate::kqueue::MachPortPollSnapshot>,
+}
+
+impl KqProbeSnapshot {
+    pub(super) fn capture(
+        proc: &Arc<BsdProcess>,
+        kq: &KqueueInstance,
+        changes: &[KeventQosWire],
+    ) -> Self {
+        let targets = kq.snapshot_poll_targets(changes);
+        let (fd_poll, fd_sock, fd_vnode) = if targets.needs_fds() {
+            let fds_guard = proc.fds.lock();
+            (
+                targets.rw_fds.iter().map(|&fd| (fd, fds_guard.poll_fd_readiness(fd))).collect(),
+                targets.sock_fds.iter().map(|&fd| (fd, fds_guard.poll_fd_sock_state(fd))).collect(),
+                targets.vnode_fds.iter().map(|&fd| (fd, fds_guard.canonical_vnode_path_for_fd(fd))).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let mp_snap = if targets.needs_ipc() {
+            let ipc = proc.task.ipc.lock();
+            let mut snap = crate::kqueue::MachPortPollSnapshot::default();
+            for &(port, want_count) in &targets.mach_ports {
+                if want_count {
+                    snap.pending_counts.push((port, ipc.pending_messages_on_port_or_pset(PortName(port)).unwrap_or(0)));
+                } else {
+                    snap.first_ready.push((port, ipc.first_ready_member_on_port_or_pset(PortName(port)).map(|m| m.raw())));
+                }
+            }
+            Some(snap)
+        } else {
+            None
+        };
+        Self { fd_poll, fd_sock, fd_vnode, mp_snap }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval(
+        &self,
+        kq: &KqueueInstance,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+        changes: &[KeventQosWire],
+        max_events: usize,
+        error_events_only: bool,
+        in_flight_owner_tid: Option<u64>,
+    ) -> Vec<KeventQosWire> {
+        let poll_cb = |fd: i32| self.fd_poll.iter().find(|&&(f, _)| f == fd).map(|&(_, r)| r).unwrap_or((0, false));
+        let sock_cb = |fd: i32| self.fd_sock.iter().find(|&&(f, _)| f == fd).and_then(|&(_, s)| s);
+        let vnode_cb = |fd: i32| self.fd_vnode.iter().find(|&&(f, _)| f == fd).and_then(|(_, p)| p.clone());
+        kq.process_qos_snapshot_for_tid(
+            self.mp_snap.as_ref(),
+            Some(&poll_cb),
+            Some(&sock_cb),
+            Some(&vnode_cb),
+            vm_read_u64,
+            changes,
+            max_events,
+            error_events_only,
+            in_flight_owner_tid,
+        )
+    }
+}
+
 use super::*;
 
 impl XnuSyscallRouter {

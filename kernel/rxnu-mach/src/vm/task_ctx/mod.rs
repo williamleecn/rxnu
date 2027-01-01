@@ -282,9 +282,12 @@ impl MachTaskContext {
         if core::ptr::eq(self, parent) {
             return;
         }
-        *self.special_ports.lock() = parent.special_ports.lock().clone();
-        *self.exception_ports.lock() = parent.exception_ports.lock().clone();
-        *self.registered_ports.lock() = parent.registered_ports.lock().clone();
+        let special = parent.special_ports.lock().clone();
+        let exception = parent.exception_ports.lock().clone();
+        let registered = parent.registered_ports.lock().clone();
+        *self.special_ports.lock() = special;
+        *self.exception_ports.lock() = exception;
+        *self.registered_ports.lock() = registered;
     }
 
     pub fn set_exception_port(

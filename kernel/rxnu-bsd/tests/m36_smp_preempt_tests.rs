@@ -82,6 +82,7 @@ fn test_m36_unified_4core_smp_preempt_balancer_work_stealing_and_per_cpu_dispatc
         router,
         tasks,
         current_idx: 0,
+            tid_to_idx: std::collections::BTreeMap::new(),
         context_switches: 0,
         timer_ticks: 0,
         stats: SyscallStats::default(),

@@ -53,7 +53,7 @@ pub(crate) fn handle_sys_getsockopt(
                     }
                 }
             }
-            _ => 0i32.to_le_bytes().to_vec(),
+            _ => return Err(Errno::Enoprotoopt),
         };
         ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
         return Ok(0);
@@ -157,8 +157,9 @@ pub(crate) fn handle_sys_getsockopt(
     let payload = proc
         .vfs
         .net_stack
-        .get_socket_option_bytes(sid, level, optname)
-        .map_err(Errno::from_net_error)?;
+        .get_socket_option_bytes_checked(sid, level, optname)
+        .map_err(Errno::from_net_error)?
+        .ok_or(Errno::Enoprotoopt)?;
     ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
     Ok(0)
 }

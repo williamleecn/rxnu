@@ -51,6 +51,7 @@ fn test_round_robin_preempt_state_machine() {
             },
         ],
         current_idx: 0,
+            tid_to_idx: std::collections::BTreeMap::new(),
         context_switches: 0,
         workq_pool: std::collections::BTreeMap::new(),
         workq_pending_plain: std::collections::BTreeMap::new(),

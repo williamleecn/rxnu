@@ -9,6 +9,7 @@ pub struct IpcSpace {
     pub(crate) slots: Vec<PortSlot>,
     pub(crate) free_slots: Vec<usize>,
     pub(crate) mk_timer_ports: Vec<PortName>,
+    pub(crate) kuid_to_slot: alloc::collections::BTreeMap<u64, usize>,
 }
 
 impl IpcSpace {
@@ -18,6 +19,7 @@ impl IpcSpace {
             slots: Vec::with_capacity(32),
             free_slots: Vec::new(),
             mk_timer_ports: Vec::new(),
+            kuid_to_slot: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -27,14 +29,15 @@ impl IpcSpace {
     }
 
     pub(crate) fn alloc_slot(&mut self, entry: PortEntry) -> PortName {
-        if let Some(idx) = self.free_slots.pop() {
+        let index_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
+        let (idx, gen) = if let Some(idx) = self.free_slots.pop() {
             let slot = &mut self.slots[idx];
             slot.generation = (slot.generation.wrapping_add(1)) & 0x3F;
             if slot.generation == 0 {
                 slot.generation = 1;
             }
             slot.entry = Some(Box::new(entry));
-            PortName::from_slot_and_gen(idx, slot.generation)
+            (idx, slot.generation)
         } else {
             let idx = self.slots.len();
             let gen = 1u8;
@@ -42,8 +45,12 @@ impl IpcSpace {
                 generation: gen,
                 entry: Some(Box::new(entry)),
             });
-            PortName::from_slot_and_gen(idx, gen)
+            (idx, gen)
+        };
+        if let Some(kuid) = index_kuid {
+            self.kuid_to_slot.insert(kuid, idx);
         }
+        PortName::from_slot_and_gen(idx, gen)
     }
 
     pub fn allocate_receive_port(&mut self) -> PortName {
@@ -56,13 +63,31 @@ impl IpcSpace {
         if !port.is_active() {
             return Err(KernReturn::InvalidRight);
         }
+        let kuid = port.kuid();
+        if let Some(&idx) = self.kuid_to_slot.get(&kuid) {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                if let Some(ref mut e) = slot.entry {
+                    if !e.is_port_set && e.port.kuid() == kuid {
+                        if e.send_urefs == 0 {
+                            port.inc_senders();
+                        }
+                        e.send_urefs = e.send_urefs.saturating_add(1);
+                        return Ok(PortName::from_slot_and_gen(idx, slot.generation));
+                    }
+                }
+            }
+            // Self-heal stale hint if an unowned mutator vacated/reused the slot.
+            self.kuid_to_slot.remove(&kuid);
+        }
+        // Fallback scan for slots inserted directly outside `alloc_slot`; backfill index.
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(ref mut e) = slot.entry {
-                if e.port.kuid() == port.kuid() {
+                if !e.is_port_set && e.port.kuid() == kuid {
                     if e.send_urefs == 0 {
                         port.inc_senders();
                     }
                     e.send_urefs = e.send_urefs.saturating_add(1);
+                    self.kuid_to_slot.insert(kuid, idx);
                     return Ok(PortName::from_slot_and_gen(idx, slot.generation));
                 }
             }
@@ -180,8 +205,12 @@ impl IpcSpace {
         }
         let res = entry.port.enqueue_message(msg);
         if entry.is_vacant() {
+            let dead_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
             slot.entry = None;
             self.free_slots.push(idx);
+            if let Some(kuid) = dead_kuid {
+                self.kuid_to_slot.remove(&kuid);
+            }
         }
         res
     }
@@ -283,8 +312,12 @@ impl IpcSpace {
             let _ = entry.port.prune_inactive_watchers();
         }
         if entry.is_vacant() {
+            let dead_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
             slot.entry = None;
             self.free_slots.push(idx);
+            if let Some(kuid) = dead_kuid {
+                self.kuid_to_slot.remove(&kuid);
+            }
             if !self.mk_timer_ports.is_empty() {
                 self.mk_timer_ports.retain(|&p| p != name);
             }
@@ -322,8 +355,12 @@ impl IpcSpace {
             let _ = entry.port.prune_inactive_watchers();
         }
         if entry.is_vacant() {
+            let dead_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
             slot.entry = None;
             self.free_slots.push(idx);
+            if let Some(kuid) = dead_kuid {
+                self.kuid_to_slot.remove(&kuid);
+            }
             if !self.mk_timer_ports.is_empty() {
                 self.mk_timer_ports.retain(|&p| p != name);
             }

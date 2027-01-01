@@ -13,8 +13,12 @@ pub const KERN_DYLD_NAMED_ENTRY_SUMMARY_OID: i32 = 219;
 /// Alias for `sysctl [1, 219]` (`CTL_KERN` leaf OID `219`).
 pub const CTL_KERN_DYLD_NAMED_ENTRY_SUMMARY: i32 = KERN_DYLD_NAMED_ENTRY_SUMMARY_OID;
 
-/// `osfmk/mach/task.defs`: MIG routine `3434` (`task_register_dyld_image_infos`).
+/// Legacy Stage M138 alias (`3434`) retained for `m138_dyld_named_entry_tests`.
+/// Canonical XNU `osfmk/mach/task.defs` routine ID is `MIG_TASK_REGISTER_DYLD_IMAGE_INFOS_XNU` (`3444`).
 pub const MIG_TASK_REGISTER_DYLD_IMAGE_INFOS: u32 = 3434;
+
+/// Canonical XNU `osfmk/mach/task.defs` routine `3444` (`task_register_dyld_image_infos`).
+pub const MIG_TASK_REGISTER_DYLD_IMAGE_INFOS_XNU: u32 = 3444;
 
 /// `osfmk/mach/mach_vm.defs`: MIG routine `4811` (`mach_vm_map_kernel` / `mach_vm_map`).
 pub const MIG_MACH_VM_MAP_KERNEL: u32 = 4811;

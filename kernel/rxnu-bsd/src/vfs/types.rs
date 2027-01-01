@@ -52,7 +52,7 @@ pub struct NativeApfsPageSource {
     pub(super) oid: u64,
     size_bytes: u64,
     immutable_root: bool,
-    last_window: IrqRwLock<Option<(u64, Arc<[u8]>)>>,
+    last_window: IrqRwLock<Option<(u64, u64, Arc<[u8]>)>>,
     /// Lazily snapshotted extent table for immutable uncompressed System files (`dyld_shared_cache`,
     /// `Assets.car`, frameworks): `None` = unprobed, `Some(None)` = compressed, `Some(Some(ext))` = lock-free!
     direct_extents: IrqRwLock<Option<Option<rxnu_apfs::DirectImmutableExtents>>>,
@@ -124,10 +124,9 @@ impl FilePageSource for NativeApfsPageSource {
                 Some(None) => {}
             }
 
-            // Fast path 2: compressed immutable file cached window hit under shared read lock.
+            // Fast path 2: immutable compressed file cached window hit with zero vol.lock().
             let want = dst.len().min((self.size_bytes - file_offset) as usize);
-            let cached_win = self.last_window.read().clone();
-            if let Some((win_base, win_bytes)) = cached_win {
+            if let Some((_xid, win_base, win_bytes)) = self.last_window.read().clone() {
                 if file_offset >= win_base {
                     let rel = (file_offset - win_base) as usize;
                     if rel < win_bytes.len() && win_bytes.len() - rel >= want {
@@ -136,58 +135,65 @@ impl FilePageSource for NativeApfsPageSource {
                     }
                 }
             }
-            // Phase 1 (locked): fetch metadata / raw compressed bytes ONLY (or read uncompressed).
-            let prep = {
-                let mut vg = self.vol.lock();
-                match vg
-                    .prepare_compressed_window_by_oid(self.oid, file_offset)
-                    .map_err(|_| KernReturn::Failure)?
-                {
-                    rxnu_apfs::PreparedCompressedWindow::Uncompressed => {
-                        return vg
-                            .read_file_range_by_oid(self.oid, file_offset, dst)
-                            .map_err(|_| KernReturn::Failure);
-                    }
-                    other => other,
-                }
-            };
-            // Phase 2 (100% LOCK-FREE PARALLEL across all CPUs): run zlib/lzvn decompression!
-            let Some(decoded) = rxnu_apfs::decode_prepared_window(prep)
-                .map_err(|_| KernReturn::Failure)?
-            else {
-                return self
-                    .vol
-                    .lock()
-                    .read_file_range_by_oid(self.oid, file_offset, dst)
-                    .map_err(|_| KernReturn::Failure);
-            };
-            if decoded.freshly_decoded {
-                self.vol.lock().commit_decoded_window(&decoded);
-            }
-            let win_base = decoded.win_base;
-            let win_bytes = decoded.win_bytes;
-            if win_bytes.is_empty() || file_offset < win_base {
-                return Ok(0);
-            }
-            let rel = (file_offset - win_base) as usize;
-            if rel >= win_bytes.len() {
-                return Ok(0);
-            }
-            let avail = win_bytes.len() - rel;
-            if avail >= want {
-                dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
-                *self.last_window.write() = Some((win_base, win_bytes));
-                return Ok(want);
-            }
-            dst[..avail].copy_from_slice(&win_bytes[rel..rel + avail]);
-            *self.last_window.write() = Some((win_base, win_bytes));
-            let tail = self.read_at(file_offset + avail as u64, &mut dst[avail..want])?;
-            return Ok(avail + tail);
         }
-        self.vol
-            .lock()
-            .read_file_range_by_oid(self.oid, file_offset, dst)
-            .map_err(|_| KernReturn::Failure)
+        // Data & System volumes share two-phase lock-free decmpfs decompression.
+        // Mutable Data volume validates cached window & commit against `vg.xid()`.
+        let want = dst.len().min((self.size_bytes - file_offset) as usize);
+        let (cur_xid, prep) = {
+            let mut vg = self.vol.lock();
+            let xid = vg.xid();
+            if !self.immutable_root {
+                let mut invalidate = false;
+                if let Some((win_xid, win_base, win_bytes)) = self.last_window.read().clone() {
+                    if win_xid == xid && file_offset >= win_base {
+                        let rel = (file_offset - win_base) as usize;
+                        if rel < win_bytes.len() && win_bytes.len() - rel >= want {
+                            dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
+                            return Ok(want);
+                        }
+                    } else if win_xid != xid {
+                        invalidate = true;
+                    }
+                }
+                if invalidate {
+                    *self.last_window.write() = None;
+                }
+            }
+            match vg.prepare_compressed_window_by_oid(self.oid, file_offset).map_err(|_| KernReturn::Failure)? {
+                rxnu_apfs::PreparedCompressedWindow::Uncompressed => {
+                    return vg.read_file_range_by_oid(self.oid, file_offset, dst).map_err(|_| KernReturn::Failure);
+                }
+                other => (xid, other),
+            }
+        };
+        // Phase 2 (100% LOCK-FREE PARALLEL across all CPUs): run zlib/lzvn/lzfse decompression!
+        let Some(decoded) = rxnu_apfs::decode_prepared_window(prep).map_err(|_| KernReturn::Failure)? else {
+            return self.vol.lock().read_file_range_by_oid(self.oid, file_offset, dst).map_err(|_| KernReturn::Failure);
+        };
+        if decoded.freshly_decoded {
+            let mut vg = self.vol.lock();
+            if self.immutable_root || vg.xid() == cur_xid {
+                vg.commit_decoded_window(&decoded);
+            }
+        }
+        let (win_base, win_bytes) = (decoded.win_base, decoded.win_bytes);
+        if win_bytes.is_empty() || file_offset < win_base {
+            return Ok(0);
+        }
+        let rel = (file_offset - win_base) as usize;
+        if rel >= win_bytes.len() {
+            return Ok(0);
+        }
+        let avail = win_bytes.len() - rel;
+        if avail >= want {
+            dst[..want].copy_from_slice(&win_bytes[rel..rel + want]);
+            *self.last_window.write() = Some((cur_xid, win_base, win_bytes));
+            return Ok(want);
+        }
+        dst[..avail].copy_from_slice(&win_bytes[rel..rel + avail]);
+        *self.last_window.write() = Some((cur_xid, win_base, win_bytes));
+        let tail = self.read_at(file_offset + avail as u64, &mut dst[avail..want])?;
+        Ok(avail + tail)
     }
 }
 

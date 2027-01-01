@@ -156,10 +156,20 @@ impl NetStack {
             g.clock_us = now_us;
         }
         let cur_us = g.clock_us;
+        if g.rtx_active_sids.is_empty() {
+            return 0;
+        }
+        let active_sids: Vec<u32> = g.rtx_active_sids.iter().copied().collect();
         let mut due_list: Vec<([u8; 4], [u8; 4], Vec<u8>)> = Vec::new();
+        let mut empty_sids: Vec<u32> = Vec::new();
 
-        for sock in g.sockets.values_mut() {
+        for sid in active_sids {
+            let Some(sock) = g.sockets.get_mut(&sid) else {
+                empty_sids.push(sid);
+                continue;
+            };
             if sock.unacked_queue.is_empty() {
+                empty_sids.push(sid);
                 continue;
             }
             let next_rto = (sock.rto_us * 2).min(MAX_RTO_US);
@@ -177,6 +187,9 @@ impl NetStack {
                 sock.cwnd = TCP_DEFAULT_MSS;
                 sock.rto_us = next_rto;
             }
+        }
+        for sid in empty_sids {
+            g.rtx_active_sids.remove(&sid);
         }
 
         let count = due_list.len();

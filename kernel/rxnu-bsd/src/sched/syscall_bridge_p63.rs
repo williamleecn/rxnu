@@ -45,7 +45,12 @@ pub(super) fn handle_preempt_wait_syscall(num: u32, frame: &SyscallFrame) -> Sys
                     if status_uptr != 0 && vm.write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes()).is_err() {
                         return SyscallAction::ReturnBsdError(Errno::Efault.code());
                     }
-                    if let Err(e) = crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, 1_000, 500) {
+                    if let Err(e) = {
+                        let (cu, cs) = proc_rusage::get_proc_cpu_accounting(reaped.pid)
+                            .map(|(u, s, _, _)| ((u / 1_000).max(1), (s / 1_000).max(1)))
+                            .unwrap_or((1_000, 500));
+                        crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, cu, cs)
+                    } {
                         return SyscallAction::ReturnBsdError(e.code());
                     }
                     return SyscallAction::ReturnToUser(reaped.pid as i64);
@@ -86,7 +91,12 @@ pub(super) fn handle_preempt_wait_syscall(num: u32, frame: &SyscallFrame) -> Sys
                     if status_uptr != 0 && vm.write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes()).is_err() {
                         return SyscallAction::ReturnBsdError(Errno::Efault.code());
                     }
-                    if let Err(e) = crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, 1_000, 500) {
+                    if let Err(e) = {
+                        let (cu, cs) = proc_rusage::get_proc_cpu_accounting(reaped.pid)
+                            .map(|(u, s, _, _)| ((u / 1_000).max(1), (s / 1_000).max(1)))
+                            .unwrap_or((1_000, 500));
+                        crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, cu, cs)
+                    } {
                         return SyscallAction::ReturnBsdError(e.code());
                     }
                     return SyscallAction::ReturnToUser(reaped.pid as i64);
@@ -120,7 +130,12 @@ pub(super) fn handle_preempt_wait_syscall(num: u32, frame: &SyscallFrame) -> Sys
                     if status_uptr != 0 && vm.write_user_bytes(status_uptr, &reaped.wstatus.to_le_bytes()).is_err() {
                         return SyscallAction::ReturnBsdError(Errno::Efault.code());
                     }
-                    if let Err(e) = crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, 1_000, 500) {
+                    if let Err(e) = {
+                        let (cu, cs) = proc_rusage::get_proc_cpu_accounting(reaped.pid)
+                            .map(|(u, s, _, _)| ((u / 1_000).max(1), (s / 1_000).max(1)))
+                            .unwrap_or((1_000, 500));
+                        crate::macos_cli_clang_git::write_darwin_wait4_rusage_if_present(&mut vm, rusage_uptr, cu, cs)
+                    } {
                         return SyscallAction::ReturnBsdError(e.code());
                     }
                 }

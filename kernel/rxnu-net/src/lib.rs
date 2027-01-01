@@ -14,7 +14,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
 
@@ -37,8 +37,10 @@ pub use wire_proto::*;
 mod rx_engine;
 mod socket_entry;
 mod socket_opts_cmsg;
+mod socket_opts_ext;
 pub use socket_entry::{SockEventState, SocketPeerCred, TcpState, TcpTransportMetrics};
 pub use socket_opts_cmsg::SocketInspectSnapshot;
+pub use socket_opts_ext::is_supported_sockopt;
 
 pub type SocketId = u32;
 
@@ -85,6 +87,9 @@ pub(crate) struct NetStackInner {
     pub(crate) arp_cache: BTreeMap<[u8; 4], [u8; 6]>,
     pub(crate) sockets: BTreeMap<u32, SocketEntry>,
     pub(crate) half_close: BTreeMap<u32, SocketHalfCloseMeta>,
+    pub(crate) sock_opts_ext: BTreeMap<u32, socket_opts_ext::SocketOptsExt>,
+    pub(crate) loopback_peers: BTreeMap<u32, u32>,
+    pub(crate) rtx_active_sids: BTreeSet<u32>,
     pub(crate) nic_tx_queue: VecDeque<Vec<u8>>,
     pub(crate) packets_routed: u64,
     pub(crate) tcp_handshakes_completed: u64,
@@ -118,48 +123,30 @@ impl NetStack {
     }
 
     pub fn is_loopback_stream_peer_closed(&self, sid: SocketId) -> bool {
-        let g = self.inner.lock();
-        let Some(sock) = g.sockets.get(&sid) else {
-            return false;
-        };
-        if sock.sock_type != SOCK_STREAM || sock.tcp_state != TcpState::CloseWait {
-            return false;
-        }
-        let (Some(la), Some(ra)) = (sock.local, sock.remote) else {
-            return false;
-        };
-        if ra.ip[0] != 127 {
-            return false;
-        }
-        let sock_is_v4mapped_v6 = sock.domain == AF_INET6
-            && sock
-                .remote_v6
-                .is_some_and(|rv6| rv6.addr[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]);
-        let peer_alive = g.sockets.iter().any(|(&oid, other)| {
-            if oid == sid
-                || other.sock_type != SOCK_STREAM
-                || other.tcp_state == TcpState::Listen
-                || other.local != Some(ra)
-                || other.remote != Some(la)
-            {
+        let mut g = self.inner.lock();
+        let rx_empty = {
+            let Some(sock) = g.sockets.get(&sid) else {
+                return false;
+            };
+            if sock.sock_type != SOCK_STREAM || sock.tcp_state != TcpState::CloseWait {
                 return false;
             }
-            other.domain == sock.domain
-                || (sock_is_v4mapped_v6 && other.domain == AF_INET)
-                || (sock.domain == AF_INET
-                    && other.domain == AF_INET6
-                    && other.remote_v6.is_some_and(|rv6| {
-                        rv6.addr[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]
-                    }))
-        });
-        if peer_alive {
+            let Some(ra) = sock.remote else {
+                return false;
+            };
+            if sock.local.is_none() || ra.ip[0] != 127 {
+                return false;
+            }
+            sock.rx_stream.is_empty()
+        };
+        if socket_opts_ext::lookup_loopback_peer_cached(&mut g, sid, true).is_some() {
             return false;
         }
         let sink_written = g
             .half_close
             .get(&sid)
             .is_some_and(|m| m.closewait_sink_written);
-        !(!sock.rx_stream.is_empty() && !sink_written)
+        !(!rx_empty && !sink_written)
     }
 
     pub fn set_socket_cwnd(&self, sock_id: u32, cwnd: u32) {
@@ -186,6 +173,9 @@ impl NetStack {
                 arp_cache: arp,
                 sockets: BTreeMap::new(),
                 half_close: BTreeMap::new(),
+                sock_opts_ext: BTreeMap::new(),
+                loopback_peers: BTreeMap::new(),
+                rtx_active_sids: BTreeSet::new(),
                 nic_tx_queue: VecDeque::new(),
                 packets_routed: 0,
                 tcp_handshakes_completed: 0,

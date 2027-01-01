@@ -64,7 +64,7 @@ pub(super) fn apply_sysctl_write_if_any(
     if !is_root {
         return Err(Errno::Eperm);
     }
-    if matches!((mib[0], mib[1]), (1, 1..=4) | (6, 3) | (6, 7) | (6, 24)) {
+    if matches!((mib[0], mib[1]), (1, 1..=4) | (1, 65) | (1, 101) | (1, 103) | (1, 111) | (1, 113) | (1, 118) | (6, 3) | (6, 7) | (6, 24)) {
         return Err(Errno::Eperm);
     }
     if mib == [9, 1, 1, 8] || mib == [9, 1, 1, 9] {

@@ -24,6 +24,9 @@ use bus_pcie::PciBdf;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
 use rxnu_hal::mm::{PhysFrame, PAGE_SIZE};
+use rxnu_hal::smp_tlb::{
+    any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
+};
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 
@@ -280,7 +283,7 @@ impl VirtioGpuController {
                 .map_err(|_| KernReturn::Failure)?;
         }
 
-        for _ in 0..VIRTIO_RING_POLL_SPINS {
+        for poll_iter in 0..VIRTIO_RING_POLL_SPINS {
             let used_idx = st
                 .ctrl_ring_io
                 .read_u16(0x802)
@@ -289,13 +292,34 @@ impl VirtioGpuController {
                 st.last_used_idx = used_idx;
                 st.controlq_commands += 1;
                 let mut out = vec![0u8; resp_len];
-                for (i, slot_b) in out.iter_mut().enumerate() {
-                    *slot_b = st
+                let mut off = 0usize;
+                while off + 8 <= resp_len {
+                    let word = st
                         .resp_buf_io
-                        .read_u8(i)
+                        .read_u64(off)
                         .map_err(|_| KernReturn::Failure)?;
+                    out[off..off + 8].copy_from_slice(&word.to_le_bytes());
+                    off += 8;
+                }
+                if off + 4 <= resp_len {
+                    let word = st
+                        .resp_buf_io
+                        .read_u32(off)
+                        .map_err(|_| KernReturn::Failure)?;
+                    out[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                    off += 4;
+                }
+                while off < resp_len {
+                    out[off] = st
+                        .resp_buf_io
+                        .read_u8(off)
+                        .map_err(|_| KernReturn::Failure)?;
+                    off += 1;
                 }
                 return Ok(out);
+            }
+            if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
             }
             core::hint::spin_loop();
         }

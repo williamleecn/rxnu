@@ -12,7 +12,8 @@ use crate::consts::{
     DECMPFS_EAGER_FILE_MAX_BYTES,
 };
 use crate::decmpfs::{
-    decode_decmpfs_chunk_lzvn_into, decode_decmpfs_chunk_zlib_into, decode_decmpfs_type9_inline,
+    decode_decmpfs_chunk_lzfse_into, decode_decmpfs_chunk_lzvn_into,
+    decode_decmpfs_chunk_zlib_into, decode_decmpfs_lzfse_inline, decode_decmpfs_type9_inline,
     parse_decmpfs_header, DecmpfsChunkTable, DecmpfsCodec, DecmpfsHeader,
 };
 use crate::native_fs_records::FsInodeVal;
@@ -31,7 +32,7 @@ pub enum PreparedCompressedWindow {
         oid: u64,
         chunk_idx: u32,
         win_base: u64,
-        is_lzvn: bool,
+        codec: DecmpfsCodec,
         expected: usize,
         comp_buf: Vec<u8>,
     },
@@ -85,15 +86,15 @@ pub fn decode_prepared_window(
             oid,
             chunk_idx,
             win_base,
-            is_lzvn,
+            codec,
             expected,
             comp_buf,
         } => {
             let mut plain = vec![0u8; expected];
-            let decoded = if is_lzvn {
-                decode_decmpfs_chunk_lzvn_into(&comp_buf, &mut plain)?
-            } else {
-                decode_decmpfs_chunk_zlib_into(&comp_buf, &mut plain)?
+            let decoded = match codec {
+                DecmpfsCodec::Zlib => decode_decmpfs_chunk_zlib_into(&comp_buf, &mut plain)?,
+                DecmpfsCodec::Lzvn => decode_decmpfs_chunk_lzvn_into(&comp_buf, &mut plain)?,
+                DecmpfsCodec::Lzfse => decode_decmpfs_chunk_lzfse_into(&comp_buf, &mut plain)?,
             };
             plain.truncate(decoded);
             Ok(Some(DecodedCompressedWindow {
@@ -136,6 +137,7 @@ pub fn decode_prepared_window(
                     dst
                 }
                 9 => decode_decmpfs_type9_inline(payload, uncomp_sz)?,
+                11 => decode_decmpfs_lzfse_inline(payload, uncomp_sz)?,
                 4 => {
                     let rbuf = rsrc_buf.ok_or(ApfsError::CorruptBTree)?;
                     let data_off =
@@ -175,7 +177,7 @@ pub fn decode_prepared_window(
                     full.truncate(pos);
                     full
                 }
-                8 => {
+                8 | 12 => {
                     let rbuf = rsrc_buf.ok_or(ApfsError::CorruptBTree)?;
                     let first_off =
                         u32::from_le_bytes([rbuf[0], rbuf[1], rbuf[2], rbuf[3]]) as usize;
@@ -195,10 +197,11 @@ pub fn decode_prepared_window(
                             return Err(ApfsError::CorruptBTree);
                         }
                         let want = (uncomp_sz - pos).min(DECMPFS_CHUNK_SIZE);
-                        let dec_len = decode_decmpfs_chunk_lzvn_into(
-                            &rbuf[s_off..e_off],
-                            &mut full[pos..pos + want],
-                        )?;
+                        let dec_len = if hdr.comp_type == 12 {
+                            decode_decmpfs_chunk_lzfse_into(&rbuf[s_off..e_off], &mut full[pos..pos + want])?
+                        } else {
+                            decode_decmpfs_chunk_lzvn_into(&rbuf[s_off..e_off], &mut full[pos..pos + want])?
+                        };
                         pos += dec_len;
                     }
                     full.truncate(pos);
@@ -243,6 +246,7 @@ impl NativeApfsVolume {
         let decoded = match table.codec {
             DecmpfsCodec::Zlib => decode_decmpfs_chunk_zlib_into(&comp_buf, &mut plain)?,
             DecmpfsCodec::Lzvn => decode_decmpfs_chunk_lzvn_into(&comp_buf, &mut plain)?,
+            DecmpfsCodec::Lzfse => decode_decmpfs_chunk_lzfse_into(&comp_buf, &mut plain)?,
         };
         plain.truncate(decoded);
         let arc_chunk: Arc<[u8]> = Arc::from(plain);
@@ -349,7 +353,7 @@ impl NativeApfsVolume {
             oid,
             chunk_idx: chunk_idx as u32,
             win_base: base,
-            is_lzvn: matches!(table.codec, DecmpfsCodec::Lzvn),
+            codec: table.codec,
             expected,
             comp_buf,
         })
@@ -410,7 +414,7 @@ impl NativeApfsVolume {
             return Ok(PreparedCompressedWindow::Uncompressed);
         }
         if let Some(hdr) = self.decmpfs_cache.get_header(oid) {
-            if matches!(hdr.comp_type, 4 | 8)
+            if matches!(hdr.comp_type, 4 | 8 | 12)
                 && hdr.uncompressed_size > DECMPFS_EAGER_FILE_MAX_BYTES
             {
                 return self.prepare_rsrc_table_window_locked(oid, hdr, offset);
@@ -430,10 +434,10 @@ impl NativeApfsVolume {
             });
         }
         match hdr.comp_type {
-            4 | 8 if hdr.uncompressed_size > DECMPFS_EAGER_FILE_MAX_BYTES => {
+            4 | 8 | 12 if hdr.uncompressed_size > DECMPFS_EAGER_FILE_MAX_BYTES => {
                 self.prepare_rsrc_table_window_locked(oid, hdr, offset)
             }
-            1 | 3 | 7 | 9 => {
+            1 | 3 | 7 | 9 | 11 => {
                 self.decmpfs_cache.record_full_miss();
                 Ok(PreparedCompressedWindow::DecodeEager {
                     oid,
@@ -442,7 +446,7 @@ impl NativeApfsVolume {
                     rsrc_buf: None,
                 })
             }
-            4 | 8 => {
+            4 | 8 | 12 => {
                 self.decmpfs_cache.record_full_miss();
                 let rsrc_xa = self.lookup_xattr_raw_by_oid(oid, APFS_RSRC_FORK_XATTR_NAME)?;
                 let rlen = rsrc_xa.payload.byte_len() as usize;
@@ -519,7 +523,7 @@ impl NativeApfsVolume {
             }
         };
         if let Some(hdr) = self.decmpfs_cache.get_header(oid) {
-            if matches!(hdr.comp_type, 4 | 8)
+            if matches!(hdr.comp_type, 4 | 8 | 12)
                 && hdr.uncompressed_size > eager_cap(hdr.uncompressed_size)
             {
                 return self.load_rsrc_table_window(oid, hdr, offset);
@@ -536,10 +540,10 @@ impl NativeApfsVolume {
             return Ok(Some((offset, Arc::from(&[][..]))));
         }
         match hdr.comp_type {
-            4 | 8 if hdr.uncompressed_size > eager_cap(hdr.uncompressed_size) => {
+            4 | 8 | 12 if hdr.uncompressed_size > eager_cap(hdr.uncompressed_size) => {
                 self.load_rsrc_table_window(oid, hdr, offset)
             }
-            1 | 3 | 4 | 7 | 8 | 9 => {
+            1 | 3 | 4 | 7 | 8 | 9 | 11 | 12 => {
                 self.decmpfs_cache.record_full_miss();
                 let raw = self.decompress_decmpfs_eager(oid, hdr, &xattr)?;
                 let arc_full: Arc<[u8]> = Arc::from(raw);

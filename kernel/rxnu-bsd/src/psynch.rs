@@ -275,6 +275,19 @@ impl PsynchTable {
         (lgenval & PTHRW_COUNT_MASK) | PTH_RWL_KBIT
     }
 
+    /// `#299 __psynch_rw_downgrade` (single-lock atomic writer-to-reader transition).
+    pub fn rw_downgrade(&self, rw_uaddr: u64, lgenval: u32, tid: u64) -> u32 {
+        let mut g = self.queues.lock();
+        let q = g.entry(rw_uaddr).or_default();
+        if q.rw_writer == Some(tid) || (q.rw_writer.is_some() && tid == 0) {
+            q.rw_writer = None;
+            q.rw_readers = 1;
+        } else if q.rw_writer.is_none() && q.rw_readers == 0 {
+            q.rw_readers = 1;
+        }
+        (lgenval & PTHRW_COUNT_MASK) | PTH_RWL_KBIT
+    }
+
     pub fn note_global_mtx_wait(&self) {
         self.mutex_waits.fetch_add(1, Ordering::AcqRel);
     }

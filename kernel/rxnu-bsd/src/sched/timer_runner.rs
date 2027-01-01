@@ -169,6 +169,7 @@ impl SchedulerInner {
             }
             self.tasks[cur].ctx = *interrupted_ctx;
             self.tasks[cur].preemptions_taken += 1;
+            proc_rusage::record_proc_ctx_switch(self.tasks[cur].proc.pid, true);
             self.tasks[cur].state = SchedProcState::Ready;
             self.smp_balancer.note_ready_idx(cur);
         }
@@ -200,7 +201,8 @@ impl SchedulerInner {
             let raw_wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
             let wq_dl = if raw_wq_dl <= now_pre { u64::MAX } else { raw_wq_dl };
             let wait_until = deadline.min(wq_dl);
-            while monotonic_ns() < wait_until {
+            let spin_cap = now_pre.saturating_add(200_000);
+            while monotonic_ns() < wait_until.min(spin_cap) {
                 pump_hw_network_io();
                 if self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx() > 0 {
                     exit_reap::note_cross_proc_signal_posted();
@@ -365,8 +367,10 @@ fn run_preemptive_processes_inner(
 
     let mut bal = smp_preempt::SmpPreemptBalancer::new_detected();
     bal.enable_ready_bitmap();
+    let mut tid_to_idx = BTreeMap::new();
     for (idx, t) in tasks.iter().enumerate() {
         bal.tasks_by_pid.entry(t.proc.pid).or_default().push(idx);
+        tid_to_idx.insert(t.tid, idx);
     }
     *GLOBAL_PREEMPT_SCHED.lock() = Some(SchedulerInner {
         router,
@@ -378,6 +382,7 @@ fn run_preemptive_processes_inner(
         prune_exited,
         workq_pool: BTreeMap::new(),
         workq_pending_plain: BTreeMap::new(),
+        tid_to_idx,
         smp_balancer: bal,
     });
 

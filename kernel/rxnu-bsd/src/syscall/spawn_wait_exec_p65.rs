@@ -176,7 +176,9 @@ impl XnuSyscallRouter {
             }
 
             SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
-                let fds = proc.fds.lock();
+                // Snapshot FdTable and drop proc.fds.lock() immediately to break
+                // fds -> vm -> shared_region_state -> shared_region lock nesting.
+                let fds = proc.fds.lock().clone_for_fork();
                 let mut caller_vm = proc.task.vm.lock();
                 let use_global_apfs_sr = proc.vfs.mounted_apfs_root().is_some();
                 if use_global_apfs_sr {

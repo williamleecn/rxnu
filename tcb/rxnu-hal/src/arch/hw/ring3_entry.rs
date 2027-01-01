@@ -107,9 +107,12 @@ pub unsafe fn enable_cpu_simd_and_fpu() {
     cr0 |= (1u64 << 1) | (1u64 << 5); // Set CR0.MP | CR0.NE
     asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
 
-    let (_eax, _ebx, ecx, _edx) = raw_cpuid(1, 0);
+    let (max_leaf, _, _, _) = raw_cpuid(0, 0);
+    let (_eax, _ebx, ecx, edx) = raw_cpuid(1, 0);
+    let has_pat = (edx & (1 << 16)) != 0;
     let has_xsave = (ecx & (1 << 26)) != 0;
     let has_avx = (ecx & (1 << 28)) != 0;
+    let has_smep = max_leaf >= 7 && (raw_cpuid(7, 0).1 & (1 << 7)) != 0;
 
     let mut cr4: u64;
     asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
@@ -117,7 +120,17 @@ pub unsafe fn enable_cpu_simd_and_fpu() {
     if has_xsave {
         cr4 |= 1u64 << 18; // Set CR4.OSXSAVE for AVX/AVX2 (`x86-64-v3` Darwin 25 frameworks & Go 1.23)
     }
+    if has_smep {
+        cr4 |= 1u64 << 20; // CPUID-gated CR4.SMEP (forbid kernel execution of PTE_USER pages)
+    }
     asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+
+    // Program `IA32_PAT` (0x277): keep PA0..PA3 unchanged (WB/WT/UC-/UC), set PA4=WC (0x01).
+    if has_pat {
+        const IA32_PAT_MSR: u32 = 0x277;
+        const PAT_VALUE: u64 = 0x0007_0401_0007_0406;
+        wrmsr(IA32_PAT_MSR, PAT_VALUE);
+    }
 
     if has_xsave {
         let xcr0: u32 = if has_avx { 0x7 } else { 0x3 };

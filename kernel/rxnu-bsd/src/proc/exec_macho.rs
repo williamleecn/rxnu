@@ -11,6 +11,14 @@ use crate::macho::{
 };
 use rxnu_mach::vm::FilePageSource;
 
+struct PreVerifiedExecImage {
+    resolved_exec: String,
+    raw_exe_source: Arc<dyn FilePageSource>,
+    exe_source: Arc<dyn FilePageSource>,
+    parsed_exe: ParsedMachO64,
+    verified_cs: crate::codesign::MachOCodeSignature,
+}
+
 impl BsdProcess {
     /// Replaces the calling process's user VM address space in place (`execve` `#59`)
     /// while preserving PID, open file descriptors, and current working directory!
@@ -25,16 +33,16 @@ impl BsdProcess {
         let got = probe_src
             .read_at(0, &mut head)
             .map_err(Errno::from_kern_return)?;
-        let sig_target_src = if got >= 2 && &head[0..2] == b"#!" {
+        let (target_path, sig_target_src, unwrapped_target, parsed_target) = if got >= 2 && &head[0..2] == b"#!" {
             let (interp, _) = parse_shebang_line(&head[..got])?;
             let interp_src = self.vfs.open_file_page_source(&interp)?;
             let unwrapped_interp = unwrap_fat_macho_source(Arc::clone(&interp_src))?;
-            let _ = parse_macho64_from_source(&unwrapped_interp)?;
-            interp_src
+            let parsed_interp = parse_macho64_from_source(&unwrapped_interp)?;
+            (interp, interp_src, unwrapped_interp, parsed_interp)
         } else {
             let unwrapped_probe = unwrap_fat_macho_source(Arc::clone(&probe_src))?;
-            let _ = parse_macho64_from_source(&unwrapped_probe)?;
-            probe_src
+            let parsed_probe = parse_macho64_from_source(&unwrapped_probe)?;
+            (String::from(exec_path), probe_src, unwrapped_probe, parsed_probe)
         };
         let verified_cs = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
             &sig_target_src,
@@ -42,7 +50,18 @@ impl BsdProcess {
         )?;
         crate::sandbox::check_and_transition_on_exec(self, exec_path)?;
         crate::sandbox::register_sandbox_pid_signing_id(self.pid, &verified_cs.identity);
-        *self.code_sig.lock() = verified_cs;
+        *self.code_sig.lock() = verified_cs.clone();
+        let resolved_target = self
+            .vfs
+            .resolve_path_with_symlinks(&target_path, true)
+            .unwrap_or(target_path);
+        let preverified = PreVerifiedExecImage {
+            resolved_exec: resolved_target,
+            raw_exe_source: sig_target_src,
+            exe_source: unwrapped_target,
+            parsed_exe: parsed_target,
+            verified_cs,
+        };
 
         crate::macos_cli_clang_git::flush_shared_file_mmaps_range(self, None);
         crate::macos_cli_clang_git::drop_shared_file_mmaps_for_pid(self.pid);
@@ -78,7 +97,7 @@ impl BsdProcess {
             fq.slots.clear();
             fq.pending_plain.clear();
         }
-        let launch = self.execve_from_vfs(exec_path, argv, envp)?;
+        let launch = self.execve_from_vfs_with_preverified(exec_path, argv, envp, Some(preverified))?;
         self.vfs
             .broadcast_proc_kevent(self.pid, crate::kqueue::NOTE_EXEC, 0);
         Ok(launch)
@@ -89,6 +108,16 @@ impl BsdProcess {
         exec_path: &str,
         argv: &[&str],
         envp: &[&str],
+    ) -> BsdResult<ExecLaunchState> {
+        self.execve_from_vfs_with_preverified(exec_path, argv, envp, None)
+    }
+
+    fn execve_from_vfs_with_preverified(
+        &self,
+        exec_path: &str,
+        argv: &[&str],
+        envp: &[&str],
+        preverified: Option<PreVerifiedExecImage>,
     ) -> BsdResult<ExecLaunchState> {
         let exe_source = self.vfs.open_file_page_source(exec_path)?;
 
@@ -122,10 +151,10 @@ impl BsdProcess {
                 }
             }
             let refs: Vec<&str> = new_argv_owned.iter().map(|s| s.as_str()).collect();
-            return self.execve_macho_inner(&interp, &refs, envp);
+            return self.execve_macho_inner(&interp, &refs, envp, preverified);
         }
 
-        self.execve_macho_inner(exec_path, argv, envp)
+        self.execve_macho_inner(exec_path, argv, envp, preverified)
     }
 
     fn execve_macho_inner(
@@ -133,20 +162,30 @@ impl BsdProcess {
         exec_path: &str,
         argv: &[&str],
         envp: &[&str],
+        preverified: Option<PreVerifiedExecImage>,
     ) -> BsdResult<ExecLaunchState> {
-        let resolved_exec = self
-            .vfs
-            .resolve_path_with_symlinks(exec_path, true)
-            .unwrap_or_else(|_| String::from(exec_path));
-        let raw_exe_source = self.vfs.open_file_page_source(&resolved_exec)?;
-        let exe_source = unwrap_fat_macho_source(Arc::clone(&raw_exe_source))?;
-        let parsed_exe = parse_macho64_from_source(&exe_source)?;
-        *self.code_sig.lock() = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
-            &raw_exe_source,
-            self.vfs.has_mounted_disk_root(),
-        )?;
-        let exec_signing_id = self.code_sig.lock().identity.clone();
-        crate::sandbox::register_sandbox_pid_signing_id(self.pid, &exec_signing_id);
+        let (resolved_exec, raw_exe_source, exe_source, parsed_exe) = if let Some(pv) = preverified {
+            let id = pv.verified_cs.identity.clone();
+            *self.code_sig.lock() = pv.verified_cs;
+            crate::sandbox::register_sandbox_pid_signing_id(self.pid, &id);
+            (pv.resolved_exec, pv.raw_exe_source, pv.exe_source, pv.parsed_exe)
+        } else {
+            let resolved_exec = self
+                .vfs
+                .resolve_path_with_symlinks(exec_path, true)
+                .unwrap_or_else(|_| String::from(exec_path));
+            let raw_exe_source = self.vfs.open_file_page_source(&resolved_exec)?;
+            let exe_source = unwrap_fat_macho_source(Arc::clone(&raw_exe_source))?;
+            let parsed_exe = parse_macho64_from_source(&exe_source)?;
+            let cs = crate::codesign::MachOCodeSignature::verify_page0_and_extract(
+                &raw_exe_source,
+                self.vfs.has_mounted_disk_root(),
+            )?;
+            let id = cs.identity.clone();
+            *self.code_sig.lock() = cs;
+            crate::sandbox::register_sandbox_pid_signing_id(self.pid, &id);
+            (resolved_exec, raw_exe_source, exe_source, parsed_exe)
+        };
         self.task.clear_suspended_threads();
         self.vfs.phase24.thread_cred_ugid.clear_issetugid_on_exec(self.pid);
         if let Ok(st) = self.vfs.stat_path_ex(&resolved_exec, true) {

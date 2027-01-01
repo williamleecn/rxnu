@@ -125,21 +125,34 @@ impl FdTable {
     }
 
     /// Allocates the lowest unused file descriptor (`0..RLIMIT_NOFILE`) per POSIX.1 & XNU `fdalloc`.
+    /// Uses an `O(log N)` dense-table fast path and single-pass `BTreeMap::range` gap scan instead of
+    /// `O(N log N)` repeated `contains_key` probes while remaining 100% compatible with external callers.
     pub(super) fn alloc_free_fd_from(&self, min_fd: i32) -> BsdResult<i32> {
         if min_fd < 0 {
             return Err(Errno::Einval);
         }
         let limit = self.vfs.rlimit_ledger.effective_nofile_limit(self.owner_pid);
-        if (min_fd as usize) >= limit || self.table.len() >= limit {
+        let len = self.table.len();
+        if (min_fd as usize) >= limit || len >= limit {
             self.vfs.rlimit_ledger.record_denial();
             return Err(Errno::Emfile);
         }
+        if min_fd == 0 && self.table.last_key_value().is_some_and(|(&last_k, _)| last_k == (len as i32) - 1) {
+            return Ok(len as i32);
+        }
         let mut cand = min_fd;
-        while (cand as usize) < limit {
-            if !self.table.contains_key(&cand) {
+        for (&k, _) in self.table.range(min_fd..) {
+            if (cand as usize) >= limit {
+                self.vfs.rlimit_ledger.record_denial();
+                return Err(Errno::Emfile);
+            }
+            if k != cand {
                 return Ok(cand);
             }
-            cand += 1;
+            cand = cand.saturating_add(1);
+        }
+        if (cand as usize) < limit {
+            return Ok(cand);
         }
         self.vfs.rlimit_ledger.record_denial();
         Err(Errno::Emfile)
@@ -332,6 +345,9 @@ impl FdTable {
             self.vfs.phase26.bpf_filter.open_slot_for_pid_raw(0, self.owner_pid, slot as usize)?;
         }
 
+        if (flags & 0x3) != O_RDONLY || (flags & O_TRUNC) != 0 {
+            self.vfs.check_dynamic_hfs_writable(&resolved)?;
+        }
         if !freshly_created && ((flags & 0x3) != O_RDONLY || (flags & O_TRUNC) != 0) {
             let bflags = self.vfs.get_path_bsd_flags(&resolved, false);
             if (bflags & (UF_IMMUTABLE_DARWIN | SF_IMMUTABLE_DARWIN)) != 0 {

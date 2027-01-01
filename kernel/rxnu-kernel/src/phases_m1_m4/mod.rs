@@ -21,6 +21,7 @@ pub(crate) fn run_m1_regression_checks(ctx: &HalContext) {
         executable: true,
         user: false,
         uncacheable: false,
+        write_combining: false,
     };
     assert_eq!(pmap.map_4k(RKEXT_LOAD_BASE, pa, wx_bad), Err(HalError::WxViolation));
     pmap.map_4k(COMM_PAGE64_BASE_ADDR, pa, PagePerms::USER_RO_COMMPAGE)

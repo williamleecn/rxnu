@@ -126,35 +126,6 @@ impl XnuSyscallRouter {
                 Ok(0)
             }
 
-            SYS_LISTXATTR => {
-                let rp = proc
-                    .task
-                    .vm
-                    .lock()
-                    .read_user_cstring(frame.arg0_rdi, 1024)
-                    .map_err(Errno::from_kern_return)?;
-                let cwd = proc.cwd.lock().clone();
-                let path = resolve_cwd_path(&cwd, &rp)?;
-                let buf_va = frame.arg1_rsi;
-                let cap = frame.arg2_rdx as usize;
-                let opts = frame.arg3_r10 as i32;
-                let blob = proc.vfs.list_xattrs_nul_blob(&path, opts)?;
-                if buf_va == 0 {
-                    return Ok(blob.len() as i64);
-                }
-                if cap < blob.len() {
-                    return Err(Errno::Erange);
-                }
-                if !blob.is_empty() {
-                    proc.task
-                        .vm
-                        .lock()
-                        .write_user_bytes(buf_va, &blob)
-                        .map_err(Errno::from_kern_return)?;
-                }
-                Ok(blob.len() as i64)
-            }
-
             SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL => {
                 let timed = (frame.arg2_rdx as i32) != 0;
                 let sec = (frame.arg4_r8 as i64).max(0) as u64;

@@ -7,12 +7,12 @@
 #[path = "socket_opts_cmsg_p65.rs"]
 mod socket_opts_cmsg_p65;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::consts::*;
 use crate::consts_route::{AF_INET6, IPPROTO_ICMPV6};
 use crate::socket_entry::{SocketProtoKind, TcpState};
+use crate::socket_opts_ext::{default_sockopt_bytes, is_supported_sockopt, lookup_loopback_peer_cached};
 use crate::wire_proto::{build_tcp_segment, NetError, SockAddrIn};
 use crate::{NetStack, NetStackInner, SocketId};
 
@@ -42,37 +42,103 @@ impl NetStack {
         val_u32: u32,
     ) -> Result<(), NetError> {
         let mut g = self.inner.lock();
-        let s = g.sockets.get_mut(&sid).ok_or(NetError::BadDescriptor)?;
-        match (level, optname) {
-            (SOL_SOCKET_DARWIN, SO_NOSIGPIPE) => s.so_nosigpipe = val_u32 != 0,
-            (SOL_SOCKET_DARWIN, SO_REUSEADDR) => s.so_reuseaddr = val_u32 != 0,
-            (SOL_SOCKET_DARWIN, SO_REUSEPORT) => s.so_reuseport = val_u32 != 0,
-            (SOL_SOCKET_DARWIN, SO_KEEPALIVE) => s.so_keepalive = val_u32 != 0,
-            (SOL_SOCKET_DARWIN, SO_SNDBUF) => s.so_sndbuf = val_u32.clamp(4_096, 4 * 1024 * 1024),
-            (SOL_SOCKET_DARWIN, SO_RCVBUF) => s.so_rcvbuf = val_u32.clamp(4_096, 4 * 1024 * 1024),
-            (SOL_SOCKET_DARWIN, SO_NP_EXTENSIONS) => s.so_np_extensions = val_u32,
-            (6, 0x01) => s.tcp_nodelay = val_u32 != 0,
-            (6, 0x10) => s.tcp_keepalive = val_u32,
-            (41, 27) => s.ipv6_v6only = val_u32 != 0,
-            _ => {}
+        if !g.sockets.contains_key(&sid) {
+            return Err(NetError::BadDescriptor);
+        }
+        let handled_core = {
+            let s = g.sockets.get_mut(&sid).unwrap();
+            match (level, optname) {
+                (SOL_SOCKET_DARWIN, SO_NOSIGPIPE) => { s.so_nosigpipe = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_REUSEADDR) => { s.so_reuseaddr = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_REUSEPORT) => { s.so_reuseport = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_KEEPALIVE) => { s.so_keepalive = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_SNDBUF) => { s.so_sndbuf = val_u32.clamp(4_096, 4 * 1024 * 1024); true }
+                (SOL_SOCKET_DARWIN, SO_RCVBUF) => { s.so_rcvbuf = val_u32.clamp(4_096, 4 * 1024 * 1024); true }
+                (SOL_SOCKET_DARWIN, SO_NP_EXTENSIONS) => { s.so_np_extensions = val_u32; true }
+                (6, TCP_NODELAY) => { s.tcp_nodelay = val_u32 != 0; true }
+                (6, TCP_KEEPALIVE) => { s.tcp_keepalive = val_u32; true }
+                (41, 27) => { s.ipv6_v6only = val_u32 != 0; true }
+                _ => false,
+            }
+        };
+        if !handled_core && is_supported_sockopt(level, optname) {
+            g.sock_opts_ext
+                .entry(sid)
+                .or_default()
+                .set_bytes(level, optname, &val_u32.to_le_bytes());
         }
         Ok(())
     }
 
-    pub fn get_socket_option_bytes(
+    /// Stores raw bytes for variable-width options (`SO_LINGER`, `SO_*TIMEO`, `SO_*_UUID`, etc.).
+    /// Returns `Ok(false)` when `(level, optname)` is unknown (`ENOPROTOOPT`).
+    pub fn set_socket_option_bytes(
         &self,
         sid: SocketId,
         level: i32,
         optname: i32,
-    ) -> Result<Vec<u8>, NetError> {
+        val: &[u8],
+    ) -> Result<bool, NetError> {
+        if !is_supported_sockopt(level, optname) {
+            return Ok(false);
+        }
+        let val_u32 = if val.len() >= 4 {
+            u32::from_le_bytes([val[0], val[1], val[2], val[3]])
+        } else if !val.is_empty() {
+            val[0] as u32
+        } else {
+            0
+        };
+        let mut g = self.inner.lock();
+        if !g.sockets.contains_key(&sid) {
+            return Err(NetError::BadDescriptor);
+        }
+        let handled_core = {
+            let s = g.sockets.get_mut(&sid).unwrap();
+            match (level, optname) {
+                (SOL_SOCKET_DARWIN, SO_NOSIGPIPE) => { s.so_nosigpipe = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_REUSEADDR) => { s.so_reuseaddr = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_REUSEPORT) => { s.so_reuseport = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_KEEPALIVE) => { s.so_keepalive = val_u32 != 0; true }
+                (SOL_SOCKET_DARWIN, SO_SNDBUF) => { s.so_sndbuf = val_u32.clamp(4_096, 4 * 1024 * 1024); true }
+                (SOL_SOCKET_DARWIN, SO_RCVBUF) => { s.so_rcvbuf = val_u32.clamp(4_096, 4 * 1024 * 1024); true }
+                (SOL_SOCKET_DARWIN, SO_NP_EXTENSIONS) => { s.so_np_extensions = val_u32; true }
+                (6, TCP_NODELAY) => { s.tcp_nodelay = val_u32 != 0; true }
+                (6, TCP_KEEPALIVE) => { s.tcp_keepalive = val_u32; true }
+                (41, 27) => { s.ipv6_v6only = val_u32 != 0; true }
+                _ => false,
+            }
+        };
+        if !handled_core {
+            g.sock_opts_ext
+                .entry(sid)
+                .or_default()
+                .set_bytes(level, optname, val);
+        }
+        Ok(true)
+    }
+
+    /// Reads socket option bytes, returning `Ok(None)` for unknown `(level, optname)` (`ENOPROTOOPT`).
+    pub fn get_socket_option_bytes_checked(
+        &self,
+        sid: SocketId,
+        level: i32,
+        optname: i32,
+    ) -> Result<Option<Vec<u8>>, NetError> {
         if (level, optname) == (SOL_SOCKET_DARWIN, SO_ERROR) {
-            return Ok(self.take_socket_error(sid)?.to_le_bytes().to_vec());
+            return Ok(Some(self.take_socket_error(sid)?.to_le_bytes().to_vec()));
         }
         let exact_nread = self.readable_bytes(sid);
         let g = self.inner.lock();
         let s = g.sockets.get(&sid).ok_or(NetError::BadDescriptor)?;
+        if !is_supported_sockopt(level, optname) {
+            return Ok(None);
+        }
         let bytes = match (level, optname) {
             (SOL_SOCKET_DARWIN, SO_TYPE) => s.sock_type.to_le_bytes().to_vec(),
+            (SOL_SOCKET_DARWIN, SO_ACCEPTCONN) => {
+                i32::from(s.tcp_state == TcpState::Listen).to_le_bytes().to_vec()
+            }
             (SOL_SOCKET_DARWIN, SO_NREAD) => (exact_nread as i32).to_le_bytes().to_vec(),
             (SOL_SOCKET_DARWIN, SO_NWRITE) => {
                 let nwrite = if s.sock_type == SOCK_STREAM {
@@ -81,6 +147,14 @@ impl NetStack {
                     0
                 };
                 nwrite.to_le_bytes().to_vec()
+            }
+            (SOL_SOCKET_DARWIN, SO_NUMRCVPKT) => {
+                let n = if s.sock_type == SOCK_DGRAM {
+                    s.rx_dgrams.len()
+                } else {
+                    usize::from(!s.rx_stream.is_empty())
+                };
+                (n as i32).to_le_bytes().to_vec()
             }
             (SOL_SOCKET_DARWIN, SO_NOSIGPIPE) => i32::from(s.so_nosigpipe).to_le_bytes().to_vec(),
             (SOL_SOCKET_DARWIN, SO_REUSEADDR) => i32::from(s.so_reuseaddr).to_le_bytes().to_vec(),
@@ -93,20 +167,28 @@ impl NetStack {
                 b[0..4].copy_from_slice(&s.so_np_extensions.to_le_bytes());
                 b.to_vec()
             }
-            (SOL_SOCKET_DARWIN, SO_LINGER) => vec![0u8; 8],
-            (
-                SOL_SOCKET_DARWIN,
-                SO_DELEGATED_UUID | SO_NECP_CLIENTUUID | SO_NECP_LISTENUUID,
-            ) => vec![0u8; 16],
-            (6, 0x01) => i32::from(s.tcp_nodelay).to_le_bytes().to_vec(),
-            (6, 0x02) => (TCP_DEFAULT_MSS as i32).to_le_bytes().to_vec(),
-            (6, 0x10) => (s.tcp_keepalive as i32).to_le_bytes().to_vec(),
-            (6, 0x106) => s.encode_darwin_tcp_connection_info().to_vec(),
+            (6, TCP_NODELAY) => i32::from(s.tcp_nodelay).to_le_bytes().to_vec(),
+            (6, TCP_MAXSEG) => (TCP_DEFAULT_MSS as i32).to_le_bytes().to_vec(),
+            (6, TCP_KEEPALIVE) => (s.tcp_keepalive as i32).to_le_bytes().to_vec(),
+            (6, TCP_CONNECTION_INFO) => s.encode_darwin_tcp_connection_info().to_vec(),
             (41, 27) => i32::from(s.ipv6_v6only).to_le_bytes().to_vec(),
-            (41, 4 | 10) => 64i32.to_le_bytes().to_vec(),
-            _ => 0i32.to_le_bytes().to_vec(),
+            _ => g
+                .sock_opts_ext
+                .get(&sid)
+                .map(|ext| ext.get_bytes(level, optname))
+                .unwrap_or_else(|| default_sockopt_bytes(level, optname)),
         };
-        Ok(bytes)
+        Ok(Some(bytes))
+    }
+
+    pub fn get_socket_option_bytes(
+        &self,
+        sid: SocketId,
+        level: i32,
+        optname: i32,
+    ) -> Result<Vec<u8>, NetError> {
+        self.get_socket_option_bytes_checked(sid, level, optname)?
+            .ok_or(NetError::InvalidArgument)
     }
 
     /// Finds a bound `AF_UNIX` socket (`TcpState::Listen` or `SOCK_DGRAM`) by canonical VFS path.
@@ -128,27 +210,10 @@ impl NetStack {
         fallback
     }
 
-    /// Resolves the connected loopback / `socketpair` peer `sock_id` for `SCM_RIGHTS` FD-passing.
+    /// Resolves the connected loopback / `socketpair` peer `sock_id` for `SCM_RIGHTS` FD-passing (`O(1)` cached).
     pub fn connected_peer_socket_id(&self, sid: u32) -> Option<u32> {
-        let g = self.inner.lock();
-        let sock = g.sockets.get(&sid)?;
-        let la = sock.local?;
-        let ra = sock.remote?;
-        let sock_domain = sock.domain;
-        g.sockets
-            .iter()
-            .find(|(&other_id, other)| {
-                other_id != sid
-                    && other.domain == sock_domain
-                    && other.local == Some(ra)
-                    && other.remote == Some(la)
-            })
-            .or_else(|| {
-                g.sockets.iter().find(|(&other_id, other)| {
-                    other_id != sid && other.local == Some(ra) && other.remote == Some(la)
-                })
-            })
-            .map(|(&other_id, _)| other_id)
+        let mut g = self.inner.lock();
+        lookup_loopback_peer_cached(&mut g, sid, false)
     }
 
     #[inline]

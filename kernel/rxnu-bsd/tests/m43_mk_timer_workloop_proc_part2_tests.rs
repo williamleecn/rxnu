@@ -225,6 +225,7 @@ fn test_m43_evfilt_proc_note_exit_sets_ev_oneshot_and_event_manager_upcall_flag(
             sleep_is_post_syscall: false,
         }],
         current_idx: 0,
+            tid_to_idx: std::collections::BTreeMap::new(),
         context_switches: 0,
         workq_pool: std::collections::BTreeMap::new(),
         workq_pending_plain: std::collections::BTreeMap::new(),

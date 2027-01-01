@@ -19,7 +19,12 @@
 //!   chunk-offset table once and stream-decompress individual `64 KiB` chunks on demand through a
 //!   byte-budgeted true-LRU `chunks` cache (`64 MiB`) — zero full-file allocation!
 
+pub mod lzfse;
 mod volume_io;
+pub use lzfse::{
+    decode_decmpfs_chunk_lzfse_into, decode_decmpfs_lzfse_inline, decompress_lzfse_into,
+    DECMPFS_TYPE_LZFSE_INLINE, DECMPFS_TYPE_LZFSE_RSRC,
+};
 pub use volume_io::{decode_prepared_window, DecodedCompressedWindow, PreparedCompressedWindow};
 
 use alloc::collections::BTreeMap;
@@ -69,9 +74,10 @@ pub fn parse_decmpfs_header(xattr: &[u8]) -> Result<DecmpfsHeader, ApfsError> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecmpfsCodec {
+pub enum DecmpfsCodec {
     Zlib,
     Lzvn,
+    Lzfse,
 }
 
 #[derive(Debug, Clone)]

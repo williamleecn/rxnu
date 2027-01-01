@@ -179,6 +179,9 @@ pub fn build_commpage64_bytes(
     page[COMM_PAGE_NCPUS_OFFSET] = cpus;
     page[COMM_PAGE_CACHE_LINESIZE_OFFSET..COMM_PAGE_CACHE_LINESIZE_OFFSET + 2]
         .copy_from_slice(&64u16.to_le_bytes());
+    // `_COMM_PAGE_MEMORY_PRESSURE` (`+0x02C`): initialize to `NOTE_VM_PRESSURE_NORMAL` (`0`).
+    page[COMM_PAGE_MEMORY_PRESSURE_OFFSET..COMM_PAGE_MEMORY_PRESSURE_OFFSET + 4]
+        .copy_from_slice(&0u32.to_le_bytes());
     page[COMM_PAGE_ACTIVE_CPUS_OFFSET] = cpus;
     page[COMM_PAGE_PHYSICAL_CPUS_OFFSET] = cpus;
     page[COMM_PAGE_LOGICAL_CPUS_OFFSET] = cpus;
@@ -208,10 +211,10 @@ pub fn build_commpage64_bytes(
     page[COMM_PAGE_NT_GENERATION_OFFSET..COMM_PAGE_NT_GENERATION_OFFSET + 4]
         .copy_from_slice(&snap.nt_generation.to_le_bytes());
 
-    // Approximate time (`+0x088 = 0` routes `mach_approximate_time` to live RDTSC `mach_absolute_time`).
+    // Approximate time (`+0x080` initialized from monotonic `nt_ns_base`; `+0x088 = 1` supported).
     page[COMM_PAGE_APPROX_TIME_OFFSET..COMM_PAGE_APPROX_TIME_OFFSET + 8]
         .copy_from_slice(&snap.nt_ns_base.to_le_bytes());
-    page[COMM_PAGE_APPROX_TIME_SUPPORTED_OFFSET] = 0;
+    page[COMM_PAGE_APPROX_TIME_SUPPORTED_OFFSET] = 1;
 
     // Continuous timebase offset (`0` so `mach_continuous_time == mach_absolute_time`) & CMOS boot epoch in us.
     page[COMM_PAGE_CONT_TIMEBASE_OFFSET..COMM_PAGE_CONT_TIMEBASE_OFFSET + 8]
@@ -249,6 +252,18 @@ pub fn update_global_commpage_preempt_ticks(ticks: u64) {
 /// Updates `_COMM_PAGE_ATM_DIAGNOSTIC_CONFIG` (`+0x048`) live across all Ring 3 processes.
 pub fn update_global_commpage_atm_diagnostic_config(flag: u32) {
     rxnu_hal::mm::set_atm_diagnostic_config(flag);
+    let _ = KERNEL_PMAP.copy_to_mapped_vaddr(
+        COMM_PAGE64_BASE_ADDR + (COMM_PAGE_ATM_DIAGNOSTIC_CONFIG_OFFSET as u64),
+        &flag.to_le_bytes(),
+    );
+}
+
+/// Updates `_COMM_PAGE_MEMORY_PRESSURE` (`+0x02C`) live across all Ring 3 processes.
+pub fn update_global_commpage_memory_pressure(level: u32) {
+    let _ = KERNEL_PMAP.copy_to_mapped_vaddr(
+        COMM_PAGE64_BASE_ADDR + (COMM_PAGE_MEMORY_PRESSURE_OFFSET as u64),
+        &level.to_le_bytes(),
+    );
 }
 
 /// Updates the logical CPU count and `CPU_CAPABILITIES` (`kUP`/`kNumCPUs`) in the global `Commpage`

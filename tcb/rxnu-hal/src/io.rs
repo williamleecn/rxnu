@@ -116,7 +116,7 @@ impl IoMem {
             let rc = io_dma::map_aperture_with_perms(
                 phys_addr,
                 size_bytes,
-                PagePerms::KERNEL_RW,
+                PagePerms::KERNEL_FB_WC,
                 &mut base_va,
                 &mut page_va,
                 &mut pages,

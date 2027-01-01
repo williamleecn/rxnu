@@ -59,21 +59,21 @@ pub fn resolve_psynch_key(proc: &BsdProcess, uaddr: u64, flags: u32) -> (u64, bo
 #[inline]
 fn is_tid_blocked_on_psynch(
     tasks: &[ScheduledProcess],
+    tid_to_idx: &alloc::collections::BTreeMap<u64, usize>,
     tid: u64,
     want_cv: bool,
     want_key: u64,
 ) -> bool {
-    tasks.iter().any(|t| {
-        t.tid == tid
-            && matches!(
-                t.state,
-                SchedProcState::BlockedPsynch {
-                    is_cv,
-                    uaddr,
-                    ..
-                } if is_cv == want_cv && uaddr == want_key
-            )
-    })
+    let idx_opt = tid_to_idx
+        .get(&tid)
+        .copied()
+        .filter(|&i| tasks.get(i).is_some_and(|t| t.tid == tid))
+        .or_else(|| tasks.iter().position(|t| t.tid == tid));
+    let Some(idx) = idx_opt else { return false };
+    matches!(
+        tasks[idx].state,
+        SchedProcState::BlockedPsynch { is_cv, uaddr, .. } if is_cv == want_cv && uaddr == want_key
+    )
 }
 
 #[inline]
@@ -84,26 +84,22 @@ fn wake_blocked_psynch_tid(
     want_key: u64,
     ret_rax: u64,
 ) -> bool {
-    if let Some((idx, t)) = sched.tasks.iter_mut().enumerate().find(|(_, t)| {
-        t.tid == want_tid
-            && matches!(
-                t.state,
-                SchedProcState::BlockedPsynch {
-                    is_cv,
-                    uaddr,
-                    ..
-                } if is_cv == want_cv && uaddr == want_key
-            )
-    }) {
-        t.ctx.rax = ret_rax;
-        t.ctx.rflags &= !1u64;
-        t.state = SchedProcState::Ready;
-        sched.smp_balancer.note_ready_idx(idx);
-        note_thread_interactive_wakeup(want_tid);
-        true
-    } else {
-        false
+    let Some(idx) = sched.find_task_idx_by_tid(want_tid) else {
+        return false;
+    };
+    let t = &mut sched.tasks[idx];
+    if !matches!(
+        t.state,
+        SchedProcState::BlockedPsynch { is_cv, uaddr, .. } if is_cv == want_cv && uaddr == want_key
+    ) {
+        return false;
     }
+    t.ctx.rax = ret_rax;
+    t.ctx.rflags &= !1u64;
+    t.state = SchedProcState::Ready;
+    sched.smp_balancer.note_ready_idx(idx);
+    note_thread_interactive_wakeup(want_tid);
+    true
 }
 
 fn read_user_stack_u32(proc: &BsdProcess, user_rsp: u64, offset: u64) -> u32 {
@@ -136,7 +132,7 @@ fn drop_and_wake_psynch_mutex_key_locked(
         ugen,
         caller_tid,
         is_pshared,
-        |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, false, key),
+        |wtid| is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, false, key),
         thread_effective_priority,
     );
     let mut woke_any = false;
@@ -194,9 +190,8 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                     // Resolve live owner tid in `sched.tasks` before registering Turnstile PI edge.
                     let verified_owner = turnstile_owner.filter(|&otid| {
                         sched
-                            .tasks
-                            .iter()
-                            .any(|t| t.tid == otid && !matches!(t.state, SchedProcState::Exited(_)))
+                            .find_task_idx_by_tid(otid)
+                            .is_some_and(|i| !matches!(sched.tasks[i].state, SchedProcState::Exited(_)))
                     });
                     register_turnstile_waiter(key, tid, verified_owner);
                     let saved = frame.to_saved_ring3_context(fallback_bits as u64, cr3, gs_now);
@@ -272,7 +267,7 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                 frame.arg1_rsi,
                 frame.arg2_rdx,
                 is_pshared,
-                |wtid| is_tid_blocked_on_psynch(&sched.tasks, wtid, true, cv_key),
+                |wtid| is_tid_blocked_on_psynch(&sched.tasks, &sched.tid_to_idx, wtid, true, cv_key),
                 thread_effective_priority,
             );
             let mut woke_cnt = 0u32;

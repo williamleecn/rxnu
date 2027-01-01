@@ -227,9 +227,19 @@ impl RamFs {
                     } else {
                         format!("{}/{}", canon_dir, name_str)
                     };
-                    self.stat_path_ex(&child_path, false)
+                    self.mounted_apfs_root()
+                        .and_then(|apfs| crate::dylib_cache::lookup_cached_hfs_stat(apfs.dylib_cache_vol_key(), &child_path))
                         .map(|s| s.ino)
-                        .unwrap_or_else(|_| fnv1a_ino(&child_path))
+                        .or_else(|| {
+                            let g = self.files.read();
+                            match g.get(&child_path) {
+                                Some(VfsEntry::RegularFile { .. } | VfsEntry::Directory(_) | VfsEntry::Symlink { .. }) => {
+                                    Some(fnv1a_ino(&child_path))
+                                }
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or_else(|| self.stat_path_ex(&child_path, false).map(|s| s.ino).unwrap_or_else(|_| fnv1a_ino(&child_path)))
                 }
             };
             let seekoff = (idx + 1) as u64;

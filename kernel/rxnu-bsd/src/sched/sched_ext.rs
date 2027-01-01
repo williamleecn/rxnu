@@ -278,7 +278,8 @@ impl SchedulerInner {
             let raw_wq_dl = self.earliest_workq_timer_deadline_ns().unwrap_or(u64::MAX);
             let wq_dl = if raw_wq_dl <= now_pre { u64::MAX } else { raw_wq_dl };
             let wait_until = deadline.min(wq_dl);
-            while monotonic_ns() < wait_until {
+            let spin_cap = now_pre.saturating_add(200_000);
+            while monotonic_ns() < wait_until.min(spin_cap) {
                 pump_hw_network_io();
                 if self.tasks[sleep_idx].proc.vfs.poll_console_serial_rx() > 0 {
                     exit_reap::note_cross_proc_signal_posted();

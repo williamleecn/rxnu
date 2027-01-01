@@ -62,8 +62,18 @@ impl SandboxProcessState {
                 canonicalize_seatbelt_path(t)
             }
         });
-        let target_ref = canon.as_deref();
+        self.evaluate_canonicalized(op, canon.as_deref(), is_loopback_ip)
+    }
 
+    fn evaluate_canonicalized(
+        &self,
+        op: SandboxOpKind,
+        target_ref: Option<&str>,
+        is_loopback_ip: bool,
+    ) -> bool {
+        if !self.active || self.permissive_daemon {
+            return true;
+        }
         if let Some(t) = target_ref {
             for ext in &self.extensions {
                 match op {
@@ -113,7 +123,18 @@ pub(crate) fn check_proc_op(
     }
     let tel = global_sandbox();
     tel.policy_checks.fetch_add(1, Ordering::Relaxed);
-    let allowed = proc.sandbox.lock().evaluate(op, target, is_loopback_ip);
+    let canon = target.and_then(|t| {
+        (op != SandboxOpKind::MachLookup).then(|| canonicalize_seatbelt_path(t))
+    });
+    let target_ref = if op == SandboxOpKind::MachLookup {
+        target
+    } else {
+        canon.as_deref()
+    };
+    let allowed = proc
+        .sandbox
+        .lock()
+        .evaluate_canonicalized(op, target_ref, is_loopback_ip);
     if allowed {
         Ok(())
     } else {
@@ -182,6 +203,7 @@ pub fn check_and_transition_on_exec(proc: &BsdProcess, exec_path: &str) -> BsdRe
     }
     let tel = global_sandbox();
     tel.policy_checks.fetch_add(1, Ordering::Relaxed);
+    let canon_exec = canonicalize_seatbelt_path(exec_path);
     let mut sb = proc.sandbox.lock();
     if sb.pending_initial_exec {
         sb.pending_initial_exec = false;
@@ -190,7 +212,7 @@ pub fn check_and_transition_on_exec(proc: &BsdProcess, exec_path: &str) -> BsdRe
         tel.pid_table.lock().insert(proc.pid, snapshot);
         return Ok(());
     }
-    let ok = sb.evaluate(SandboxOpKind::ProcessExec, Some(exec_path), false);
+    let ok = sb.evaluate_canonicalized(SandboxOpKind::ProcessExec, Some(&canon_exec), false);
     drop(sb);
     if ok {
         Ok(())

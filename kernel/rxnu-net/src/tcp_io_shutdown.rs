@@ -200,6 +200,7 @@ impl NetStack {
                 rcv_wnd,
                 chunk,
             );
+            let mut pushed_rtx = false;
             if let Some(sock) = g.sockets.get_mut(&id) {
                 sock.unacked_queue.push_back(UnackedTcpSegment {
                     seq_end: seq.wrapping_add(chunk.len() as u32),
@@ -209,6 +210,10 @@ impl NetStack {
                     dst_ip: dst_addr.ip,
                     raw_tcp: tcp.clone(),
                 });
+                pushed_rtx = true;
+            }
+            if pushed_rtx {
+                g.rtx_active_sids.insert(id);
             }
             seq = seq.wrapping_add(chunk.len() as u32);
             if g.drop_next_tx_once {

@@ -100,7 +100,8 @@ static PER_CPU_TLB_ACK_COUNT: [AtomicU64; MAX_SMP_CPUS] = [
 
 static TOTAL_TLB_SHOOTDOWN_IPIS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_TLB_SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
-static TLB_SHOOTDOWN_SEND_LOCK: AtomicBool = AtomicBool::new(false);
+static TLB_SHOOTDOWN_NEXT_TICKET: AtomicU32 = AtomicU32::new(0);
+static TLB_SHOOTDOWN_NOW_SERVING: AtomicU32 = AtomicU32::new(0);
 static TLB_SHOOTDOWN_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
@@ -239,6 +240,16 @@ pub fn service_local_tlb_shootdown_if_pending(cpu_slot: usize) -> bool {
     false
 }
 
+/// Public polling helper so drivers can service pending TLB shootdowns during MMIO polling loops.
+#[inline]
+pub fn service_local_tlb_shootdown_poll() -> bool {
+    if any_tlb_shootdown_pending() {
+        service_local_tlb_shootdown_if_pending(current_cpu_slot())
+    } else {
+        false
+    }
+}
+
 #[cfg_attr(feature = "rkext-guest", allow(dead_code))]
 pub(crate) fn handle_tlb_shootdown_ipi() {
     let slot = current_cpu_slot();
@@ -263,10 +274,8 @@ pub fn shootdown_tlb_on_cpu_mask(
     }
 
     let irq_was_enabled = crate::sync::save_and_disable_irq();
-    while TLB_SHOOTDOWN_SEND_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    let my_ticket = TLB_SHOOTDOWN_NEXT_TICKET.fetch_add(1, Ordering::Acquire);
+    while TLB_SHOOTDOWN_NOW_SERVING.load(Ordering::Acquire) != my_ticket {
         let _ = service_local_tlb_shootdown_if_pending(caller);
         core::hint::spin_loop();
     }
@@ -316,7 +325,7 @@ pub fn shootdown_tlb_on_cpu_mask(
         }
     }
     let _ = expected_acks;
-    TLB_SHOOTDOWN_SEND_LOCK.store(false, Ordering::Release);
+    TLB_SHOOTDOWN_NOW_SERVING.store(my_ticket.wrapping_add(1), Ordering::Release);
     crate::sync::restore_irq(irq_was_enabled);
     completed
 }

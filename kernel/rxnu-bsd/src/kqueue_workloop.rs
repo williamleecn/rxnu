@@ -145,7 +145,7 @@ impl KqueueInstance {
         }
         if !still_waiting {
             clear_workloop_sync_wake_for_ident(&mut g, waiter_ident);
-            self.refresh_summary(&g);
+            self.refresh_summary(&mut g);
         }
         !still_waiting
     }

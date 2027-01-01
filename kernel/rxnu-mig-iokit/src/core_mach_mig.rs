@@ -361,8 +361,44 @@ impl IokitMigServer {
                 words[0] = 0x3;
                 words.truncate(1);
             }
-            _ => {}
+            6 | 8..=12 | 24 | 25 | 27 | 29..=32 => {}
+            _ => return Err(KernReturn::InvalidArgument),
         }
         Ok(Self::encode_simple_word_array_reply(req_hdr, &words))
+    }
+
+    /// `MIG 3421`: `task_policy_get(task, flavor, out policy_info: CountInOut, inout get_default)`
+    /// per `xnu-12377.121.6/osfmk/mach/task.defs:359-363`.
+    pub(super) fn srv_3421_task_policy_get(
+        &self,
+        _task: &MachTaskContext,
+        req_hdr: &MachMsgHeaderWire,
+        body: &[u8],
+    ) -> Result<Vec<u8>, KernReturn> {
+        let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
+        r.skip_ndr()?;
+        let flavor = r.read_u32()?;
+        let cnt = (r.read_u32()? as usize).min(95);
+        let get_default = r.read_u32().unwrap_or(0);
+        if flavor == 0 || flavor > 32 {
+            return Err(KernReturn::InvalidArgument);
+        }
+        let mut out = Vec::with_capacity(44 + cnt * 4);
+        MachMsgHeaderWire {
+            msgh_bits: mach_msgh_bits(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0),
+            msgh_size: 0,
+            msgh_remote_port: req_hdr.msgh_local_port,
+            msgh_local_port: PortName::NULL,
+            msgh_voucher_port: 0,
+            msgh_id: req_hdr.msgh_id.wrapping_add(100),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(&NDR_RECORD_X86_64);
+        out.extend_from_slice(&KernReturn::Success.code().to_le_bytes());
+        out.extend_from_slice(&(cnt as u32).to_le_bytes());
+        out.resize(out.len() + cnt * 4, 0);
+        out.extend_from_slice(&get_default.to_le_bytes());
+        finalize_mach_msg_size(&mut out);
+        Ok(out)
     }
 }

@@ -9,6 +9,10 @@ use super::*;
 mod vma_types_p64;
 pub(crate) use self::vma_types_p64::*;
 
+#[path = "page_cache_shard.rs"]
+mod page_cache_shard;
+pub(in crate::vm) use self::page_cache_shard::*;
+
 pub(in crate::vm) type PageCacheKey = (u64, u64, u16);
 
 #[derive(Clone)]
@@ -61,7 +65,12 @@ impl SharedFilePageCache {
     }
 
     fn evict_one_clock_lru(&mut self, idle_only: bool) -> bool {
-        let max_scans = self.clock_ring.len().saturating_mul(2).saturating_add(1);
+        let max_scans = self
+            .clock_ring
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1)
+            .min(MAX_CLOCK_SCAN_PER_SHARD);
         for _ in 0..max_scans {
             if self.clock_ring.is_empty() {
                 self.clock_hand = 0;
@@ -111,7 +120,7 @@ impl SharedFilePageCache {
         if self.entries.contains_key(key) {
             return true;
         }
-        let max_entries = effective_global_page_cache_limit();
+        let max_entries = per_shard_page_cache_limit();
         while self.entries.len() >= max_entries {
             if !self.evict_one_clock_lru(true) && !self.evict_one_clock_lru(false) {
                 return false;
@@ -322,8 +331,8 @@ impl SharedFilePageCache {
     }
 }
 
-pub(in crate::vm) static GLOBAL_FILE_PAGE_CACHE: IrqRwLock<SharedFilePageCache> =
-    IrqRwLock::new(SharedFilePageCache::new());
+pub(in crate::vm) static GLOBAL_FILE_PAGE_CACHE: ShardedFilePageCache =
+    ShardedFilePageCache::new();
 
 static GLOBAL_VM_DEMAND_FAULTS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_VM_COW_FAULTS: AtomicU64 = AtomicU64::new(0);
@@ -353,7 +362,10 @@ pub fn global_vm_fault_stats() -> (u64, u64, u64) {
 }
 
 pub fn global_page_cache_stats() -> (usize, u64, u64) {
-    let len = GLOBAL_FILE_PAGE_CACHE.read().entries.len();
+    let mut len = 0usize;
+    for shard in GLOBAL_FILE_PAGE_CACHE.shards() {
+        len = len.saturating_add(shard.read().entries.len());
+    }
     (
         len,
         GLOBAL_PAGE_CACHE_HITS.load(Ordering::Relaxed),
@@ -362,25 +374,7 @@ pub fn global_page_cache_stats() -> (usize, u64, u64) {
 }
 
 pub fn invalidate_global_page_cache_file(cache_id: u64) {
-    if cache_id == 0 {
-        return;
-    }
-    let mut g = GLOBAL_FILE_PAGE_CACHE.write();
-    let keys: Vec<PageCacheKey> = g
-        .entries
-        .range((cache_id, 0, 0)..=(cache_id, u64::MAX, u16::MAX))
-        .map(|(&k, _)| k)
-        .collect();
-    if keys.is_empty() {
-        return;
-    }
-    for k in &keys {
-        g.entries.remove(k);
-    }
-    g.clock_ring.retain(|&(cid, _, _)| cid != cache_id);
-    if g.clock_hand >= g.clock_ring.len() {
-        g.clock_hand = 0;
-    }
+    GLOBAL_FILE_PAGE_CACHE.invalidate_file(cache_id);
 }
 
 #[inline]
@@ -400,37 +394,18 @@ fn effective_global_page_cache_limit() -> usize {
 /// longer mapped by any live task (`Arc::strong_count <= 1`), immediately returning physical 4 KiB
 /// frames to `FRAME_ALLOCATOR` without breaking active cross-process `dyld_shared_cache` sharing.
 pub(crate) fn reclaim_idle_page_cache_frames(max_reclaim: usize) -> usize {
-    if max_reclaim == 0 {
-        return 0;
-    }
-    let mut g = GLOBAL_FILE_PAGE_CACHE.write();
-    let mut reclaimed = 0usize;
-    while reclaimed < max_reclaim {
-        if !g.evict_one_clock_lru(true) {
-            break;
-        }
-        reclaimed += 1;
-    }
-    reclaimed
+    GLOBAL_FILE_PAGE_CACHE.reclaim_idle(max_reclaim)
 }
 
 pub fn trim_global_page_cache_to(target_max: usize) -> usize {
-    let mut g = GLOBAL_FILE_PAGE_CACHE.write();
-    let mut evicted = 0usize;
-    while g.entries.len() > target_max {
-        if !g.evict_one_clock_lru(true) && !g.evict_one_clock_lru(false) {
-            break;
-        }
-        evicted += 1;
-    }
-    evicted
+    GLOBAL_FILE_PAGE_CACHE.trim_to(target_max)
 }
 
 pub fn is_global_page_cached(cache_id: u64, file_page_offset: u64) -> (bool, bool) {
     if cache_id == 0 || (file_page_offset & 0xFFF) != 0 {
         return (false, false);
     }
-    let g = GLOBAL_FILE_PAGE_CACHE.read();
+    let g = GLOBAL_FILE_PAGE_CACHE.shard(cache_id, file_page_offset).read();
     if let Some((_, ent)) = g
         .entries
         .range((cache_id, file_page_offset, 0)..=(cache_id, file_page_offset, PAGE_SIZE as u16))
@@ -452,7 +427,7 @@ pub fn read_cached_hw_page_slice(
         return None;
     }
     let (pa_opt, sim_opt, valid_len, is_eof) = {
-        let g = GLOBAL_FILE_PAGE_CACHE.read();
+        let g = GLOBAL_FILE_PAGE_CACHE.shard(cache_id, file_page_offset).read();
         let (&(_, _, valid_u16), ent) = g
             .entries
             .range((cache_id, file_page_offset, 0)..=(cache_id, file_page_offset, PAGE_SIZE as u16))

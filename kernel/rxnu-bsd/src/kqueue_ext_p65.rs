@@ -34,7 +34,8 @@ impl KqueueInstance {
         max_events: usize,
     ) -> Vec<KeventQosWire> {
         self.process_qos_inner(
-            ipc,
+            Some(ipc),
+            None,
             fd_poll,
             fd_sock_poll,
             None,
@@ -66,7 +67,8 @@ impl KqueueInstance {
         max_events: usize,
     ) -> Vec<KeventQosWire> {
         self.process_qos_inner(
-            ipc,
+            Some(ipc),
+            None,
             fd_poll,
             fd_sock_poll,
             None,
@@ -89,7 +91,8 @@ impl KqueueInstance {
         error_events_only: bool,
     ) -> Vec<KeventQosWire> {
         self.process_qos_inner(
-            ipc,
+            Some(ipc),
+            None,
             fd_poll,
             None,
             None,
@@ -114,7 +117,8 @@ impl KqueueInstance {
         error_events_only: bool,
     ) -> Vec<KeventQosWire> {
         self.process_qos_inner(
-            ipc,
+            Some(ipc),
+            None,
             fd_poll,
             None,
             fd_vnode_path,
@@ -140,7 +144,8 @@ impl KqueueInstance {
         error_events_only: bool,
     ) -> Vec<KeventQosWire> {
         self.process_qos_inner(
-            ipc,
+            Some(ipc),
+            None,
             fd_poll,
             fd_sock_poll,
             fd_vnode_path,
@@ -167,7 +172,36 @@ impl KqueueInstance {
         in_flight_owner_tid: Option<u64>,
     ) -> Vec<KeventQosWire> {
         self.process_qos_inner(
-            ipc,
+            Some(ipc),
+            None,
+            fd_poll,
+            fd_sock_poll,
+            fd_vnode_path,
+            vm_read_u64,
+            changes,
+            max_events,
+            error_events_only,
+            None,
+            in_flight_owner_tid,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_qos_snapshot_for_tid(
+        &self,
+        mp_snap: Option<&MachPortPollSnapshot>,
+        fd_poll: Option<&dyn Fn(i32) -> (usize, bool)>,
+        fd_sock_poll: Option<&dyn Fn(i32) -> Option<rxnu_net::SockEventState>>,
+        fd_vnode_path: Option<&dyn Fn(i32) -> Option<String>>,
+        vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
+        changes: &[KeventQosWire],
+        max_events: usize,
+        error_events_only: bool,
+        in_flight_owner_tid: Option<u64>,
+    ) -> Vec<KeventQosWire> {
+        self.process_qos_inner(
+            None,
+            mp_snap,
             fd_poll,
             fd_sock_poll,
             fd_vnode_path,

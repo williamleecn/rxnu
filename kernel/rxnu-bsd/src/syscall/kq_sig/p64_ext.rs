@@ -14,8 +14,13 @@ impl XnuSyscallRouter {
     ) -> BsdResult<i64> {
         pump_hw_network_io();
         let ch_ptr = frame.arg1_rsi;
-        let nchanges = (frame.arg2_rdx as usize).min(64);
+        let raw_nchanges = frame.arg2_rdx as i32;
         let ev_ptr = frame.arg3_r10;
+        let raw_nevents = frame.arg4_r8 as i32;
+        if raw_nchanges < 0 || raw_nevents < 0 {
+            return Err(Errno::Einval);
+        }
+        let nchanges = (raw_nchanges as usize).min(64);
         let data_out_va = frame.arg5_r9;
         let (data_avail_ptr, mut data_avail_rem, kevent_flags) = {
             let mut vm = proc.task.vm.lock();
@@ -33,10 +38,10 @@ impl XnuSyscallRouter {
             (da_ptr, da_val, fl)
         };
         let error_events_only = (kevent_flags & crate::kqueue::KEVENT_FLAG_ERROR_EVENTS) != 0;
-        let nevents = if ev_ptr == 0 {
+        let nevents = if ev_ptr == 0 || raw_nevents == 0 {
             0
         } else {
-            (frame.arg4_r8 as usize).min(64)
+            (raw_nevents as usize).min(64)
         };
 
         let kq = if num == SYS_KEVENT_ID {
@@ -67,7 +72,7 @@ impl XnuSyscallRouter {
             resolved
         } else {
             let kq_fd = frame.arg0_rdi as i32;
-            if kq_fd == -1 || (kevent_flags & 0x0020) != 0 {
+            if kq_fd == -1 || (kevent_flags & crate::kqueue::KEVENT_FLAG_WORKQ) != 0 {
                 let wk = Arc::clone(&proc.workq_kqueue.lock());
                 proc.vfs.bind_proc_egid_and_workq(proc.pid, &proc.egid, &wk);
                 wk
@@ -109,26 +114,21 @@ impl XnuSyscallRouter {
                 kq.clear_in_flight_oneshots_for_tid(tid);
             }
         }
-        let vm_read_cb = |uaddr: u64| -> Option<u64> {
-            proc.task.vm.lock().read_user_u64(uaddr).ok()
+        let wl_addrs = kq.collect_workloop_addrs(&changes);
+        let wl_vals: Vec<(u64, u64)> = if wl_addrs.is_empty() {
+            Vec::new()
+        } else {
+            let mut vm = proc.task.vm.lock();
+            wl_addrs
+                .into_iter()
+                .filter_map(|va| vm.read_user_u64(va).ok().map(|v| (va, v)))
+                .collect()
         };
-        let mut ready = {
-            let fds_guard = proc.fds.lock();
-            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
-            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            kq.process_qos_with_vnode_for_tid(
-                &proc.task.ipc.lock(),
-                Some(&poll_cb),
-                Some(&sock_cb),
-                Some(&vnode_cb),
-                Some(&vm_read_cb),
-                &changes,
-                nevents,
-                error_events_only,
-                cur_tid,
-            )
+        let vm_snap_cb = |uaddr: u64| -> Option<u64> {
+            wl_vals.iter().find(|&&(a, _)| a == uaddr).map(|&(_, v)| v)
         };
+        let probe = super::KqProbeSnapshot::capture(proc, &kq, &changes);
+        let mut ready = probe.eval(&kq, Some(&vm_snap_cb), &changes, nevents, error_events_only, cur_tid);
         let mut late_proc = false;
         for c in &changes {
             if (c.flags & (crate::kqueue::EV_ADD | crate::kqueue::EV_ENABLE)) != 0
@@ -142,21 +142,7 @@ impl XnuSyscallRouter {
             }
         }
         if late_proc && ready.len() < nevents && !error_events_only {
-            let fds_guard = proc.fds.lock();
-            let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
-            let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
-            let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-            ready.extend(kq.process_qos_with_vnode_for_tid(
-                &proc.task.ipc.lock(),
-                Some(&poll_cb),
-                Some(&sock_cb),
-                Some(&vnode_cb),
-                Some(&vm_read_cb),
-                &[],
-                nevents - ready.len(),
-                false,
-                cur_tid,
-            ));
+            ready.extend(probe.eval(&kq, Some(&vm_snap_cb), &[], nevents - ready.len(), false, cur_tid));
         }
         let mut data_cursor = data_out_va;
         for ev in &mut ready {
@@ -288,16 +274,20 @@ impl XnuSyscallRouter {
                 .map_err(Errno::from_kern_return)?;
         }
         let is_wl = num == SYS_KEVENT_ID;
-        if !changes.is_empty() || !ready.is_empty() || (!is_wl && kq.is_empty()) {
-            let ch_t: Vec<(i16, u64, u16, u64)> = changes
-                .iter()
-                .map(|w| (w.filter, w.ident, w.flags, w.udata))
-                .collect();
-            let del_t: Vec<(i16, u64, u16, u64, i64)> = ready
-                .iter()
-                .map(|w| (w.filter, w.ident, w.flags, w.udata, w.data))
-                .collect();
+        if !changes.is_empty() || !ready.is_empty() {
+            let ch_t: Vec<(i16, u64, u16, u64)> = if changes.is_empty() {
+                Vec::new()
+            } else {
+                changes.iter().map(|w| (w.filter, w.ident, w.flags, w.udata)).collect()
+            };
+            let del_t: Vec<(i16, u64, u16, u64, i64)> = if ready.is_empty() {
+                Vec::new()
+            } else {
+                ready.iter().map(|w| (w.filter, w.ident, w.flags, w.udata, w.data)).collect()
+            };
             RamFs::record_kqueue_uptr_tuples(&kq, &ch_t, &del_t, is_wl);
+        } else if !is_wl && kq.is_empty() {
+            RamFs::record_kqueue_uptr_tuples(&kq, &[], &[], false);
         }
         Ok(ready.len() as i64)
     }

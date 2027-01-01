@@ -191,12 +191,12 @@ pub const DECMPFS_FULL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const DECMPFS_CHUNK_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const DECMPFS_TABLE_CACHE_CAPACITY: usize = 256;
 pub const DECMPFS_HEADER_CACHE_CAPACITY: usize = 4_096;
-pub const EXTENT_CACHE_CAPACITY: usize = 2_048;
-pub const PATH_CACHE_CAPACITY: usize = 4_096;
-pub const DIR_CACHE_CAPACITY: usize = 1_024;
-pub const OMAP_CACHE_CAPACITY: usize = 4_096;
-pub const DENTRY_CACHE_CAPACITY: usize = 4_096;
-pub const INODE_CACHE_CAPACITY: usize = 2_048;
+pub const EXTENT_CACHE_CAPACITY: usize = 16_384;
+pub const PATH_CACHE_CAPACITY: usize = 16_384;
+pub const DIR_CACHE_CAPACITY: usize = 4_096;
+pub const OMAP_CACHE_CAPACITY: usize = 16_384;
+pub const DENTRY_CACHE_CAPACITY: usize = 16_384;
+pub const INODE_CACHE_CAPACITY: usize = 16_384;
 
 // Physical Extent Kinds (high 4 bits of phys_ext_val.len_and_kind)
 pub const APFS_KIND_NEW: u64 = 1;

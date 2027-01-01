@@ -169,6 +169,7 @@ fn setup_go_3thread_harness(pid: u32, scratch_hint: u64, stacks_hint: u64) -> Go
             router: make_router(),
             tasks: alloc::vec![m0_task, m1_task, sysmon_task],
             current_idx: 0,
+            tid_to_idx: std::collections::BTreeMap::new(),
             context_switches: 0,
             timer_ticks: 0,
             stats: SyscallStats::default(),

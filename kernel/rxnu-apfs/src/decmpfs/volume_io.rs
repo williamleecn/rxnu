@@ -14,7 +14,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
-    decode_decmpfs_chunk_lzvn_into, decode_decmpfs_chunk_zlib_into, decode_decmpfs_type9_inline,
+    decode_decmpfs_chunk_lzfse_into, decode_decmpfs_chunk_lzvn_into,
+    decode_decmpfs_chunk_zlib_into, decode_decmpfs_lzfse_inline, decode_decmpfs_type9_inline,
     parse_decmpfs_header, DecmpfsChunkTable, DecmpfsCodec, DecmpfsHeader,
 };
 use crate::consts::{
@@ -128,7 +129,7 @@ impl NativeApfsVolume {
                     spans: Arc::from(spans),
                 })
             }
-            8 => {
+            8 | 12 => {
                 if rlen < 8 {
                     return Err(ApfsError::CorruptBTree);
                 }
@@ -161,7 +162,11 @@ impl NativeApfsVolume {
                     spans.push((s_off, (e_off - s_off) as u32));
                 }
                 Ok(DecmpfsChunkTable {
-                    codec: DecmpfsCodec::Lzvn,
+                    codec: if comp_type == 12 {
+                        DecmpfsCodec::Lzfse
+                    } else {
+                        DecmpfsCodec::Lzvn
+                    },
                     rsrc: rsrc.clone(),
                     uncompressed_size: uncomp_sz,
                     spans: Arc::from(spans),
@@ -200,6 +205,7 @@ impl NativeApfsVolume {
                 dst
             }
             9 => decode_decmpfs_type9_inline(payload, uncomp_sz)?,
+            11 => decode_decmpfs_lzfse_inline(payload, uncomp_sz)?,
             4 => {
                 let rsrc_xa = self.lookup_xattr_raw_by_oid(oid, APFS_RSRC_FORK_XATTR_NAME)?;
                 let rlen = rsrc_xa.payload.byte_len() as usize;
@@ -251,7 +257,7 @@ impl NativeApfsVolume {
                 full.truncate(pos);
                 full
             }
-            8 => {
+            8 | 12 => {
                 let rsrc_xa = self.lookup_xattr_raw_by_oid(oid, APFS_RSRC_FORK_XATTR_NAME)?;
                 let rlen = rsrc_xa.payload.byte_len() as usize;
                 if rlen < 8
@@ -283,10 +289,11 @@ impl NativeApfsVolume {
                         return Err(ApfsError::CorruptBTree);
                     }
                     let want = (uncomp_sz - pos).min(DECMPFS_CHUNK_SIZE);
-                    let dec_len = decode_decmpfs_chunk_lzvn_into(
-                        &rbuf[s_off..e_off],
-                        &mut full[pos..pos + want],
-                    )?;
+                    let dec_len = if hdr.comp_type == 12 {
+                        decode_decmpfs_chunk_lzfse_into(&rbuf[s_off..e_off], &mut full[pos..pos + want])?
+                    } else {
+                        decode_decmpfs_chunk_lzvn_into(&rbuf[s_off..e_off], &mut full[pos..pos + want])?
+                    };
                     pos += dec_len;
                 }
                 full.truncate(pos);

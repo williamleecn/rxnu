@@ -201,13 +201,6 @@ impl FrameAllocInner {
         Err(HalError::OutOfMemory)
     }
 
-    fn alloc_contiguous_raw(&mut self, count: usize) -> Result<u64, HalError> {
-        let start = self.alloc_contiguous_raw_unzeroed(count)?;
-        let needed_bytes = count * PAGE_SIZE;
-        unsafe { core::ptr::write_bytes(phys_to_virt_ptr(start), 0, needed_bytes) };
-        Ok(start)
-    }
-
     fn dealloc_raw_pa(&mut self, phys: u64) {
         if phys == 0 || (phys & 0xFFF) != 0 {
             return;
@@ -224,6 +217,49 @@ impl FrameAllocInner {
 }
 
 pub(super) static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocInner> = IrqSpinLock::new(FrameAllocInner::new());
+
+#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+mod per_cpu_mag {
+    use super::*;
+    const CAP: usize = 32;
+    const HALF: usize = CAP / 2;
+    struct Mag { frames: [u64; CAP], len: usize }
+    impl Mag {
+        const fn new() -> Self { Self { frames: [0; CAP], len: 0 } }
+        fn pop(&mut self) -> Option<u64> { (self.len > 0).then(|| { self.len -= 1; self.frames[self.len] }) }
+        fn push(&mut self, pa: u64) -> bool { if self.len >= CAP { return false; } self.frames[self.len] = pa; self.len += 1; true }
+    }
+    static MAGS: [IrqSpinLock<Mag>; crate::smp_tlb::MAX_SMP_CPUS] = [const { IrqSpinLock::new(Mag::new()) }; crate::smp_tlb::MAX_SMP_CPUS];
+    #[inline]
+    pub(super) fn alloc_one_unzeroed() -> Result<u64, HalError> {
+        let cpu = crate::smp_tlb::current_cpu_slot();
+        if let Some(pa) = MAGS[cpu].lock().pop() { return Ok(pa); }
+        let (first, mut batch, n) = {
+            let mut g = FRAME_ALLOCATOR.lock();
+            let first = g.alloc_one_unzeroed()?;
+            let (mut batch, mut n) = ([0u64; HALF], 0usize);
+            while n < HALF { match g.alloc_one_unzeroed() { Ok(p) => { batch[n] = p; n += 1; } Err(_) => break } }
+            (first, batch, n)
+        };
+        let mut overflow = 0usize;
+        { let mut m = MAGS[cpu].lock(); for i in 0..n { if !m.push(batch[i]) { batch[overflow] = batch[i]; overflow += 1; } } }
+        if overflow > 0 { let mut g = FRAME_ALLOCATOR.lock(); for i in 0..overflow { g.dealloc_raw_pa(batch[i]); } }
+        Ok(first)
+    }
+    #[inline]
+    pub(super) fn dealloc_one(pa: u64) {
+        if pa == 0 || (pa & 0xFFF) != 0 { return; }
+        let cpu = crate::smp_tlb::current_cpu_slot();
+        let (mut drain, mut n) = ([0u64; HALF], 0usize);
+        {
+            let mut m = MAGS[cpu].lock();
+            if m.push(pa) { return; }
+            while n < HALF { if let Some(p) = m.pop() { drain[n] = p; n += 1; } else { break; } }
+            let _ = m.push(pa);
+        }
+        if n > 0 { let mut g = FRAME_ALLOCATOR.lock(); for i in 0..n { g.dealloc_raw_pa(drain[i]); } }
+    }
+}
 
 #[cfg(feature = "rkext-guest")]
 extern "sysv64" {
@@ -253,6 +289,9 @@ pub extern "sysv64" fn kmod_shared_dealloc_frame(pa: u64) {
 pub fn alloc_frame() -> Result<PhysFrame, HalError> {
     #[cfg(not(feature = "rkext-guest"))]
     {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let pa = per_cpu_mag::alloc_one_unzeroed()?;
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
         let pa = FRAME_ALLOCATOR.lock().alloc_one_unzeroed()?;
         unsafe { core::ptr::write_bytes(phys_to_virt_ptr(pa), 0, PAGE_SIZE) };
         Ok(PhysFrame { phys_addr: pa })
@@ -319,7 +358,9 @@ pub fn alloc_frames_batch(count: usize, out: &mut Vec<PhysFrame>) -> Result<(), 
 
 #[inline]
 fn dealloc_phys_raw(pa: u64) {
-    #[cfg(not(feature = "rkext-guest"))]
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    per_cpu_mag::dealloc_one(pa);
+    #[cfg(not(any(feature = "rkext-guest", all(target_arch = "x86_64", target_os = "none"))))]
     FRAME_ALLOCATOR.lock().dealloc_raw_pa(pa);
     #[cfg(feature = "rkext-guest")]
     unsafe {
@@ -360,9 +401,14 @@ pub fn dealloc_frames_batch(frames: &mut Vec<PhysFrame>) {
 }
 
 pub(crate) fn alloc_contiguous_phys(pages: usize) -> Result<u64, HalError> {
-    let mut g = FRAME_ALLOCATOR.lock();
-    let phys = g.alloc_contiguous_raw(pages)?;
-    g.allocated_frames += pages;
+    let phys = {
+        let mut g = FRAME_ALLOCATOR.lock();
+        let start = g.alloc_contiguous_raw_unzeroed(pages)?;
+        g.allocated_frames += pages;
+        start
+    };
+    // Zero outside `FRAME_ALLOCATOR` lock so multi-MiB heap expansions never hold `IF=0`.
+    unsafe { core::ptr::write_bytes(phys_to_virt_ptr(phys), 0, pages * PAGE_SIZE) };
     Ok(phys)
 }
 

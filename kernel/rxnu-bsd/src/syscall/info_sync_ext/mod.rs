@@ -174,10 +174,9 @@ impl XnuSyscallRouter {
             }
             SYS_PSYNCH_RW_DOWNGRADE => {
                 let tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
-                let _ = proc.psynch.rw_unlock(frame.arg0_rdi, frame.arg1_rsi as u32);
                 Ok(proc
                     .psynch
-                    .rw_lock(frame.arg0_rdi, frame.arg1_rsi as u32, false, tid)
+                    .rw_downgrade(frame.arg0_rdi, frame.arg1_rsi as u32, tid)
                     as i64)
             }
             SYS_ULOCK_WAIT_BSD | SYS_ULOCK_WAIT2_BSD => {

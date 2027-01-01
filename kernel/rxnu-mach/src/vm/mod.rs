@@ -24,7 +24,7 @@ use rxnu_hal::mm::{
     alloc_frame, alloc_frames_batch, dealloc_frame, dealloc_frames_batch, PagePerms, PhysFrame,
     SimPmap, UserPmap, KERNEL_PMAP, PAGE_SIZE,
 };
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqSpinLock;
 use rxnu_hal::HalError;
 
 pub mod consts;

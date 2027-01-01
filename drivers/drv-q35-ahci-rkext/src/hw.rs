@@ -5,6 +5,9 @@ use crate::consts::*;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use rxnu_hal::io::{DmaCoherent, IoMem};
+use rxnu_hal::smp_tlb::{
+    any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
+};
 use rxnu_hal::sync::{IrqSpinLock, Revocable};
 use rxnu_mach::KernReturn;
 
@@ -74,12 +77,15 @@ impl AhciHwState {
         abar_io
             .write_u32(pbase + PX_CMD, cmd)
             .map_err(|_| KernReturn::Failure)?;
-        for _ in 0..200_000 {
+        for poll_iter in 0..200_000u32 {
             let c = abar_io
                 .read_u32(pbase + PX_CMD)
                 .map_err(|_| KernReturn::Failure)?;
             if (c & (PX_CMD_CR | PX_CMD_FR)) == 0 {
                 break;
+            }
+            if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
             }
             core::hint::spin_loop();
         }
@@ -138,13 +144,16 @@ impl AhciHwState {
 
         let pbase = 0x100 + port * 0x80;
         let mut ready = false;
-        for _ in 0..500_000 {
+        for poll_iter in 0..500_000u32 {
             let tfd = abar_io
                 .read_u32(pbase + PX_TFD)
                 .map_err(|_| KernReturn::Failure)?;
             if (tfd & 0x88) == 0 {
                 ready = true;
                 break;
+            }
+            if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
             }
             core::hint::spin_loop();
         }
@@ -242,6 +251,9 @@ impl AhciHwState {
                 if (is & PX_IS_TFES) != 0 {
                     return Err(KernReturn::Failure);
                 }
+            }
+            if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
             }
             let pauses = if poll_iter < 4 {
                 16

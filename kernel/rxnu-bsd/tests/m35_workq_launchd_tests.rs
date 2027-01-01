@@ -304,6 +304,7 @@ fn test_m35_cooperative_workq_reqthreads2_sets_cooperative_flag_not_overcommit()
             sleep_is_post_syscall: false,
         }],
         current_idx: 0,
+            tid_to_idx: std::collections::BTreeMap::new(),
         context_switches: 0,
         workq_pool: std::collections::BTreeMap::new(),
         workq_pending_plain: std::collections::BTreeMap::new(),

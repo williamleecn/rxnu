@@ -76,12 +76,20 @@ pub(super) fn handle_extended_fcntl_cmd(
             }
             let mut fg = [0u8; 16];
             proc.task.vm.lock().read_user_into(arg, &mut fg).map_err(Errno::from_kern_return)?;
-            let is_plat = proc.fds.lock().get_fd_path(fd).map_or(false, |p| {
-                p.starts_with("/System/")
-                    || p.starts_with("/usr/")
-                    || p.starts_with("/bin/")
-                    || p.starts_with("/sbin/")
-                    || p.starts_with("/Library/Apple/")
+            let fd_path = proc.fds.lock().get_fd_path(fd).unwrap_or_default();
+            let sig_plat = (!fd_path.is_empty()).then(|| {
+                proc.vfs
+                    .open_file_page_source(&fd_path)
+                    .ok()
+                    .and_then(|src| crate::codesign::MachOCodeSignature::extract_from_source(&src, true))
+                    .map(|sig| (sig.status_flags & crate::codesign::CS_PLATFORM_BINARY) != 0)
+            }).flatten();
+            let is_plat = sig_plat.unwrap_or_else(|| {
+                fd_path.starts_with("/System/")
+                    || fd_path.starts_with("/usr/")
+                    || fd_path.starts_with("/bin/")
+                    || fd_path.starts_with("/sbin/")
+                    || fd_path.starts_with("/Library/Apple/")
             });
             fg[12..16].copy_from_slice(&(i32::from(is_plat)).to_le_bytes());
             proc.task.vm.lock().write_user_bytes(arg, &fg).map_err(Errno::from_kern_return)?;
@@ -144,10 +152,6 @@ pub(super) fn handle_fcntl_addfilesigs(
                 let mut cdhash = [0u8; 20];
                 if let Some(ref sig) = extracted {
                     cdhash.copy_from_slice(&sig.cdhash);
-                } else {
-                    for (i, b) in fd_path.as_bytes().iter().enumerate() {
-                        cdhash[i % 20] ^= b.wrapping_add((i as u8).wrapping_mul(17));
-                    }
                 }
                 let mut tail = [0u8; 24];
                 tail[0..20].copy_from_slice(&cdhash);

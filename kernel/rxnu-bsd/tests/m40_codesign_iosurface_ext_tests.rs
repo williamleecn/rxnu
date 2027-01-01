@@ -169,6 +169,19 @@ fn test_wave8q_port_destroyed_rescue_amfi_lwcr_fsgetpath_and_sched_dump() {
         ),
         SyscallAction::ReturnToUser(0)
     ));
+    let got_untrusted = u64::from_le_bytes(launchd.task.vm.lock().read_user_bytes(tc_va + 24, 8).unwrap().try_into().unwrap());
+    assert_eq!(got_untrusted, 0);
+    let mut trusted_cdh = [0u8; 20];
+    trusted_cdh[0] = 0xAA;
+    rxnu_bsd::amfi::record_trusted_cdhash(trusted_cdh);
+    assert!(matches!(
+        router.dispatch(
+            &launchd,
+            &bsd_frame(SYS_MAC_SYSCALL, pol_va, AMFI_SYSCALL_CDHASH_IN_TRUSTCACHE as u64, tc_va, 0),
+            &mut st,
+        ),
+        SyscallAction::ReturnToUser(0)
+    ));
     let got_tc = u64::from_le_bytes(launchd.task.vm.lock().read_user_bytes(tc_va + 24, 8).unwrap().try_into().unwrap());
     assert_eq!(got_tc, 1);
 

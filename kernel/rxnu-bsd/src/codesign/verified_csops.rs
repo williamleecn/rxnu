@@ -353,12 +353,12 @@ pub fn evaluate_csops_syscall(
             Some(b) => copy_cs_blob(&b),
             None => Err(Errno::Einval),
         },
-        CS_OPS_DER_ENTITLEMENTS_BLOB => match target_sig.lock().der_entitlements_blob.clone() {
+        CS_OPS_DER_ENTITLEMENTS_BLOB => match target_sig.lock().der_entitlements_blob.as_ref().map(Arc::clone) {
             Some(b) => copy_cs_blob(&b),
             None => Err(Errno::Einval),
         },
         CS_OPS_BLOB => {
-            let b = target_sig.lock().raw_superblob.clone();
+            let b = Arc::clone(&target_sig.lock().raw_superblob);
             if b.is_empty() { Err(Errno::Einval) } else { copy_cs_blob(&b) }
         }
         CS_OPS_PIDOFFSET => {

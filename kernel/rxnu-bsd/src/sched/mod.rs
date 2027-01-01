@@ -35,6 +35,7 @@ pub mod boot_audit;
 pub mod debug_hooks;
 #[path = "exit_reap.rs"]
 mod exit_reap;
+pub mod proc_rusage;
 pub mod psynch_sched;
 pub mod qos_clutch;
 pub mod qos_clutch_consts;
@@ -64,14 +65,8 @@ pub const SYS_ULOCK_WAKE: u32 = 516;
 pub(crate) static SCHED_ASYNC_WAKE_GEN: AtomicU64 = AtomicU64::new(1);
 static TASK_EXIT_GEN: AtomicU64 = AtomicU64::new(1);
 static PER_CPU_SYSCALL_EXIT_GEN: [AtomicU64; rxnu_hal::smp_tlb::MAX_SMP_CPUS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
 ];
 static HW_NET_RX_GEN: AtomicU64 = AtomicU64::new(1);
 static FD_IO_WAKE_GEN: AtomicU64 = AtomicU64::new(1);
@@ -163,14 +158,7 @@ pub enum SchedProcState {
     BlockedSemaphore { sem_kuid: u64, deadline_ns: Option<u64> },
     BlockedPsynch { is_cv: bool, uaddr: u64, deadline_ns: Option<u64> },
     BlockedWorkloopSync { wl_id: u64, waiter_ident: u64 },
-    BlockedWait4 {
-        target_pid: i32,
-        status_uptr: u64,
-        rusage_uptr: u64,
-        siginfo_uptr: u64,
-        is_waitid: bool,
-        peek_only: bool,
-    },
+    BlockedWait4 { target_pid: i32, status_uptr: u64, rusage_uptr: u64, siginfo_uptr: u64, is_waitid: bool, peek_only: bool },
     SleepingUntilNs(u64),
     Exited(i32),
 }
@@ -207,6 +195,7 @@ pub struct SchedulerInner {
     pub prune_exited: bool,
     pub workq_pool: BTreeMap<u64, WorkqThreadBinding>,
     pub workq_pending_plain: BTreeMap<u32, VecDeque<PlainWorkqRequest>>,
+    pub tid_to_idx: BTreeMap<u64, usize>,
     pub smp_balancer: smp_preempt::SmpPreemptBalancer,
 }
 
@@ -247,15 +236,30 @@ impl SchedulerInner {
 
     #[inline]
     pub(crate) fn push_task(&mut self, task: ScheduledProcess) -> usize {
-        let pid = task.proc.pid;
+        let (pid, tid) = (task.proc.pid, task.tid);
         let idx = self.tasks.len();
         self.tasks.push(task);
-        self.smp_balancer
-            .tasks_by_pid
-            .entry(pid)
-            .or_default()
-            .push(idx);
+        self.tid_to_idx.insert(tid, idx);
+        self.smp_balancer.tasks_by_pid.entry(pid).or_default().push(idx);
         idx
+    }
+
+    #[inline]
+    pub(crate) fn find_task_idx_by_tid(&self, tid: u64) -> Option<usize> {
+        if let Some(&idx) = self.tid_to_idx.get(&tid) {
+            if self.tasks.get(idx).is_some_and(|t| t.tid == tid) {
+                return Some(idx);
+            }
+        }
+        self.tasks.iter().position(|t| t.tid == tid)
+    }
+
+    #[inline]
+    pub fn rebuild_tid_index(&mut self) {
+        self.tid_to_idx.clear();
+        for (idx, t) in self.tasks.iter().enumerate() {
+            self.tid_to_idx.insert(t.tid, idx);
+        }
     }
 
     #[inline]
@@ -265,26 +269,16 @@ impl SchedulerInner {
         }
         let mut cnt = 0usize;
         let n = self.tasks.len();
-        if self.smp_balancer.ready_bitmap_enabled
-            && self.smp_balancer.ready_bitmap_synced
-            && n <= smp_preempt::READY_BITMAP_CAP
-        {
-            let words = (n + 63) >> 6;
-            for w in 0..words {
+        if self.smp_balancer.ready_bitmap_enabled && self.smp_balancer.ready_bitmap_synced && n <= smp_preempt::READY_BITMAP_CAP {
+            for w in 0..((n + 63) >> 6) {
                 let mut bits = self.smp_balancer.ready_bitmap[w];
                 while bits != 0 {
-                    let bit = bits.trailing_zeros() as usize;
+                    let idx = (w << 6) | (bits.trailing_zeros() as usize);
                     bits &= bits - 1;
-                    let idx = (w << 6) | bit;
-                    if idx < n {
-                        let t = &self.tasks[idx];
-                        if t.state == SchedProcState::Ready
-                            && !t.proc.task.is_task_or_thread_suspended(t.tid)
-                        {
+                    if let Some(t) = self.tasks.get(idx) {
+                        if t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid) {
                             cnt += 1;
-                            if cnt >= cap {
-                                return cnt;
-                            }
+                            if cnt >= cap { return cnt; }
                         }
                     }
                 }
@@ -292,13 +286,9 @@ impl SchedulerInner {
             return cnt;
         }
         for t in &self.tasks {
-            if t.state == SchedProcState::Ready
-                && !t.proc.task.is_task_or_thread_suspended(t.tid)
-            {
+            if t.state == SchedProcState::Ready && !t.proc.task.is_task_or_thread_suspended(t.tid) {
                 cnt += 1;
-                if cnt >= cap {
-                    break;
-                }
+                if cnt >= cap { break; }
             }
         }
         cnt
@@ -326,12 +316,10 @@ impl SchedulerInner {
         self.smp_balancer.clear_ready_idx(next_idx);
         self.context_switches += 1;
         let next_tid = self.tasks[next_idx].tid;
+        proc_rusage::record_proc_ctx_switch(self.tasks[next_idx].proc.pid, false);
         let disp_opt = if crate::signal::has_any_pending_signal_globally() {
             let proc = Arc::clone(&self.tasks[next_idx].proc);
-            let d = proc
-                .signals
-                .lock()
-                .take_next_disposition_for_thread(proc.pid, next_tid);
+            let d = proc.signals.lock().take_next_disposition_for_thread(proc.pid, next_tid);
             d.map(|disp| (proc, disp))
         } else {
             None
@@ -364,13 +352,7 @@ impl SchedulerInner {
         }
         self.notify_idle_aps_if_ready();
         let cpu = current_cpu_slot();
-        ap_preempt::set_cpu_active_exec_deferred(
-            cpu,
-            self.tasks[next_idx].ctx.cr3_phys,
-            next_tid,
-            self.tasks[next_idx].io_wait_deadline_ns.is_some(),
-            &self.tasks[next_idx].proc,
-        );
+        ap_preempt::set_cpu_active_exec_deferred(cpu, self.tasks[next_idx].ctx.cr3_phys, next_tid, self.tasks[next_idx].io_wait_deadline_ns.is_some(), &self.tasks[next_idx].proc);
         if !self.tasks[next_idx].proc.is_exiting() {
             record_cpu_syscall_exit_gen(cpu, task_exit_gen());
         }
@@ -418,22 +400,16 @@ impl SchedulerInner {
                 let _ = self.pump_process_plain_workqueues_fast(&proc);
             }
         }
-        let publish_deferred_fast_park =
-            |tasks: &[ScheduledProcess], slot_info: Option<(Arc<BsdProcess>, u64, usize)>| {
-                if let Some((proc, tid, tidx)) = slot_info {
-                    if tasks
-                        .get(tidx)
-                        .is_some_and(|t| t.tid == tid && t.state == SchedProcState::ParkedWorkq)
-                        && proc.workq_fast_active.load(Ordering::Acquire)
-                    {
-                        let mut fq = proc.workq_fast.lock();
-                        if let Some(s) = fq.slots.iter_mut().find(|s| s.tid == tid) {
-                            s.task_idx = tidx;
-                            s.state = crate::proc::FastWqSlotState::Parked;
-                        }
+        let publish_deferred_fast_park = |tasks: &[ScheduledProcess], slot_info: Option<(Arc<BsdProcess>, u64, usize)>| {
+            if let Some((proc, tid, tidx)) = slot_info {
+                if tasks.get(tidx).is_some_and(|t| t.tid == tid && t.state == SchedProcState::ParkedWorkq) && proc.workq_fast_active.load(Ordering::Acquire) {
+                    if let Some(s) = proc.workq_fast.lock().slots.iter_mut().find(|s| s.tid == tid) {
+                        s.task_idx = tidx;
+                        s.state = crate::proc::FastWqSlotState::Parked;
                     }
                 }
-            };
+            }
+        };
         let limit = self.tasks.len().saturating_add(1);
         if ap_preempt::is_ap_preempt_session_active() {
             // Fast path: dispatch an already-ready task immediately without scanning 488 sleepers

@@ -241,14 +241,17 @@ impl XnuSyscallRouter {
                     proc.task_self_port.raw()
                 } else {
                     let uid = self.mig_server.lookup_task_by_pid(target_pid).map_or(0, |t| t.uid);
-                    proc.task
+                    match proc
+                        .task
                         .ipc
                         .lock()
                         .insert_send_right(IpcPort::new_kobject(KernelObject::Task {
                             pid: target_pid,
                             uid,
-                        }))
-                        .map_or(proc.task_self_port.raw(), |p| p.raw())
+                        })) {
+                        Ok(p) => p.raw(),
+                        Err(_) => return KernReturn::Failure.code() as i64,
+                    }
                 };
                 if out_va != 0 {
                     let _ = proc

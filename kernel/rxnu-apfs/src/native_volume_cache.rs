@@ -7,6 +7,9 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+static CACHE_CLOCK_HAND: AtomicUsize = AtomicUsize::new(0);
 
 use crate::consts::*;
 use crate::native_fs_records::{FsDirRec, FsFileExtent, FsInodeVal};
@@ -133,21 +136,18 @@ impl NativeApfsVolume {
         );
         if self.dentry_cache.len() >= DENTRY_CACHE_CAPACITY && !self.dentry_cache.contains_key(&key)
         {
-            if let Some(first) = self.dentry_cache.keys().next().cloned() {
-                self.dentry_cache.remove(&first);
-            }
+            let victim = if (CACHE_CLOCK_HAND.fetch_add(1, Ordering::Relaxed) & 1) == 0 { self.dentry_cache.keys().next().cloned() } else { self.dentry_cache.keys().next_back().cloned() };
+            if let Some(k) = victim { self.dentry_cache.remove(&k); }
         }
-        self.dentry_cache
-            .insert(key, CachedDentry::Hit(drec.clone()));
+        self.dentry_cache.insert(key, CachedDentry::Hit(drec.clone()));
     }
 
     pub(crate) fn store_cached_dentry_miss(&mut self, parent_oid: u64, name: &str) {
         let key = (parent_oid, dentry_cache_key(name, self.case_insensitive));
         if self.dentry_cache.len() >= DENTRY_CACHE_CAPACITY && !self.dentry_cache.contains_key(&key)
         {
-            if let Some(first) = self.dentry_cache.keys().next().cloned() {
-                self.dentry_cache.remove(&first);
-            }
+            let victim = if (CACHE_CLOCK_HAND.fetch_add(1, Ordering::Relaxed) & 1) == 0 { self.dentry_cache.keys().next().cloned() } else { self.dentry_cache.keys().next_back().cloned() };
+            if let Some(k) = victim { self.dentry_cache.remove(&k); }
         }
         self.dentry_cache.insert(key, CachedDentry::Miss);
     }
@@ -169,9 +169,8 @@ impl NativeApfsVolume {
 
     pub(crate) fn store_cached_inode(&mut self, oid: u64, ino: &FsInodeVal) {
         if self.inode_cache.len() >= INODE_CACHE_CAPACITY && !self.inode_cache.contains_key(&oid) {
-            if let Some(&first) = self.inode_cache.keys().next() {
-                self.inode_cache.remove(&first);
-            }
+            let victim = if (CACHE_CLOCK_HAND.fetch_add(1, Ordering::Relaxed) & 1) == 0 { self.inode_cache.keys().next().copied() } else { self.inode_cache.keys().next_back().copied() };
+            if let Some(k) = victim { self.inode_cache.remove(&k); }
         }
         self.inode_cache.insert(oid, ino.clone());
     }
@@ -182,9 +181,8 @@ impl NativeApfsVolume {
         val: Option<(String, ApfsNodeInfo)>,
     ) {
         if self.path_cache.len() >= PATH_CACHE_CAPACITY && !self.path_cache.contains_key(&key) {
-            if let Some(first) = self.path_cache.keys().next().cloned() {
-                self.path_cache.remove(&first);
-            }
+            let victim = if (CACHE_CLOCK_HAND.fetch_add(1, Ordering::Relaxed) & 1) == 0 { self.path_cache.keys().next().cloned() } else { self.path_cache.keys().next_back().cloned() };
+            if let Some(k) = victim { self.path_cache.remove(&k); }
         }
         self.path_cache.insert(key, val);
     }
@@ -228,9 +226,8 @@ impl NativeApfsVolume {
         let exts = self.read_extents(data_oid)?;
         let arc_exts: Arc<[FsFileExtent]> = Arc::from(exts);
         if self.extent_cache.len() >= EXTENT_CACHE_CAPACITY {
-            if let Some(&first) = self.extent_cache.keys().next() {
-                self.extent_cache.remove(&first);
-            }
+            let victim = if (CACHE_CLOCK_HAND.fetch_add(1, Ordering::Relaxed) & 1) == 0 { self.extent_cache.keys().next().copied() } else { self.extent_cache.keys().next_back().copied() };
+            if let Some(k) = victim { self.extent_cache.remove(&k); }
         }
         self.extent_cache.insert(data_oid, Arc::clone(&arc_exts));
         Ok(arc_exts)

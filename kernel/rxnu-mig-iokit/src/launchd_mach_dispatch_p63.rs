@@ -37,6 +37,7 @@ impl IokitMigServer {
             MIG_HOST_KERNEL_VERSION => self.srv_201_host_kernel_version(req_hdr),
             MIG_HOST_PAGE_SIZE => self.srv_202_host_page_size(req_hdr),
             MIG_HOST_GET_CLOCK_SERVICE
+            | MIG_HOST_GET_CLOCK_CONTROL
             | MIG_HOST_GET_IO_MAIN
             | MIG_HOST_PROCESSOR_SET_PRIV
             | MIG_PROCESSOR_SET_DEFAULT => caller
@@ -120,9 +121,7 @@ impl IokitMigServer {
 
             MIG_TASK_GET_MACH_VOUCHER
             | MIG_TASK_SWAP_MACH_VOUCHER
-            | MIG_THREAD_GET_SPECIAL_PORT
-            | MIG_THREAD_GET_MACH_VOUCHER
-            | MIG_THREAD_SWAP_MACH_VOUCHER => Ok(Self::encode_single_port_complex_reply(
+            | MIG_THREAD_GET_SPECIAL_PORT => Ok(Self::encode_single_port_complex_reply(
                 req_hdr,
                 PortName::NULL,
                 None,
@@ -170,9 +169,8 @@ impl IokitMigServer {
                     None,
                 ))
             }
-            MIG_TASK_INFO | MIG_TASK_POLICY_GET => {
-                self.srv_3405_task_info(&target, caller, req_hdr, body)
-            }
+            MIG_TASK_INFO => self.srv_3405_task_info(&target, caller, req_hdr, body),
+            MIG_TASK_POLICY_GET => self.srv_3421_task_policy_get(&target, req_hdr, body),
             MIG_TASK_GET_SPECIAL_PORT => {
                 self.srv_3409_task_get_special_port_for(&target, caller, req_hdr, body)
             }
@@ -300,7 +298,7 @@ impl IokitMigServer {
             | MIG_THREAD_RESUME
             | MIG_THREAD_ABORT
             | MIG_THREAD_ABORT_SAFELY => self.srv_thread_act_lifecycle(caller, req_hdr),
-            3609 | MIG_THREAD_SET_SPECIAL_PORT | MIG_THREAD_SET_MACH_VOUCHER => {
+            3609 | MIG_THREAD_SET_SPECIAL_PORT => {
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
             MIG_MACH_VM_ALLOCATE => self.srv_4800_mach_vm_allocate(&target, req_hdr, body),

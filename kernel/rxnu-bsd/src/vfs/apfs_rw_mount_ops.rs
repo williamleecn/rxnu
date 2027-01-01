@@ -13,6 +13,7 @@ impl RamFs {
         mode: u16,
         data: &[u8],
     ) -> BsdResult<()> {
+        self.check_dynamic_hfs_writable(norm_path)?;
         if let Some((mnt, rel)) = self.match_apfs_rw_mount(norm_path) {
             if rel == "/" {
                 return Ok(());
@@ -46,6 +47,7 @@ impl RamFs {
         &self,
         norm_path: &str,
     ) -> BsdResult<()> {
+        self.check_dynamic_hfs_writable(norm_path)?;
         if let Some((mnt, rel)) = self.match_apfs_rw_mount(norm_path) {
             if rel == "/" {
                 return Ok(());
@@ -74,6 +76,7 @@ impl RamFs {
         norm_path: &str,
         target: &str,
     ) -> BsdResult<()> {
+        self.check_dynamic_hfs_writable(norm_path)?;
         if let Some((mnt, rel)) = self.match_apfs_rw_mount(norm_path) {
             if rel == "/" {
                 return Ok(());
@@ -142,6 +145,7 @@ impl RamFs {
         &self,
         norm_path: &str,
     ) -> BsdResult<()> {
+        self.check_dynamic_hfs_writable(norm_path)?;
         if let Some((mnt, rel)) = self.match_apfs_rw_mount(norm_path) {
             if rel == "/" {
                 return Err(Errno::Ebusy);
@@ -167,6 +171,7 @@ impl RamFs {
         &self,
         norm_path: &str,
     ) -> BsdResult<()> {
+        self.check_dynamic_hfs_writable(norm_path)?;
         if let Some((mnt, rel)) = self.match_apfs_rw_mount(norm_path) {
             if rel == "/" {
                 return Err(Errno::Ebusy);
@@ -200,6 +205,8 @@ impl RamFs {
         new_file_payload: Option<(u16, &[u8])>,
         new_symlink_target: Option<&str>,
     ) -> BsdResult<()> {
+        self.check_dynamic_hfs_writable(old_norm)?;
+        self.check_dynamic_hfs_writable(new_norm)?;
         if old_norm != new_norm {
             let (old_f, new_f) = (
                 self.fold_firmlink_path(old_norm),

@@ -51,8 +51,15 @@ pub const MACH_CLOCK_PORT_BASE: u32 = 0xC100;
 /// Initial monotonic 64-bit Mach clock alarm identifier (`1`).
 pub const MACH_CLOCK_INITIAL_ALARM_ID: u64 = 1;
 
-/// Mach `host` MIG routine `203` (`host_get_clock_service`).
+/// Legacy Stage M141 alias (`203`) retained for `m141_mach_clock_rpc_tests`.
+/// Canonical XNU `mach_host.defs` routine ID is `MIG_HOST_GET_CLOCK_SERVICE_XNU` (`206`).
 pub const MIG_HOST_GET_CLOCK_SERVICE: u32 = 203;
+
+/// Canonical XNU `osfmk/mach/mach_host.defs` routine `206` (`host_get_clock_service`).
+pub const MIG_HOST_GET_CLOCK_SERVICE_XNU: u32 = 206;
+
+/// Canonical XNU `osfmk/mach/host_priv.defs` routine `408` (`host_get_clock_control`).
+pub const MIG_HOST_GET_CLOCK_CONTROL_XNU: u32 = 408;
 
 /// Mach `clock` subsystem (`osfmk/mach/clock.defs`) MIG base ID (`1000`).
 pub const MIG_CLOCK_SUBSYSTEM_BASE: u32 = 1000;

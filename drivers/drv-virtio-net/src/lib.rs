@@ -23,6 +23,9 @@ use core::sync::atomic::{fence, Ordering};
 use rio_kit::ServiceInstance;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
+use rxnu_hal::smp_tlb::{
+    any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
+};
 use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -162,6 +165,46 @@ impl VirtioNetController {
         Ok((cap_off, bir))
     }
 
+    fn write_bytes_to_iomem(io: &IoMem, base_off: usize, bytes: &[u8]) -> Result<(), KernReturn> {
+        let mut off = 0usize;
+        while off + 8 <= bytes.len() {
+            let word = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            io.write_u64(base_off + off, word)
+                .map_err(|_| KernReturn::Failure)?;
+            off += 8;
+        }
+        if off + 4 <= bytes.len() {
+            let word = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            io.write_u32(base_off + off, word)
+                .map_err(|_| KernReturn::Failure)?;
+            off += 4;
+        }
+        while off < bytes.len() {
+            io.write_u8(base_off + off, bytes[off])
+                .map_err(|_| KernReturn::Failure)?;
+            off += 1;
+        }
+        Ok(())
+    }
+
+    fn read_bytes_from_iomem(io: &IoMem, base_off: usize, dst: &mut [u8]) {
+        let mut off = 0usize;
+        while off + 8 <= dst.len() {
+            let word = io.read_u64(base_off + off).unwrap_or(0);
+            dst[off..off + 8].copy_from_slice(&word.to_le_bytes());
+            off += 8;
+        }
+        if off + 4 <= dst.len() {
+            let word = io.read_u32(base_off + off).unwrap_or(0);
+            dst[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            off += 4;
+        }
+        while off < dst.len() {
+            dst[off] = io.read_u8(base_off + off).unwrap_or(0);
+            off += 1;
+        }
+    }
+
     /// Transmits an Ethernet frame using rotating 4-slot TX descriptor ring indexing (`0..4`).
     pub fn transmit_ethernet_frame(&self, eth_frame: &[u8]) -> Result<(), KernReturn> {
         if eth_frame.is_empty() || VIRTIO_NET_HDR_V1_LEN + eth_frame.len() > SLOT_BUF_BYTES {
@@ -174,18 +217,12 @@ impl VirtioNetController {
         let total_len = VIRTIO_NET_HDR_V1_LEN + eth_frame.len();
         let hdr = encode_virtio_net_hdr_v1(0, 0, 0);
 
-        for (i, &b) in hdr.iter().enumerate() {
-            st.tx_pages[page_idx]
-                .io
-                .write_u8(in_page_off + i, b)
-                .map_err(|_| KernReturn::Failure)?;
-        }
-        for (i, &b) in eth_frame.iter().enumerate() {
-            st.tx_pages[page_idx]
-                .io
-                .write_u8(in_page_off + VIRTIO_NET_HDR_V1_LEN + i, b)
-                .map_err(|_| KernReturn::Failure)?;
-        }
+        Self::write_bytes_to_iomem(&st.tx_pages[page_idx].io, in_page_off, &hdr)?;
+        Self::write_bytes_to_iomem(
+            &st.tx_pages[page_idx].io,
+            in_page_off + VIRTIO_NET_HDR_V1_LEN,
+            eth_frame,
+        )?;
 
         let tx_buf_addr = st.tx_pages[page_idx].dev_addr + (in_page_off as u64);
         let desc_off = slot_idx * 16;
@@ -221,13 +258,13 @@ impl VirtioNetController {
                 .map_err(|_| KernReturn::Failure)?;
         }
 
-        for _ in 0..250_000 {
-            fence(Ordering::SeqCst);
+        for poll_iter in 0..250_000u32 {
             let used_idx = st
                 .tx_ring_io
                 .read_u16(VRING_USED_IDX_OFF)
                 .map_err(|_| KernReturn::Failure)?;
             if used_idx != st.tx_last_used_idx {
+                fence(Ordering::Acquire);
                 st.tx_last_used_idx = used_idx;
                 st.snap.tx_packets += 1;
                 st.snap.tx_bytes += eth_frame.len() as u64;
@@ -235,6 +272,9 @@ impl VirtioNetController {
                 st.snap.last_tx_slot = slot_idx as u16;
                 self.telemetry_seqlock.write(st.snap);
                 return Ok(());
+            }
+            if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
             }
             core::hint::spin_loop();
         }
@@ -266,15 +306,12 @@ impl VirtioNetController {
         let mut frame = Vec::new();
         if total_written > VIRTIO_NET_HDR_V1_LEN && total_written <= SLOT_BUF_BYTES {
             let eth_len = total_written - VIRTIO_NET_HDR_V1_LEN;
-            frame.reserve(eth_len);
-            for i in 0..eth_len {
-                frame.push(
-                    st.rx_pages[page_idx]
-                        .io
-                        .read_u8(in_page_off + VIRTIO_NET_HDR_V1_LEN + i)
-                        .unwrap_or(0),
-                );
-            }
+            frame.resize(eth_len, 0u8);
+            Self::read_bytes_from_iomem(
+                &st.rx_pages[page_idx].io,
+                in_page_off + VIRTIO_NET_HDR_V1_LEN,
+                &mut frame,
+            );
             st.snap.rx_packets += 1;
             st.snap.rx_bytes += eth_len as u64;
         }
@@ -309,12 +346,15 @@ impl VirtioNetController {
             self.transmit_ethernet_frame(&probe)?;
         }
         let mut rx_got = 0usize;
-        for _ in 0..80_000 {
+        for poll_iter in 0..80_000u32 {
             if self.poll_receive_ethernet_frame().is_some() {
                 rx_got += 1;
                 if rx_got >= TX_RING_SLOTS {
                     break;
                 }
+            }
+            if (poll_iter & 63) == 0 && any_tlb_shootdown_pending() {
+                let _ = service_local_tlb_shootdown_if_pending(current_cpu_slot());
             }
             core::hint::spin_loop();
         }

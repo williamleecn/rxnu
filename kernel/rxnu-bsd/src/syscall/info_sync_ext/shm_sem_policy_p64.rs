@@ -34,12 +34,6 @@ impl XnuSyscallRouter {
                     frame.arg3_r10 as usize,
                 )
             }
-            SYS_MAC_SYSCALL => crate::amfi::evaluate_mac_syscall(
-                proc,
-                frame.arg0_rdi,
-                frame.arg1_rsi as i32,
-                frame.arg2_rdx,
-            ),
             SYS_TASK_INSPECT_FOR_PID => {
                 proc.vfs.endpoint_sec.handle_sys_task_inspect_for_pid(proc, frame)
             }
@@ -148,22 +142,6 @@ impl XnuSyscallRouter {
                 frame.arg2_rdx,
                 frame.arg3_r10,
             ),
-            SYS_MEMORYSTATUS_CONTROL => crate::rlimit_ledger::evaluate_sys_memorystatus_control(
-                proc,
-                frame.arg0_rdi as u32,
-                frame.arg1_rsi as i32,
-                frame.arg2_rdx as u32,
-                frame.arg3_r10,
-                frame.arg4_r8 as usize,
-            ),
-            SYS_MEMORYSTATUS_GET_LEVEL => {
-                crate::rlimit_ledger::evaluate_sys_memorystatus_get_level(proc, frame.arg0_rdi)
-            }
-            SYS_MEMORYSTATUS_AVAILABLE_MEMORY => {
-                let base = crate::rlimit_ledger::available_physical_memory_bytes();
-                let balloon = proc.vfs.vballoon.current_inflated_bytes();
-                Ok(base.saturating_sub(balloon) as i64)
-            }
             SYS_PROC_UUID_POLICY => {
                 match proc.vfs.uuid_policy.handle_sys_proc_uuid_policy(proc, frame) {
                     Ok(v) => Ok(v),

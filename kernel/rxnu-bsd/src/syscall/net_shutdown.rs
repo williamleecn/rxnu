@@ -280,10 +280,26 @@ pub(crate) fn handle_sys_setsockopt(
     if let Some(res) = try_handle_setsockopt(proc, sid, level, optname, optval_va, optlen) {
         return res;
     }
-    proc.vfs
+    let raw_bytes = if optlen > 0 {
+        proc.task
+            .vm
+            .lock()
+            .read_user_bytes(optval_va, optlen.min(1024))
+            .map_err(Errno::from_kern_return)?
+    } else {
+        Vec::new()
+    };
+    let ok = proc
+        .vfs
         .net_stack
-        .set_socket_option(sid, level, optname, val_u32)
+        .set_socket_option_bytes(sid, level, optname, &raw_bytes)
         .map_err(Errno::from_net_error)?;
+    if !ok
+        && level != crate::kctl_utun::SYSPROTO_CONTROL_DARWIN
+        && level != rxnu_net::SOL_LOCAL
+    {
+        return Err(Errno::Enoprotoopt);
+    }
     if (level, optname) == (0xFFFF, 0x1022) {
         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.set_fd_nosigpipe(
             proc.pid,

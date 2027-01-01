@@ -205,6 +205,7 @@ fn test_m287b_1_bsdthread_create_inherits_newosproc_sigset_all_and_bsdthread_ter
             router: make_router(),
             tasks: alloc::vec![m0_task, sysmon_task],
             current_idx: 0,
+            tid_to_idx: std::collections::BTreeMap::new(),
             context_switches: 0,
             timer_ticks: 0,
             stats: SyscallStats::default(),
