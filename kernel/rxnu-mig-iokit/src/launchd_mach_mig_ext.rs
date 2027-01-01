@@ -418,6 +418,21 @@ impl IokitMigServer {
                 (words[9], words[10], words[11]) = (31, 31, 63);
                 words.truncate(28);
             }
+            10 if cnt >= 5 => {
+                // THREAD_SCHED_TIMESHARE_INFO: max_pri, base_pri, cur_pri, depressed, depress_pri
+                words[..5].copy_from_slice(&[63, 31, 31, 0, 0]);
+                words.truncate(5);
+            }
+            11 if cnt >= 5 => {
+                // THREAD_SCHED_RR_INFO: max_pri, base_pri, quantum, depressed, depress_pri
+                words[..5].copy_from_slice(&[63, 31, 10, 0, 0]);
+                words.truncate(5);
+            }
+            12 if cnt >= 3 => {
+                // THREAD_SCHED_FIFO_INFO: max_pri, base_pri, depressed
+                words[..3].copy_from_slice(&[63, 31, 0]);
+                words.truncate(3);
+            }
             _ => {}
         }
         Ok(Self::encode_simple_word_array_reply(req_hdr, &words))

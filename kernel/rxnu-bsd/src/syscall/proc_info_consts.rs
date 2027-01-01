@@ -130,6 +130,13 @@ pub const PROC_PIDFDKQUEUEINFO: i32 = 7;
 pub const PROC_PIDFDCHANNELINFO: i32 = 10;
 pub const PROC_PIDFDGUARDINFO: i32 = 12;
 
+// `PROC_INFO_CALL_PIDFILEPORTINFO` flavors & `PROC_PIDFDATALKINFO` (`xnu/bsd/sys/proc_info.h`)
+pub const PROC_PIDFDATALKINFO: u32 = 8;
+pub const PROC_PIDFILEPORTVNODEPATHINFO: u32 = 2;
+pub const PROC_PIDFILEPORTSOCKETINFO: u32 = 3;
+pub const PROC_PIDFILEPORTPSHMINFO: u32 = 5;
+pub const PROC_PIDFILEPORTPIPEINFO: u32 = 6;
+
 // `PROX_FDTYPE_*` descriptor types (`struct proc_fdinfo.proc_fdtype`)
 pub const PROX_FDTYPE_VNODE: u32 = 1;
 pub const PROX_FDTYPE_SOCKET: u32 = 2;

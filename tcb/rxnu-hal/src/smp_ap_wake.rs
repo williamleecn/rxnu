@@ -4,12 +4,13 @@ use super::{
     apic_id_for_cpu_slot, current_cpu_slot, online_cpu_mask, IRQ_VECTOR_SMP_RING3_WAKE,
     MAX_SMP_CPUS,
 };
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqRwLock;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub type ApRing3WorkerFn = fn(usize, u8);
 
-static AP_RING3_WORKER: IrqSpinLock<Option<ApRing3WorkerFn>> = IrqSpinLock::new(None);
+static AP_RING3_WORKER: IrqRwLock<Option<ApRing3WorkerFn>> = IrqRwLock::new(None);
+static HAS_AP_RING3_WORKER: AtomicBool = AtomicBool::new(false);
 static PER_CPU_RING3_WORK_ARMED: [AtomicBool; MAX_SMP_CPUS] = [
     AtomicBool::new(false),
     AtomicBool::new(false),
@@ -125,7 +126,9 @@ static PER_CPU_PREEMPT_TICKS: [AtomicU64; MAX_SMP_CPUS] = [
 ];
 
 pub fn register_ap_ring3_worker(worker: Option<ApRing3WorkerFn>) {
-    *AP_RING3_WORKER.lock() = worker;
+    let present = worker.is_some();
+    *AP_RING3_WORKER.write() = worker;
+    HAS_AP_RING3_WORKER.store(present, Ordering::Release);
 }
 
 /// Arms and wakes all online Application Processors (`CPU 1..N-1`) via `Vector 0x44` to enter
@@ -260,11 +263,26 @@ pub(crate) fn ap_poll_and_run_ring3_worker(cpu_slot: usize, apic_id: u8) -> bool
         return false;
     }
     if PER_CPU_RING3_WORK_ARMED[cpu_slot].swap(false, Ordering::AcqRel) {
-        let cb_opt = *AP_RING3_WORKER.lock();
+        if !HAS_AP_RING3_WORKER.load(Ordering::Acquire) {
+            return false;
+        }
+        let cb_opt = *AP_RING3_WORKER.read();
         if let Some(cb) = cb_opt {
             cb(cpu_slot, apic_id);
             return true;
         }
     }
     false
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn poll_ring3_worker_for_test(cpu_slot: usize, apic_id: u8) -> bool {
+    ap_poll_and_run_ring3_worker(cpu_slot, apic_id)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn arm_cpu_ring3_work_for_test(cpu_slot: usize) {
+    if cpu_slot < MAX_SMP_CPUS {
+        PER_CPU_RING3_WORK_ARMED[cpu_slot].store(true, Ordering::Release);
+    }
 }

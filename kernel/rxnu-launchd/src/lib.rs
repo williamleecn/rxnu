@@ -18,7 +18,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::{BootstrapSpace, IpcPort, IpcSpace, KernReturn, MachMessage, PortName};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +44,8 @@ pub struct RxLaunchdSupervisor {
     ipc: IrqSpinLock<IpcSpace>,
     bootstrap_recv_port: PortName,
     service_pset: PortName,
-    jobs: IrqSpinLock<BTreeMap<String, ManagedJobStatus>>,
+    active_jobs: AtomicUsize,
+    jobs: IrqRwLock<BTreeMap<String, ManagedJobStatus>>,
 }
 
 impl RxLaunchdSupervisor {
@@ -57,7 +59,8 @@ impl RxLaunchdSupervisor {
             ipc: IrqSpinLock::new(ipc),
             bootstrap_recv_port: boot_recv,
             service_pset: pset,
-            jobs: IrqSpinLock::new(BTreeMap::new()),
+            active_jobs: AtomicUsize::new(0),
+            jobs: IrqRwLock::new(BTreeMap::new()),
         })
     }
 
@@ -71,6 +74,23 @@ impl RxLaunchdSupervisor {
 
     pub fn bootstrap_endpoint_arc(&self) -> Result<Arc<IpcPort>, KernReturn> {
         self.ipc.lock().lookup_receive_or_send(self.bootstrap_recv_port)
+    }
+
+    #[inline]
+    pub fn job_count(&self) -> usize {
+        self.active_jobs.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_jobs_empty(&self) -> bool {
+        self.active_jobs.load(Ordering::Acquire) == 0
+    }
+
+    pub fn list_jobs(&self) -> Vec<ManagedJobStatus> {
+        if self.active_jobs.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.jobs.read().values().cloned().collect()
     }
 
     /// Loads a `.plist` XML manifest, pre-allocates demand-activated Mach service ports inside
@@ -89,23 +109,32 @@ impl RxLaunchdSupervisor {
                 svc_ports.insert(svc_name.clone(), p);
             }
         }
-        self.jobs.lock().insert(
-            spec.label.clone(),
-            ManagedJobStatus {
-                spec: spec.clone(),
-                state: DaemonRunState::LoadedIdle,
-                respawn_count: 0,
-                service_ports: svc_ports,
-            },
-        );
+        let mut jobs = self.jobs.write();
+        let is_new = jobs
+            .insert(
+                spec.label.clone(),
+                ManagedJobStatus {
+                    spec: spec.clone(),
+                    state: DaemonRunState::LoadedIdle,
+                    respawn_count: 0,
+                    service_ports: svc_ports,
+                },
+            )
+            .is_none();
+        if is_new {
+            self.active_jobs.fetch_add(1, Ordering::Release);
+        }
         Ok(spec)
     }
 
     /// Returns all jobs that should be spawned right now (`RunAtLoad` when `LoadedIdle`,
     /// `KeepAlive` when `Exited`, OR on-demand when one of the job's `MachServices` ports has queued messages!).
     pub fn collect_jobs_needing_spawn(&self) -> Vec<LaunchDaemonSpec> {
+        if self.active_jobs.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         let ipc = self.ipc.lock();
-        let g = self.jobs.lock();
+        let g = self.jobs.read();
         let mut to_spawn = Vec::new();
         for job in g.values() {
             match job.state {
@@ -131,7 +160,10 @@ impl RxLaunchdSupervisor {
     }
 
     pub fn mark_job_running(&self, label: &str, pid: u32) {
-        if let Some(j) = self.jobs.lock().get_mut(label) {
+        if self.active_jobs.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Some(j) = self.jobs.write().get_mut(label) {
             if matches!(j.state, DaemonRunState::Exited { .. }) {
                 j.respawn_count += 1;
             }
@@ -142,7 +174,10 @@ impl RxLaunchdSupervisor {
     /// Records daemon `pid` termination (`EVFILT_PROC` / `wait4` / `MACH_NOTIFY_DEAD_NAME`), returning
     /// `Some(spec)` if `KeepAlive` dictates immediate respawn!
     pub fn notify_child_exited(&self, pid: u32, exit_status: i32) -> Option<LaunchDaemonSpec> {
-        let mut g = self.jobs.lock();
+        if self.active_jobs.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut g = self.jobs.write();
         for job in g.values_mut() {
             if job.state == (DaemonRunState::Running { pid }) {
                 job.state = DaemonRunState::Exited {
@@ -157,7 +192,10 @@ impl RxLaunchdSupervisor {
     }
 
     pub fn job_status(&self, label: &str) -> Option<ManagedJobStatus> {
-        self.jobs.lock().get(label).cloned()
+        if self.active_jobs.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.jobs.read().get(label).cloned()
     }
 
     /// Polls PID 1's `service_pset` for incoming XPC v5 bootstrap pipe requests (`look_up`, `check_in`, `list_jobs`)
@@ -205,7 +243,7 @@ impl RxLaunchdSupervisor {
                     }
                 }
                 BOOTSTRAP_SUBSYSTEM_ROUTINE_LIST_JOBS => {
-                    let cnt = self.jobs.lock().len() as u64;
+                    let cnt = self.active_jobs.load(Ordering::Acquire) as u64;
                     rep_dict.insert(String::from("error"), XpcValue::Int64(BOOTSTRAP_SUCCESS));
                     rep_dict.insert(String::from("job_count"), XpcValue::Uint64(cnt));
                 }

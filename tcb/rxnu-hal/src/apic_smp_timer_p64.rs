@@ -66,7 +66,7 @@ pub fn init_bsp_lapic_and_smp(rsdp_phys: u64) -> Result<AcpiMadtInfo, HalError> 
         let io = IoMem::map_mmio(madt.local_apic_phys, 4096)?;
         let base_va = io.base_vaddr_raw() as u64;
         LAPIC_MMIO_VADDR.store(base_va, Ordering::Release);
-        *LAPIC_WINDOW_KEEPALIVE.lock() = Some(io);
+        *LAPIC_WINDOW_KEEPALIVE.write() = Some(io);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]

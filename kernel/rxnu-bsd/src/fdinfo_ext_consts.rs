@@ -63,12 +63,23 @@ pub const PROC_PIDFDPIPEINFO_FLAVOR: u32 = 6;
 pub const PROC_PIDFDKQUEUEINFO_FLAVOR: u32 = 7;
 pub const PROC_PIDFDCHANNELINFO: u32 = 10;
 pub const PROC_PIDFDGUARDINFO: u32 = 12;
+pub const PROC_PIDFDATALKINFO: u32 = 8;
+
+/// `PROC_INFO_CALL_PIDFILEPORTINFO` flavors (`xnu/bsd/sys/proc_info.h`).
+pub const PROC_PIDFILEPORTVNODEPATHINFO: u32 = 2;
+pub const PROC_PIDFILEPORTSOCKETINFO: u32 = 3;
+pub const PROC_PIDFILEPORTPSHMINFO: u32 = 5;
+pub const PROC_PIDFILEPORTPIPEINFO: u32 = 6;
 
 /// Exact LP64 wire sizes (`bytes`) for M81 descriptor & fileport introspection records.
 pub const SIZEOF_PROC_FDINFO: usize = 8;
 pub const SIZEOF_PROC_FILEPORTINFO: usize = 8;
 pub const SIZEOF_PROC_FDCHANNELINFO: usize = 24;
 pub const SIZEOF_PROC_FDGUARDINFO: usize = 24;
+pub const SIZEOF_PROC_FILEPORT_VNODEPATHINFO: usize = 1200;
+pub const SIZEOF_PROC_FILEPORT_SOCKETINFO: usize = 792;
+pub const SIZEOF_PROC_FILEPORT_PSHMINFO: usize = 1192;
+pub const SIZEOF_PROC_FILEPORT_PIPEINFO: usize = 184;
 
 /// Byte offsets within 24-byte `PROC_PIDFDCHANNELINFO` wire payload.
 pub const FDCHANNEL_OFF_OPEN_FLAGS: usize = 0;

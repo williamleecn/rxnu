@@ -351,10 +351,15 @@ impl RamFs {
         if callnum == PROC_INFO_CALL_SETCONTROL {
             return self.handle_proc_setcontrol(proc, raw_pid, flavor, arg, buf_va, raw_bufsize);
         }
+        if callnum == crate::fdinfo_ext_consts::PROC_INFO_CALL_PIDFILEPORTINFO {
+            return self.fdinfo_ext.handle_pidfileportinfo_bsd(
+                proc, raw_pid, flavor as u32, arg, buf_va, frame.arg5_r9,
+            );
+        }
         if callnum == PROC_INFO_CALL_PIDDYNKQUEUEINFO {
             if buf_va == 0 && frame.arg5_r9 != 0 { return Err(Errno::Efault); }
             let pid = if raw_pid == 0 { proc.pid } else if raw_pid > 0 { raw_pid as u32 } else { return Err(Errno::Einval); };
-            let meta_snap = self.proc_signals.lock().get(&pid).ok_or(Errno::Esrch)?.clone_snapshot();
+            let meta_snap = self.proc_signals.read().get(&pid).ok_or(Errno::Esrch)?.clone_snapshot();
             let bufsize = if buf_va == 0 { 0 } else { raw_bufsize.min(131072) };
             let (bytes, ret) = wq_fdext_p65::query_proc_dynkqueueinfo(self, pid, &meta_snap, arg, flavor, bufsize)?;
             if buf_va != 0 && !bytes.is_empty() {

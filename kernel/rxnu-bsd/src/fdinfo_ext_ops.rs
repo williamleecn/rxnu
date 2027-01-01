@@ -18,6 +18,9 @@ use crate::vfs::FdEntry;
 
 use super::ProcFdInfoExtSubsystem;
 
+#[path = "fdinfo_ext_fileport.rs"]
+mod fdinfo_ext_fileport;
+
 impl ProcFdInfoExtSubsystem {
     fn resolve_target_fd_entry(
         proc: &BsdProcess,
@@ -29,7 +32,7 @@ impl ProcFdInfoExtSubsystem {
             return Ok((ent, None));
         }
         let (fds_arc, task_opt) = {
-            let g = proc.vfs.proc_signals.lock();
+            let g = proc.vfs.proc_signals.read();
             let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
             (meta.fds.upgrade().ok_or(Errno::Ebadf)?, meta.task.upgrade())
         };
@@ -45,7 +48,7 @@ impl ProcFdInfoExtSubsystem {
         let task_opt = if target_pid == proc.pid {
             None
         } else {
-            let g = proc.vfs.proc_signals.lock();
+            let g = proc.vfs.proc_signals.read();
             let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
             Some(meta.task.upgrade().ok_or(Errno::Esrch)?)
         };
@@ -157,7 +160,7 @@ impl ProcFdInfoExtSubsystem {
                         Self::encode_fdtable_fds_raw(&proc.fds.lock())
                     } else {
                         let fds_arc = {
-                            let g = proc.vfs.proc_signals.lock();
+                            let g = proc.vfs.proc_signals.read();
                             let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
                             meta.fds.upgrade()
                         };
@@ -183,7 +186,7 @@ impl ProcFdInfoExtSubsystem {
                     } else {
                         self.fileport_list_calls.fetch_add(1, Ordering::Relaxed);
                         let task_arc = {
-                            let g = proc.vfs.proc_signals.lock();
+                            let g = proc.vfs.proc_signals.read();
                             let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
                             meta.task.upgrade()
                         };
@@ -297,40 +300,100 @@ impl ProcFdInfoExtSubsystem {
                 }
             }
 
-            PROC_INFO_CALL_PIDFILEPORTINFO => {
-                let port_raw = arg as u32;
-                let (ent, task_opt) =
-                    Self::resolve_target_fileport_entry(proc, target_pid, port_raw)?;
-                match flavor {
-                    PROC_PIDFDCHANNELINFO => {
-                        self.fd_channel_queries.fetch_add(1, Ordering::Relaxed);
-                        let wire =
-                            Self::encode_channel_info_from_entry(proc, task_opt.as_deref(), &ent)?;
-                        if buffer_va == 0 {
-                            return Ok(SIZEOF_PROC_FDCHANNELINFO as i64);
-                        }
-                        if eff_bufsize < SIZEOF_PROC_FDCHANNELINFO {
-                            return Err(Errno::Einval);
-                        }
-                        Self::write_user_bytes(proc, buffer_va, &wire)?;
-                        Ok(SIZEOF_PROC_FDCHANNELINFO as i64)
-                    }
-                    PROC_PIDFDGUARDINFO => {
-                        self.fd_guard_queries.fetch_add(1, Ordering::Relaxed);
-                        let wire = Self::encode_guard_info_from_entry(&ent);
-                        if buffer_va == 0 {
-                            return Ok(SIZEOF_PROC_FDGUARDINFO as i64);
-                        }
-                        if eff_bufsize < SIZEOF_PROC_FDGUARDINFO {
-                            return Err(Errno::Einval);
-                        }
-                        Self::write_user_bytes(proc, buffer_va, &wire)?;
-                        Ok(SIZEOF_PROC_FDGUARDINFO as i64)
-                    }
-                    _ => Err(Errno::Einval),
-                }
-            }
+            PROC_INFO_CALL_PIDFILEPORTINFO => self.dispatch_pidfileportinfo(
+                proc, target_pid, flavor, arg as u32, buffer_va, eff_bufsize,
+            ),
 
+            _ => Err(Errno::Einval),
+        }
+    }
+
+    /// Handles 6-argument Darwin BSD `#336 proc_info(PROC_INFO_CALL_PIDFILEPORTINFO, pid, flavor, fileport, buffer, buffersize)`.
+    pub fn handle_pidfileportinfo_bsd(
+        &self,
+        proc: &BsdProcess,
+        raw_pid: i32,
+        flavor: u32,
+        arg: u64,
+        buffer_va: u64,
+        raw_buffersize: u64,
+    ) -> BsdResult<i64> {
+        if buffer_va == 0 && raw_buffersize != 0 {
+            return Err(Errno::Efault);
+        }
+        if buffer_va != 0 && (raw_buffersize as i32) < 0 {
+            return Err(Errno::Einval);
+        }
+        let target_pid = if raw_pid == 0 {
+            proc.pid
+        } else if raw_pid > 0 {
+            raw_pid as u32
+        } else {
+            return Err(Errno::Esrch);
+        };
+        let eff_bufsize = if buffer_va == 0 {
+            0usize
+        } else {
+            (raw_buffersize as u32 as usize).min(PROC_FDINFO_MAX_BUFFER_BYTES)
+        };
+        self.dispatch_pidfileportinfo(proc, target_pid, flavor, arg as u32, buffer_va, eff_bufsize)
+    }
+
+    fn dispatch_pidfileportinfo(
+        &self,
+        proc: &BsdProcess,
+        target_pid: u32,
+        flavor: u32,
+        port_raw: u32,
+        buffer_va: u64,
+        eff_bufsize: usize,
+    ) -> BsdResult<i64> {
+        let (ent, task_opt) = Self::resolve_target_fileport_entry(proc, target_pid, port_raw)?;
+        match flavor {
+            PROC_PIDFILEPORTVNODEPATHINFO => {
+                if buffer_va == 0 { return Ok(SIZEOF_PROC_FILEPORT_VNODEPATHINFO as i64); }
+                if eff_bufsize < SIZEOF_PROC_FILEPORT_VNODEPATHINFO { return Err(Errno::Enomem); }
+                let wire = fdinfo_ext_fileport::encode_fileport_vnodepathinfo(proc, target_pid, &ent)?;
+                Self::write_user_bytes(proc, buffer_va, &wire)?;
+                Ok(wire.len() as i64)
+            }
+            PROC_PIDFILEPORTSOCKETINFO => {
+                if buffer_va == 0 { return Ok(SIZEOF_PROC_FILEPORT_SOCKETINFO as i64); }
+                if eff_bufsize < SIZEOF_PROC_FILEPORT_SOCKETINFO { return Err(Errno::Enomem); }
+                let wire = fdinfo_ext_fileport::encode_fileport_socketinfo(proc, target_pid, &ent)?;
+                Self::write_user_bytes(proc, buffer_va, &wire)?;
+                Ok(wire.len() as i64)
+            }
+            PROC_PIDFILEPORTPSHMINFO => {
+                if buffer_va == 0 { return Ok(SIZEOF_PROC_FILEPORT_PSHMINFO as i64); }
+                if eff_bufsize < SIZEOF_PROC_FILEPORT_PSHMINFO { return Err(Errno::Enomem); }
+                let wire = fdinfo_ext_fileport::encode_fileport_pshminfo(proc, target_pid, &ent)?;
+                Self::write_user_bytes(proc, buffer_va, &wire)?;
+                Ok(wire.len() as i64)
+            }
+            PROC_PIDFILEPORTPIPEINFO => {
+                if buffer_va == 0 { return Ok(SIZEOF_PROC_FILEPORT_PIPEINFO as i64); }
+                if eff_bufsize < SIZEOF_PROC_FILEPORT_PIPEINFO { return Err(Errno::Enomem); }
+                let wire = fdinfo_ext_fileport::encode_fileport_pipeinfo(proc, target_pid, &ent)?;
+                Self::write_user_bytes(proc, buffer_va, &wire)?;
+                Ok(wire.len() as i64)
+            }
+            PROC_PIDFDCHANNELINFO => {
+                self.fd_channel_queries.fetch_add(1, Ordering::Relaxed);
+                let wire = Self::encode_channel_info_from_entry(proc, task_opt.as_deref(), &ent)?;
+                if buffer_va == 0 { return Ok(SIZEOF_PROC_FDCHANNELINFO as i64); }
+                if eff_bufsize < SIZEOF_PROC_FDCHANNELINFO { return Err(Errno::Einval); }
+                Self::write_user_bytes(proc, buffer_va, &wire)?;
+                Ok(SIZEOF_PROC_FDCHANNELINFO as i64)
+            }
+            PROC_PIDFDGUARDINFO => {
+                self.fd_guard_queries.fetch_add(1, Ordering::Relaxed);
+                let wire = Self::encode_guard_info_from_entry(&ent);
+                if buffer_va == 0 { return Ok(SIZEOF_PROC_FDGUARDINFO as i64); }
+                if eff_bufsize < SIZEOF_PROC_FDGUARDINFO { return Err(Errno::Einval); }
+                Self::write_user_bytes(proc, buffer_va, &wire)?;
+                Ok(SIZEOF_PROC_FDGUARDINFO as i64)
+            }
             _ => Err(Errno::Einval),
         }
     }

@@ -356,9 +356,23 @@ impl IokitMigServer {
                 words.clear();
                 words.extend_from_slice(&w[..out_cnt]);
             }
+            25 if cnt >= 4 => {
+                // TASK_WAIT_STATE_INFO (4 words: total_wait_state_time, total_wait_sfi_state_time)
+                words.truncate(4);
+            }
             28 if cnt >= 1 => {
                 // `TASK_FLAGS_INFO` (`0x1c`): `TF_LP64 (0x1) | TF_64B_DATA (0x2)` for 64-bit Darwin x86_64 tasks.
                 words[0] = 0x3;
+                words.truncate(1);
+            }
+            32 if cnt >= 1 => {
+                // TASK_SECURITY_CONFIG_INFO (1 word)
+                words[0] = 0;
+                words.truncate(1);
+            }
+            33 if cnt >= 1 => {
+                // TASK_IPC_SPACE_POLICY_INFO (1 word)
+                words[0] = 0;
                 words.truncate(1);
             }
             1..=64 => {}

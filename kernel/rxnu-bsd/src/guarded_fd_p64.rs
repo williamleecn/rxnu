@@ -280,17 +280,24 @@ impl GuardedFdSubsystem {
 
     /// Returns chronologically ordered (`oldest..=newest`) recorded `EXC_GUARD` events from the ring.
     pub fn recent_violations(&self) -> Vec<GuardViolationEvent> {
-        self.ring.lock().snapshot()
+        if self.recorded_violations.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        self.ring.read().snapshot()
     }
 
     /// Returns the most recently recorded `GuardViolationEvent`, if any.
     pub fn last_violation(&self) -> Option<GuardViolationEvent> {
-        self.ring.lock().last()
+        if self.recorded_violations.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.ring.read().last()
     }
 
     /// Returns the number of events currently retained in the 32-entry ring buffer (`0..=32`).
+    #[inline]
     pub fn violation_ring_len(&self) -> usize {
-        self.ring.lock().len()
+        self.recorded_violations.load(Ordering::Acquire)
     }
 
     #[inline]

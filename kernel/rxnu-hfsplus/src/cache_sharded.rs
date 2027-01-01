@@ -1,18 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! 16-Shard 64-Byte Cache-Line-Aligned Volume Caches for `HfsPlusVolume`.
+//! 16-Shard 64-Byte Cache-Line-Aligned `IrqRwLock` Volume Caches for `HfsPlusVolume`.
 //!
 //! Eliminates single-lock serialization across concurrent HFS+ `.dmg`/`.img` (`DiskImages2`)
 //! readers by partitioning every metadata, block, directory, and `decmpfs` cache into
-//! `HFSPLUS_CACHE_SHARDS` (16) `#[repr(align(64))]` shards hashed with SplitMix64 / FNV-1a.
+//! `HFSPLUS_CACHE_SHARDS` (16) `#[repr(align(64))]` `IrqRwLock` shards hashed with
+//! SplitMix64 / FNV-1a, paired with `total_entries: AtomicUsize` zero-lock empty fast-paths.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 
 use crate::cache::{
     BlockLruCache, BTreeNodeLruCache, DecmpfsChunkLruCache, DecmpfsLruCache, DecmpfsScratchPool,
@@ -68,12 +69,12 @@ pub fn shard_idx_parent_name(parent_cnid: u32, name: &str) -> usize {
 }
 
 #[repr(align(64))]
-pub(crate) struct AlignedCacheShard<T>(pub(crate) IrqSpinLock<T>);
+pub(crate) struct AlignedCacheShard<T>(pub(crate) IrqRwLock<T>);
 
 impl<T> AlignedCacheShard<T> {
     #[inline]
     pub(crate) const fn new(inner: T) -> Self {
-        Self(IrqSpinLock::new(inner))
+        Self(IrqRwLock::new(inner))
     }
 
     #[inline]
@@ -97,6 +98,15 @@ impl<T> AlignedRwShard<T> {
     }
 }
 
+#[inline]
+fn track_len_delta(counter: &AtomicUsize, before: usize, after: usize) {
+    if after > before {
+        counter.fetch_add(after - before, Ordering::Release);
+    } else if after < before {
+        counter.fetch_sub(before - after, Ordering::Release);
+    }
+}
+
 /// Runtime shard alignment and address snapshot for `HfsPlusVolume`'s 9 sharded caches.
 #[derive(Debug, Clone, Copy)]
 pub struct HfsPlusCacheShardLayout {
@@ -113,6 +123,7 @@ pub struct HfsPlusCacheShardLayout {
 }
 
 pub(crate) struct ShardedBlockCache {
+    total_entries: AtomicUsize,
     shards: [AlignedCacheShard<BlockLruCache>; HFSPLUS_CACHE_SHARDS],
 }
 
@@ -120,6 +131,7 @@ impl ShardedBlockCache {
     pub(crate) fn new() -> Self {
         let per_shard = BLOCK_CACHE_CAPACITY.div_ceil(HFSPLUS_CACHE_SHARDS).max(4);
         Self {
+            total_entries: AtomicUsize::new(0),
             shards: core::array::from_fn(|_| {
                 AlignedCacheShard::new(BlockLruCache::with_capacity(per_shard))
             }),
@@ -127,13 +139,25 @@ impl ShardedBlockCache {
     }
 
     #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_entries.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
     pub(crate) fn get(&self, blk: u32) -> Option<Arc<[u8]>> {
-        self.shards[shard_idx_u64(blk as u64)].0.lock().get(blk)
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.shards[shard_idx_u64(blk as u64)].0.read().get(blk)
     }
 
     #[inline]
     pub(crate) fn insert(&self, blk: u32, data: Arc<[u8]>) {
-        self.shards[shard_idx_u64(blk as u64)].0.lock().insert(blk, data);
+        let mut g = self.shards[shard_idx_u64(blk as u64)].0.write();
+        let before = g.len();
+        g.insert(blk, data);
+        track_len_delta(&self.total_entries, before, g.len());
     }
 
     #[inline]
@@ -143,6 +167,7 @@ impl ShardedBlockCache {
 }
 
 pub(crate) struct ShardedBTreeNodeCache {
+    total_entries: AtomicUsize,
     shards: [AlignedCacheShard<BTreeNodeLruCache>; HFSPLUS_CACHE_SHARDS],
 }
 
@@ -150,6 +175,7 @@ impl ShardedBTreeNodeCache {
     pub(crate) fn new() -> Self {
         let per_shard = BTREE_NODE_CACHE_CAPACITY.div_ceil(HFSPLUS_CACHE_SHARDS).max(4);
         Self {
+            total_entries: AtomicUsize::new(0),
             shards: core::array::from_fn(|_| {
                 AlignedCacheShard::new(BTreeNodeLruCache::with_capacity(per_shard))
             }),
@@ -157,16 +183,25 @@ impl ShardedBTreeNodeCache {
     }
 
     #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_entries.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
     pub(crate) fn get(&self, key: (u32, u32)) -> Option<Arc<[u8]>> {
-        self.shards[shard_idx_pair_u32(key.0, key.1)].0.lock().get(key)
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.shards[shard_idx_pair_u32(key.0, key.1)].0.read().get(key)
     }
 
     #[inline]
     pub(crate) fn insert(&self, key: (u32, u32), data: Arc<[u8]>) {
-        self.shards[shard_idx_pair_u32(key.0, key.1)]
-            .0
-            .lock()
-            .insert(key, data);
+        let mut g = self.shards[shard_idx_pair_u32(key.0, key.1)].0.write();
+        let before = g.len();
+        g.insert(key, data);
+        track_len_delta(&self.total_entries, before, g.len());
     }
 
     #[inline]
@@ -176,6 +211,7 @@ impl ShardedBTreeNodeCache {
 }
 
 pub(crate) struct ShardedDentryCache {
+    total_entries: AtomicUsize,
     shards: [AlignedCacheShard<DentryLruCache>; HFSPLUS_CACHE_SHARDS],
 }
 
@@ -183,6 +219,7 @@ impl ShardedDentryCache {
     pub(crate) fn new() -> Self {
         let per_shard = DENTRY_CACHE_CAPACITY.div_ceil(HFSPLUS_CACHE_SHARDS).max(4);
         Self {
+            total_entries: AtomicUsize::new(0),
             shards: core::array::from_fn(|_| {
                 AlignedCacheShard::new(DentryLruCache::with_capacity(per_shard))
             }),
@@ -190,17 +227,29 @@ impl ShardedDentryCache {
     }
 
     #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.total_entries.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
     pub(crate) fn get(&self, parent: u32, seg: &str) -> Option<Option<(String, HfsNodeInfo)>> {
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.shards[shard_idx_parent_name(parent, seg)]
             .0
-            .lock()
+            .read()
             .get(parent, seg)
     }
 
     #[inline]
     pub(crate) fn insert(&self, parent: u32, seg: String, val: Option<(String, HfsNodeInfo)>) {
         let idx = shard_idx_parent_name(parent, &seg);
-        self.shards[idx].0.lock().insert(parent, seg, val);
+        let mut g = self.shards[idx].0.write();
+        let before = g.len();
+        g.insert(parent, seg, val);
+        track_len_delta(&self.total_entries, before, g.len());
     }
 
     #[inline]
@@ -210,6 +259,8 @@ impl ShardedDentryCache {
 }
 
 pub(crate) struct ShardedPathCache {
+    total_entries: AtomicUsize,
+    empty_misses: AtomicU64,
     shards: [AlignedCacheShard<PathLruCache>; HFSPLUS_CACHE_SHARDS],
 }
 
@@ -218,6 +269,8 @@ impl ShardedPathCache {
         let pos_cap = PATH_CACHE_CAPACITY.div_ceil(HFSPLUS_CACHE_SHARDS).max(4);
         let neg_cap = NEGATIVE_PATH_CACHE_CAPACITY.div_ceil(HFSPLUS_CACHE_SHARDS).max(4);
         Self {
+            total_entries: AtomicUsize::new(0),
+            empty_misses: AtomicU64::new(0),
             shards: core::array::from_fn(|_| {
                 AlignedCacheShard::new(PathLruCache::with_capacity(pos_cap, neg_cap))
             }),
@@ -226,37 +279,50 @@ impl ShardedPathCache {
 
     #[inline]
     pub(crate) fn get(&self, follow_leaf: bool, path: &str) -> Option<Option<(String, HfsNodeInfo)>> {
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            self.empty_misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         self.shards[shard_idx_str(path)]
             .0
-            .lock()
+            .read()
             .get(follow_leaf, path)
     }
 
     #[inline]
     pub(crate) fn insert(&self, follow_leaf: bool, path: String, val: Option<(String, HfsNodeInfo)>) {
         let idx = shard_idx_str(&path);
-        self.shards[idx].0.lock().insert(follow_leaf, path, val);
+        let mut g = self.shards[idx].0.write();
+        let before = g.len();
+        g.insert(follow_leaf, path, val);
+        track_len_delta(&self.total_entries, before, g.len());
     }
 
     #[inline]
     pub(crate) fn insert_negative_both(&self, path: &str, follow_leaf: bool, also_other: bool) {
         let idx = shard_idx_str(path);
-        let mut g = self.shards[idx].0.lock();
+        let mut g = self.shards[idx].0.write();
+        let before = g.len();
         g.insert(follow_leaf, String::from(path), None);
         if also_other {
             g.insert(!follow_leaf, String::from(path), None);
         }
+        track_len_delta(&self.total_entries, before, g.len());
     }
 
     #[inline]
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64, u64) {
+        let em = self.empty_misses.load(Ordering::Relaxed);
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return (0, 0, 0, 0, em);
+        }
         let mut pos_len = 0usize;
         let mut neg_len = 0usize;
         let mut pos_hits = 0u64;
         let mut neg_hits = 0u64;
-        let mut misses = 0u64;
+        let mut misses = em;
         for s in &self.shards {
-            let (pl, nl, ph, nh, m) = s.0.lock().stats();
+            let (pl, nl, ph, nh, m) = s.0.read().stats();
             pos_len += pl;
             neg_len += nl;
             pos_hits += ph;
@@ -273,6 +339,7 @@ impl ShardedPathCache {
 }
 
 pub(crate) struct ShardedDirCache {
+    total_entries: AtomicUsize,
     shards: [AlignedCacheShard<DirLruCache>; HFSPLUS_CACHE_SHARDS],
 }
 
@@ -280,6 +347,7 @@ impl ShardedDirCache {
     pub(crate) fn new() -> Self {
         let per_shard = DIR_CACHE_CAPACITY.div_ceil(HFSPLUS_CACHE_SHARDS).max(4);
         Self {
+            total_entries: AtomicUsize::new(0),
             shards: core::array::from_fn(|_| {
                 AlignedCacheShard::new(DirLruCache::with_capacity(per_shard))
             }),
@@ -288,20 +356,23 @@ impl ShardedDirCache {
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.0.lock().len()).sum()
+        self.total_entries.load(Ordering::Acquire)
     }
 
     #[inline]
     pub(crate) fn get(&self, dir_cnid: u32) -> Option<Arc<[HfsDirEntry]>> {
-        self.shards[shard_idx_u64(dir_cnid as u64)].0.lock().get(dir_cnid)
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.shards[shard_idx_u64(dir_cnid as u64)].0.read().get(dir_cnid)
     }
 
     #[inline]
     pub(crate) fn insert(&self, dir_cnid: u32, entries: Arc<[HfsDirEntry]>) {
-        self.shards[shard_idx_u64(dir_cnid as u64)]
-            .0
-            .lock()
-            .insert(dir_cnid, entries);
+        let mut g = self.shards[shard_idx_u64(dir_cnid as u64)].0.write();
+        let before = g.len();
+        g.insert(dir_cnid, entries);
+        track_len_delta(&self.total_entries, before, g.len());
     }
 
     #[inline]
@@ -311,6 +382,8 @@ impl ShardedDirCache {
 }
 
 pub(crate) struct ShardedDecmpfsCache {
+    total_entries: AtomicUsize,
+    read_hits: AtomicU64,
     shards: [AlignedCacheShard<DecmpfsLruCache>; HFSPLUS_CACHE_SHARDS],
 }
 
@@ -320,6 +393,8 @@ impl ShardedDecmpfsCache {
             .div_ceil(HFSPLUS_CACHE_SHARDS)
             .max(4 * DECMPFS_CHUNK_SIZE);
         Self {
+            total_entries: AtomicUsize::new(0),
+            read_hits: AtomicU64::new(0),
             shards: core::array::from_fn(|_| {
                 AlignedCacheShard::new(DecmpfsLruCache::with_max_bytes(per_shard_bytes))
             }),
@@ -328,25 +403,36 @@ impl ShardedDecmpfsCache {
 
     #[inline]
     pub(crate) fn get(&self, cnid: u32) -> Option<Arc<[u8]>> {
-        self.shards[shard_idx_u64(cnid as u64)].0.lock().get(cnid)
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let hit = self.shards[shard_idx_u64(cnid as u64)].0.read().peek(cnid);
+        if hit.is_some() {
+            self.read_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
     }
 
     #[inline]
     pub(crate) fn insert(&self, cnid: u32, data: Arc<[u8]>) -> bool {
-        self.shards[shard_idx_u64(cnid as u64)]
-            .0
-            .lock()
-            .insert(cnid, data)
+        let mut g = self.shards[shard_idx_u64(cnid as u64)].0.write();
+        let before = g.len();
+        let ok = g.insert(cnid, data);
+        track_len_delta(&self.total_entries, before, g.len());
+        ok
     }
 
     #[inline]
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return (0, 0, 0, 0);
+        }
         let mut files = 0usize;
         let mut bytes = 0usize;
-        let mut hits = 0u64;
+        let mut hits = self.read_hits.load(Ordering::Relaxed);
         let mut misses = 0u64;
         for s in &self.shards {
-            let (f, b, h, m) = s.0.lock().stats();
+            let (f, b, h, m) = s.0.read().stats();
             files += f;
             bytes += b;
             hits += h;
@@ -362,6 +448,8 @@ impl ShardedDecmpfsCache {
 }
 
 pub(crate) struct ShardedDecmpfsChunkCache {
+    total_entries: AtomicUsize,
+    read_hits: AtomicU64,
     shards: [AlignedCacheShard<DecmpfsChunkLruCache>; HFSPLUS_CACHE_SHARDS],
 }
 
@@ -371,6 +459,8 @@ impl ShardedDecmpfsChunkCache {
             .div_ceil(HFSPLUS_CACHE_SHARDS)
             .max(4 * DECMPFS_CHUNK_SIZE);
         Self {
+            total_entries: AtomicUsize::new(0),
+            read_hits: AtomicU64::new(0),
             shards: core::array::from_fn(|_| {
                 AlignedCacheShard::new(DecmpfsChunkLruCache::with_max_bytes(per_shard_bytes))
             }),
@@ -379,25 +469,35 @@ impl ShardedDecmpfsChunkCache {
 
     #[inline]
     pub(crate) fn get(&self, key: (u32, u32)) -> Option<Arc<[u8]>> {
-        self.shards[shard_idx_pair_u32(key.0, key.1)].0.lock().get(key)
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let hit = self.shards[shard_idx_pair_u32(key.0, key.1)].0.read().peek(key);
+        if hit.is_some() {
+            self.read_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
     }
 
     #[inline]
     pub(crate) fn insert(&self, key: (u32, u32), data: Arc<[u8]>) {
-        self.shards[shard_idx_pair_u32(key.0, key.1)]
-            .0
-            .lock()
-            .insert(key, data);
+        let mut g = self.shards[shard_idx_pair_u32(key.0, key.1)].0.write();
+        let before = g.len();
+        g.insert(key, data);
+        track_len_delta(&self.total_entries, before, g.len());
     }
 
     #[inline]
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return (0, 0, 0, 0);
+        }
         let mut chunks = 0usize;
         let mut bytes = 0usize;
-        let mut hits = 0u64;
+        let mut hits = self.read_hits.load(Ordering::Relaxed);
         let mut misses = 0u64;
         for s in &self.shards {
-            let (c, b, h, m) = s.0.lock().stats();
+            let (c, b, h, m) = s.0.read().stats();
             chunks += c;
             bytes += b;
             hits += h;
@@ -428,14 +528,14 @@ impl ShardedDecmpfsScratchPool {
     #[inline]
     pub(crate) fn take(&self) -> (usize, Vec<u8>, Vec<u8>) {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) & (HFSPLUS_CACHE_SHARDS - 1);
-        let (comp, decomp) = self.shards[idx].0.lock().take();
+        let (comp, decomp) = self.shards[idx].0.write().take();
         (idx, comp, decomp)
     }
 
     #[inline]
     pub(crate) fn put(&self, idx: usize, comp: Vec<u8>, decomp: Vec<u8>) {
         let shard = idx & (HFSPLUS_CACHE_SHARDS - 1);
-        self.shards[shard].0.lock().put(comp, decomp);
+        self.shards[shard].0.write().put(comp, decomp);
     }
 
     #[inline]
@@ -447,6 +547,7 @@ impl ShardedDecmpfsScratchPool {
 type RsrcTableEntry = (DecmpfsCodec, usize, Arc<[(u64, u32)]>);
 
 pub(crate) struct ShardedDecmpfsRsrcIndex {
+    total_entries: AtomicUsize,
     per_shard_cap: usize,
     shards: [AlignedRwShard<BTreeMap<u32, RsrcTableEntry>>; HFSPLUS_CACHE_SHARDS],
 }
@@ -457,6 +558,7 @@ impl ShardedDecmpfsRsrcIndex {
             .div_ceil(HFSPLUS_CACHE_SHARDS)
             .max(4);
         Self {
+            total_entries: AtomicUsize::new(0),
             per_shard_cap,
             shards: core::array::from_fn(|_| AlignedRwShard::new(BTreeMap::new())),
         }
@@ -464,6 +566,9 @@ impl ShardedDecmpfsRsrcIndex {
 
     #[inline]
     pub(crate) fn get(&self, cnid: u32) -> Option<RsrcTableEntry> {
+        if self.total_entries.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.shards[shard_idx_u64(cnid as u64)]
             .0
             .read()
@@ -480,12 +585,14 @@ impl ShardedDecmpfsRsrcIndex {
         chunks: Arc<[(u64, u32)]>,
     ) {
         let mut tables = self.shards[shard_idx_u64(cnid as u64)].0.write();
+        let before = tables.len();
         if !tables.contains_key(&cnid) && tables.len() >= self.per_shard_cap {
             if let Some(&evict_cnid) = tables.keys().next() {
                 tables.remove(&evict_cnid);
             }
         }
         tables.insert(cnid, (codec, uncomp_sz, chunks));
+        track_len_delta(&self.total_entries, before, tables.len());
     }
 
     #[inline]

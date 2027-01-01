@@ -87,6 +87,21 @@ impl IokitMigServer {
                     words[11] = 63;
                     words.truncate(28);
                 }
+                10 if cnt >= 5 => {
+                    // THREAD_SCHED_TIMESHARE_INFO: max_pri, base_pri, cur_pri, depressed, depress_pri
+                    words[..5].copy_from_slice(&[63, 31, 31, 0, 0]);
+                    words.truncate(5);
+                }
+                11 if cnt >= 5 => {
+                    // THREAD_SCHED_RR_INFO: max_pri, base_pri, quantum, depressed, depress_pri
+                    words[..5].copy_from_slice(&[63, 31, 10, 0, 0]);
+                    words.truncate(5);
+                }
+                12 if cnt >= 3 => {
+                    // THREAD_SCHED_FIFO_INFO: max_pri, base_pri, depressed
+                    words[..3].copy_from_slice(&[63, 31, 0]);
+                    words.truncate(3);
+                }
                 _ => {}
             }
         }
@@ -108,13 +123,7 @@ impl IokitMigServer {
             return Ok(Self::encode_single_port_complex_reply(req_hdr, pn, None));
         }
         if which == TASK_BOOTSTRAP_PORT && target.pid != 1 {
-            if let Some(root_bp) = self
-                .host_special_ports
-                .lock()
-                .get(&TASK_BOOTSTRAP_PORT)
-                .filter(|p| p.is_active())
-                .cloned()
-            {
+            if let Some(root_bp) = self.get_host_special_port(TASK_BOOTSTRAP_PORT) {
                 let pn = caller.ipc.lock().insert_send_right(root_bp)?;
                 return Ok(Self::encode_single_port_complex_reply(req_hdr, pn, None));
             }

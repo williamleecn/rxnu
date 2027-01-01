@@ -13,12 +13,12 @@ pub use self::apic_smp_timer_p64::*;
 
 use crate::io::IoMem;
 use crate::mm::{alloc_contiguous_phys, KERNEL_PMAP};
-use crate::sync::{IrqSpinLock, WaitQueue};
+use crate::sync::{IrqRwLock, WaitQueue};
 use crate::HalError;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 use rxnu_boot_proto::PHYS_DIRECT_MAP_BASE;
 
@@ -60,7 +60,7 @@ const AP_TRAMPOLINE_CODE: [u8; 143] = [
 ];
 
 static LAPIC_MMIO_VADDR: AtomicU64 = AtomicU64::new(0);
-static LAPIC_WINDOW_KEEPALIVE: IrqSpinLock<Option<IoMem>> = IrqSpinLock::new(None);
+static LAPIC_WINDOW_KEEPALIVE: IrqRwLock<Option<IoMem>> = IrqRwLock::new(None);
 static LAPIC_TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static ONLINE_CPU_COUNT: AtomicU32 = AtomicU32::new(1);
 static LAST_AP_APIC_ID: AtomicU32 = AtomicU32::new(0);
@@ -72,7 +72,8 @@ static SMP_IPI_RESULT: AtomicU64 = AtomicU64::new(0);
 static SMP_IPI_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub type MsiIrqHandler = fn(u8);
-static MSI_HANDLERS: IrqSpinLock<[Option<MsiIrqHandler>; 16]> = IrqSpinLock::new([None; 16]);
+static MSI_HANDLERS: IrqRwLock<[Option<MsiIrqHandler>; 16]> = IrqRwLock::new([None; 16]);
+static MSI_REGISTERED_MASK: AtomicU16 = AtomicU16::new(0);
 static MSI_DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
 static MSI_VECTOR_COUNTS: [AtomicU64; 16] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
@@ -87,7 +88,8 @@ static MSI_WAIT_QUEUES: [WaitQueue; 16] = [
     WaitQueue::new(), WaitQueue::new(), WaitQueue::new(), WaitQueue::new(),
 ];
 pub type ApWorkCallback = fn(u8);
-static AP_WORK_CALLBACK: IrqSpinLock<Option<ApWorkCallback>> = IrqSpinLock::new(None);
+static AP_WORK_CALLBACK: IrqRwLock<Option<ApWorkCallback>> = IrqRwLock::new(None);
+static HAS_AP_WORK_CALLBACK: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 unsafe fn lapic_read(reg: usize) -> u32 {
@@ -171,7 +173,9 @@ pub fn register_msi_handler(vector: u8, handler: MsiIrqHandler) -> Result<(), Ha
     if vector < IRQ_VECTOR_PCIE_MSI_BASE || vector >= IRQ_VECTOR_PCIE_MSI_BASE + 16 {
         return Err(HalError::InvalidArgument);
     }
-    MSI_HANDLERS.lock()[(vector - IRQ_VECTOR_PCIE_MSI_BASE) as usize] = Some(handler);
+    let idx = (vector - IRQ_VECTOR_PCIE_MSI_BASE) as usize;
+    MSI_HANDLERS.write()[idx] = Some(handler);
+    MSI_REGISTERED_MASK.fetch_or(1u16 << idx, Ordering::Release);
     Ok(())
 }
 
@@ -184,13 +188,22 @@ pub(crate) fn handle_msi_interrupt(vector: u8) {
     if vector >= IRQ_VECTOR_PCIE_MSI_BASE && vector < IRQ_VECTOR_PCIE_MSI_BASE + 16 {
         let idx = (vector - IRQ_VECTOR_PCIE_MSI_BASE) as usize;
         MSI_VECTOR_COUNTS[idx].fetch_add(1, Ordering::AcqRel);
-        let h_opt = MSI_HANDLERS.lock()[idx];
+        if (MSI_REGISTERED_MASK.load(Ordering::Acquire) & (1u16 << idx)) == 0 {
+            lapic_eoi();
+            return;
+        }
+        let h_opt = MSI_HANDLERS.read()[idx];
         if let Some(h) = h_opt {
             h(vector);
         }
         let _ = MSI_WAIT_QUEUES[idx].wake_all();
     }
     lapic_eoi();
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn dispatch_msi_for_test(vector: u8) {
+    handle_msi_interrupt(vector);
 }
 
 pub fn msi_vector_count(vector: u8) -> u64 {
@@ -238,7 +251,8 @@ pub fn current_apic_id() -> u8 {
 }
 
 pub fn register_ap_work_callback(cb: ApWorkCallback) {
-    *AP_WORK_CALLBACK.lock() = Some(cb);
+    *AP_WORK_CALLBACK.write() = Some(cb);
+    HAS_AP_WORK_CALLBACK.store(true, Ordering::Release);
 }
 
 pub fn trigger_ap_work_steal_ipi(target_apic_id: u8) {
@@ -256,11 +270,20 @@ pub fn trigger_ap_work_steal_ipi(target_apic_id: u8) {
 
 pub(crate) fn handle_smp_work_steal_ipi() {
     let apic_id = current_apic_id();
-    let cb_opt = *AP_WORK_CALLBACK.lock();
+    let cb_opt = if HAS_AP_WORK_CALLBACK.load(Ordering::Acquire) {
+        *AP_WORK_CALLBACK.read()
+    } else {
+        None
+    };
     lapic_eoi();
     if let Some(cb) = cb_opt {
         cb(apic_id);
     }
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn dispatch_work_steal_ipi_for_test() {
+    handle_smp_work_steal_ipi();
 }
 
 pub(crate) fn handle_smp_ipi_on_ap() {

@@ -48,6 +48,26 @@ impl DecmpfsChunkLruCache {
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    #[inline]
+    pub fn peek(&self, key: (u32, u32)) -> Option<Arc<[u8]>> {
+        if let Some((fast_key, ref fast_arc)) = self.mru_fast {
+            if fast_key == key {
+                return Some(Arc::clone(fast_arc));
+            }
+        }
+        self.chunks.get(&key).map(|(_, data)| Arc::clone(data))
+    }
+
+    #[inline]
     pub fn stats(&self) -> (usize, usize, u64, u64) {
         (self.chunks.len(), self.total_bytes, self.hits, self.misses)
     }
@@ -210,11 +230,22 @@ impl DecmpfsLruCache {
     }
 
     #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    #[inline]
+    pub(crate) fn peek(&self, cnid: u32) -> Option<Arc<[u8]>> {
+        self.files.get(&cnid).cloned()
+    }
+
+    #[inline]
     pub(crate) fn stats(&self) -> (usize, usize, u64, u64) {
         (self.files.len(), self.total_bytes, self.hits, self.misses)
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn get(&mut self, cnid: u32) -> Option<Arc<[u8]>> {
         if let Some(b) = self.files.get(&cnid).cloned() {
             self.hits += 1;

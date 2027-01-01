@@ -27,7 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 /// Lock-free notification presence bitmask flags returned by [`IpcPort::notify_mask`].
 pub const NOTIFY_HAS_NO_SENDERS: u8 = 1 << 0;
@@ -35,13 +35,11 @@ pub const NOTIFY_HAS_DEAD_NAME: u8 = 1 << 1;
 pub const NOTIFY_HAS_SEND_POSSIBLE: u8 = 1 << 2;
 pub const NOTIFY_HAS_PORT_DESTROYED: u8 = 1 << 3;
 
-/// `IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>` paired with a `Drop`-synced `AtomicUsize` count.
-/// Any mutation performed through [`SyncedMsgQueue::lock`] (including direct sibling-module
-/// `push_front`/`push_back`/`pop_front`/`clear`/`mem::take`) automatically updates `count`
-/// with `Ordering::Release` before the spinlock is released, so lock-free queue-depth reads
-/// can never drift.
+/// `IrqRwLock<VecDeque<kmsg::QueuedKmsg>>` paired with a `Drop`-synced `AtomicUsize` count.
+/// Any mutation performed through [`SyncedMsgQueue::lock`] updates `count` with `Ordering::Release`
+/// before releasing the write guard; non-destructive peeks use shared [`SyncedMsgQueue::read`].
 pub(crate) struct SyncedMsgQueue {
-    inner: IrqSpinLock<VecDeque<kmsg::QueuedKmsg>>,
+    inner: IrqRwLock<VecDeque<kmsg::QueuedKmsg>>,
     count: AtomicUsize,
 }
 
@@ -49,7 +47,7 @@ impl SyncedMsgQueue {
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
-            inner: IrqSpinLock::new(VecDeque::new()),
+            inner: IrqRwLock::new(VecDeque::new()),
             count: AtomicUsize::new(0),
         }
     }
@@ -65,16 +63,21 @@ impl SyncedMsgQueue {
     }
 
     #[inline]
+    pub(crate) fn read(&self) -> IrqRwReadGuard<'_, VecDeque<kmsg::QueuedKmsg>> {
+        self.inner.read()
+    }
+
+    #[inline]
     pub(crate) fn lock(&self) -> SyncedMsgQueueGuard<'_> {
         SyncedMsgQueueGuard {
-            guard: self.inner.lock(),
+            guard: self.inner.write(),
             count: &self.count,
         }
     }
 }
 
 pub(crate) struct SyncedMsgQueueGuard<'a> {
-    guard: IrqSpinGuard<'a, VecDeque<kmsg::QueuedKmsg>>,
+    guard: IrqRwWriteGuard<'a, VecDeque<kmsg::QueuedKmsg>>,
     count: &'a AtomicUsize,
 }
 
@@ -101,10 +104,10 @@ impl Drop for SyncedMsgQueueGuard<'_> {
     }
 }
 
-/// `IrqSpinLock<Option<T>>` with a `Drop`-synced `AtomicBool` presence flag for lock-free
-/// notification checks (`0` spinlock acquisitions when no notification port is armed).
+/// `IrqRwLock<Option<T>>` with a `Drop`-synced `AtomicBool` presence flag for lock-free
+/// notification checks (`0` locks when no notification port is armed).
 pub(crate) struct TrackedNotifyOption<T> {
-    inner: IrqSpinLock<Option<T>>,
+    inner: IrqRwLock<Option<T>>,
     present: AtomicBool,
 }
 
@@ -112,7 +115,7 @@ impl<T> TrackedNotifyOption<T> {
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
-            inner: IrqSpinLock::new(None),
+            inner: IrqRwLock::new(None),
             present: AtomicBool::new(false),
         }
     }
@@ -123,16 +126,22 @@ impl<T> TrackedNotifyOption<T> {
     }
 
     #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn read(&self) -> IrqRwReadGuard<'_, Option<T>> {
+        self.inner.read()
+    }
+
+    #[inline]
     pub(crate) fn lock(&self) -> TrackedNotifyOptionGuard<'_, T> {
         TrackedNotifyOptionGuard {
-            guard: self.inner.lock(),
+            guard: self.inner.write(),
             present: &self.present,
         }
     }
 }
 
 pub(crate) struct TrackedNotifyOptionGuard<'a, T> {
-    guard: IrqSpinGuard<'a, Option<T>>,
+    guard: IrqRwWriteGuard<'a, Option<T>>,
     present: &'a AtomicBool,
 }
 
@@ -159,10 +168,10 @@ impl<T> Drop for TrackedNotifyOptionGuard<'_, T> {
     }
 }
 
-/// `IrqSpinLock<Vec<T>>` with a `Drop`-synced `AtomicBool` non-empty flag for lock-free
-/// watcher checks (`0` spinlock acquisitions when no watchers are registered).
+/// `IrqRwLock<Vec<T>>` with a `Drop`-synced `AtomicBool` non-empty flag for lock-free
+/// watcher checks (`0` locks when no watchers are registered).
 pub(crate) struct TrackedNotifyVec<T> {
-    inner: IrqSpinLock<Vec<T>>,
+    inner: IrqRwLock<Vec<T>>,
     present: AtomicBool,
 }
 
@@ -170,7 +179,7 @@ impl<T> TrackedNotifyVec<T> {
     #[inline]
     pub(crate) const fn new() -> Self {
         Self {
-            inner: IrqSpinLock::new(Vec::new()),
+            inner: IrqRwLock::new(Vec::new()),
             present: AtomicBool::new(false),
         }
     }
@@ -181,16 +190,21 @@ impl<T> TrackedNotifyVec<T> {
     }
 
     #[inline]
+    pub(crate) fn read(&self) -> IrqRwReadGuard<'_, Vec<T>> {
+        self.inner.read()
+    }
+
+    #[inline]
     pub(crate) fn lock(&self) -> TrackedNotifyVecGuard<'_, T> {
         TrackedNotifyVecGuard {
-            guard: self.inner.lock(),
+            guard: self.inner.write(),
             present: &self.present,
         }
     }
 }
 
 pub(crate) struct TrackedNotifyVecGuard<'a, T> {
-    guard: IrqSpinGuard<'a, Vec<T>>,
+    guard: IrqRwWriteGuard<'a, Vec<T>>,
     present: &'a AtomicBool,
 }
 
@@ -382,7 +396,7 @@ impl IpcPort {
         if self.mqueue.is_empty_acquire() {
             return None;
         }
-        let mq = self.mqueue.lock();
+        let mq = self.mqueue.read();
         let base_seqno = self.seqno.load(Ordering::Acquire);
         let (seqno, msgoff) = if req_seqno == 0 {
             (base_seqno, 0usize)

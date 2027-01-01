@@ -118,7 +118,10 @@ impl IpcPort {
     /// Returns the number of currently registered `MACH_NOTIFY_DEAD_NAME` watcher entries on `self`.
     #[inline]
     pub fn dead_name_watcher_count(&self) -> usize {
-        self.dead_name_watchers.lock().len()
+        if !self.dead_name_watchers.is_non_empty_fast() {
+            return 0;
+        }
+        self.dead_name_watchers.read().len()
     }
 
     /// Registers a `MACH_NOTIFY_NO_SENDERS` (`70`) send-once target on `self` (`xnu/osfmk/ipc/ipc_notify.c`).

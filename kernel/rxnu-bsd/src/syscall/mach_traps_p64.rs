@@ -4,6 +4,22 @@
 
 use super::*;
 
+use core::sync::atomic::{AtomicBool, AtomicUsize};
+use rxnu_hal::sync::IrqRwLock;
+
+#[derive(Clone)]
+struct SwapBackingEntry {
+    path: String,
+    _flags: i32,
+    _size: u64,
+    _priority: i32,
+}
+
+static BACKING_STORE_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static BACKING_STORE_RECOVERY_PID: AtomicUsize = AtomicUsize::new(0);
+static BACKING_STORE_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static BACKING_STORE_SWAPFILES: IrqRwLock<Vec<SwapBackingEntry>> = IrqRwLock::new(Vec::new());
+
 impl XnuSyscallRouter {
     pub(super) fn handle_trap_port_request_notification(
         &self,
@@ -386,7 +402,11 @@ impl XnuSyscallRouter {
                 }
                 KernReturn::Success.code() as i64
             }
-            48 | 49 | 52 | 53 | 96 => KernReturn::Failure.code() as i64,
+            48 => self.handle_trap_macx_swapon(proc, frame),
+            49 => self.handle_trap_macx_swapoff(proc, frame),
+            52 => self.handle_trap_macx_backing_store_suspend(proc, frame),
+            53 => self.handle_trap_macx_backing_store_recovery(proc, frame),
+            96 => self.handle_trap_debug_control_port_for_pid(proc, frame),
             _ => {
                 if proc.task.is_single_user_null_bootstrap() {
                     let c = ENOSYS_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -400,5 +420,172 @@ impl XnuSyscallRouter {
                 KernReturn::InvalidArgument.code() as i64
             }
         }
+    }
+
+    fn handle_trap_macx_swapon(&self, proc: &Arc<BsdProcess>, frame: &SyscallFrame) -> i64 {
+        if proc.euid.load(Ordering::Acquire) != 0 {
+            return KernReturn::NoAccess.code() as i64;
+        }
+        let filename_va = frame.arg0_rdi;
+        let flags = frame.arg1_rsi as i32;
+        let size = frame.arg2_rdx as i32;
+        let priority = frame.arg3_r10 as i32;
+        if filename_va == 0 || size < 0 {
+            return KernReturn::InvalidArgument.code() as i64;
+        }
+        let path = match proc.task.vm.lock().read_user_cstring(filename_va, 1024) {
+            Ok(p) => p,
+            Err(kr) => return kr.code() as i64,
+        };
+        if path.is_empty() || !path.starts_with('/') {
+            return KernReturn::InvalidArgument.code() as i64;
+        }
+        let st = match proc.vfs.stat_path_ex(&path, true) {
+            Ok(info) => info,
+            Err(_) => return KernReturn::Failure.code() as i64,
+        };
+        if (st.mode & 0o170000) != 0o100000 {
+            return KernReturn::InvalidArgument.code() as i64;
+        }
+        let effective_size = if size > 0 { size as u64 } else { st.size };
+        let mut table = BACKING_STORE_SWAPFILES.write();
+        if table.iter().any(|entry| entry.path == path) {
+            return KernReturn::NameExists.code() as i64;
+        }
+        table.push(SwapBackingEntry {
+            path,
+            _flags: flags,
+            _size: effective_size,
+            _priority: priority,
+        });
+        BACKING_STORE_ACTIVE_COUNT.store(table.len(), Ordering::Release);
+        KernReturn::Success.code() as i64
+    }
+
+    fn handle_trap_macx_swapoff(&self, proc: &Arc<BsdProcess>, frame: &SyscallFrame) -> i64 {
+        if proc.euid.load(Ordering::Acquire) != 0 {
+            return KernReturn::NoAccess.code() as i64;
+        }
+        let filename_va = frame.arg0_rdi;
+        if filename_va == 0 {
+            return KernReturn::InvalidArgument.code() as i64;
+        }
+        let path = match proc.task.vm.lock().read_user_cstring(filename_va, 1024) {
+            Ok(p) => p,
+            Err(kr) => return kr.code() as i64,
+        };
+        if path.is_empty() || !path.starts_with('/') {
+            return KernReturn::InvalidArgument.code() as i64;
+        }
+        let mut table = BACKING_STORE_SWAPFILES.write();
+        let Some(idx) = table.iter().position(|entry| entry.path == path) else {
+            return KernReturn::Failure.code() as i64;
+        };
+        table.remove(idx);
+        BACKING_STORE_ACTIVE_COUNT.store(table.len(), Ordering::Release);
+        KernReturn::Success.code() as i64
+    }
+
+    fn handle_trap_macx_backing_store_suspend(
+        &self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+    ) -> i64 {
+        if proc.euid.load(Ordering::Acquire) != 0 {
+            return KernReturn::NoAccess.code() as i64;
+        }
+        let suspend = (frame.arg0_rdi as i32) != 0;
+        BACKING_STORE_SUSPENDED.store(suspend, Ordering::Release);
+        KernReturn::Success.code() as i64
+    }
+
+    fn handle_trap_macx_backing_store_recovery(
+        &self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+    ) -> i64 {
+        if proc.euid.load(Ordering::Acquire) != 0 {
+            return KernReturn::NoAccess.code() as i64;
+        }
+        let pid = frame.arg0_rdi as i32;
+        if pid < 0 {
+            return KernReturn::InvalidArgument.code() as i64;
+        }
+        BACKING_STORE_RECOVERY_PID.store(pid as usize, Ordering::Release);
+        KernReturn::Success.code() as i64
+    }
+
+    fn handle_trap_debug_control_port_for_pid(
+        &self,
+        proc: &Arc<BsdProcess>,
+        frame: &SyscallFrame,
+    ) -> i64 {
+        let target_tport = PortName(frame.arg0_rdi as u32);
+        let pid = frame.arg1_rsi as i32;
+        let port_out_va = frame.arg2_rdx;
+        let write_null = |vm_out: u64| {
+            if vm_out != 0 {
+                let _ = proc
+                    .task
+                    .vm
+                    .lock()
+                    .write_user_bytes(vm_out, &PortName::NULL.raw().to_le_bytes());
+            }
+        };
+        if pid <= 0 || port_out_va == 0 {
+            write_null(port_out_va);
+            return KernReturn::InvalidArgument.code() as i64;
+        }
+        if target_tport.raw() == 0 {
+            write_null(port_out_va);
+            return KernReturn::Failure.code() as i64;
+        }
+        if proc
+            .task
+            .ipc
+            .lock()
+            .lookup_receive_or_send(target_tport)
+            .is_err()
+        {
+            write_null(port_out_va);
+            return KernReturn::Failure.code() as i64;
+        }
+        let target_pid = pid as u32;
+        if proc.euid.load(Ordering::Acquire) != 0 && target_pid != proc.pid {
+            write_null(port_out_va);
+            return KernReturn::Failure.code() as i64;
+        }
+        let uid = if target_pid == proc.pid {
+            proc.task.uid
+        } else if let Some(t) = self.mig_server.lookup_task_by_pid(target_pid) {
+            t.uid
+        } else {
+            write_null(port_out_va);
+            return KernReturn::Failure.code() as i64;
+        };
+        let port_name = match proc
+            .task
+            .ipc
+            .lock()
+            .insert_send_right(IpcPort::new_kobject(KernelObject::Task {
+                pid: target_pid,
+                uid,
+            })) {
+            Ok(p) => p,
+            Err(_) => {
+                write_null(port_out_va);
+                return KernReturn::Failure.code() as i64;
+            }
+        };
+        if let Err(kr) = proc
+            .task
+            .vm
+            .lock()
+            .write_user_bytes(port_out_va, &port_name.raw().to_le_bytes())
+        {
+            let _ = proc.task.ipc.lock().deallocate_port(port_name);
+            return kr.code() as i64;
+        }
+        KernReturn::Success.code() as i64
     }
 }

@@ -7,7 +7,7 @@
 //! Per `xnu/bsd/sys/guarded.h` (`"Violating a guard results in an error (EPERM), and potentially
 //! an exception"`), guard violations atomically update per-flavor telemetry counters, record a
 //! `GuardViolationEvent` with 64-bit `EXC_GUARD` `code[0]` (`encode_exc_guard_fd_code`) and
-//! `subcode` (`expected_guard`) in a 32-slot `IrqSpinLock` ring buffer, and return `Err(Errno::Eperm)`
+//! `subcode` (`expected_guard`) in a 32-slot `IrqRwLock` ring buffer, and return `Err(Errno::Eperm)`
 //! without crashing PID 1 `/sbin/launchd` or system daemons.
 
 #[path = "guarded_fd_p64.rs"]
@@ -17,7 +17,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
 use crate::guarded_fd_consts::*;
@@ -135,7 +135,8 @@ impl GuardedFdShard {
 pub struct GuardedFdSubsystem {
     shards: [GuardedFdShard; GUARDED_FD_SHARD_COUNT],
     active_guards: AtomicUsize,
-    ring: IrqSpinLock<GuardViolationRing>,
+    ring: IrqRwLock<GuardViolationRing>,
+    recorded_violations: AtomicUsize,
     guarded_opens: AtomicU64,
     guarded_closes: AtomicU64,
     guarded_writes: AtomicU64,
@@ -162,7 +163,8 @@ impl GuardedFdSubsystem {
         Self {
             shards: [const { GuardedFdShard::new() }; GUARDED_FD_SHARD_COUNT],
             active_guards: AtomicUsize::new(0),
-            ring: IrqSpinLock::new(GuardViolationRing::new()),
+            ring: IrqRwLock::new(GuardViolationRing::new()),
+            recorded_violations: AtomicUsize::new(0),
             guarded_opens: AtomicU64::new(0),
             guarded_closes: AtomicU64::new(0),
             guarded_writes: AtomicU64::new(0),
@@ -220,7 +222,9 @@ impl GuardedFdSubsystem {
             supplied_guard,
             exc_code,
         };
-        self.ring.lock().push(ev);
+        let mut ring = self.ring.write();
+        ring.push(ev);
+        self.recorded_violations.store(ring.len(), Ordering::Release);
         ev
     }
 

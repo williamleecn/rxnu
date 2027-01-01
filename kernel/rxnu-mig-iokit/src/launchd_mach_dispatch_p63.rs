@@ -63,13 +63,7 @@ impl IokitMigServer {
                 r.skip_ndr()?;
                 let _node = r.read_u32().unwrap_or(0);
                 let which = r.read_u32().unwrap_or(0) as i32;
-                if let Some(port) = self
-                    .host_special_ports
-                    .lock()
-                    .get(&which)
-                    .filter(|p| p.is_active())
-                    .cloned()
-                {
+                if let Some(port) = self.get_host_special_port(which) {
                     let pn = caller.ipc.lock().insert_send_right(port)?;
                     return Ok(Self::encode_single_port_complex_reply(req_hdr, pn, None));
                 }
@@ -103,12 +97,7 @@ impl IokitMigServer {
                     } else {
                         caller.ipc.lock().lookup_receive_or_send(pd.name).ok()
                     };
-                    let mut g = self.host_special_ports.lock();
-                    if let Some(p) = port_opt {
-                        g.insert(which, p);
-                    } else {
-                        g.remove(&which);
-                    }
+                    self.set_host_special_port(which, port_opt);
                 }
                 Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
             }
@@ -189,7 +178,7 @@ impl IokitMigServer {
                     target.set_special_port(which, port_opt.clone());
                     if target.pid == 1 && which == TASK_BOOTSTRAP_PORT {
                         if let Some(p) = port_opt {
-                            self.host_special_ports.lock().insert(TASK_BOOTSTRAP_PORT, p);
+                            self.set_host_special_port(TASK_BOOTSTRAP_PORT, Some(p));
                         }
                     }
                 }

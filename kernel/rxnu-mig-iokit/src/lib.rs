@@ -208,6 +208,7 @@ pub struct IokitMigServer {
     pub(crate) bootstrap: Arc<BootstrapSpace>,
     pub(crate) tasks_by_pid: CompatIrqRwLock<BTreeMap<u32, Weak<MachTaskContext>>>,
     pub(crate) host_special_ports: CompatIrqRwLock<BTreeMap<i32, Arc<IpcPort>>>,
+    pub(crate) active_host_special_ports: AtomicUsize,
     pub(crate) host_exception_ports: CompatIrqRwLock<Vec<(u32, Arc<IpcPort>, i32, i32)>>,
     pub(crate) connections: [MigIokitShard<BTreeMap<u64, MigConnectionEntry>>; MIG_IOKIT_SHARDS],
     pub(crate) active_connections: AtomicUsize,
@@ -225,6 +226,7 @@ impl IokitMigServer {
             bootstrap: BootstrapSpace::new(),
             tasks_by_pid: CompatIrqRwLock::new(BTreeMap::new()),
             host_special_ports: CompatIrqRwLock::new(BTreeMap::new()),
+            active_host_special_ports: AtomicUsize::new(0),
             host_exception_ports: CompatIrqRwLock::new(Vec::new()),
             connections: new_sharded_map(),
             active_connections: AtomicUsize::new(0),
@@ -238,6 +240,36 @@ impl IokitMigServer {
     #[inline]
     pub fn bootstrap_space(&self) -> &Arc<BootstrapSpace> {
         &self.bootstrap
+    }
+
+    #[inline]
+    pub fn active_host_special_ports_count(&self) -> usize {
+        self.active_host_special_ports.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn get_host_special_port(&self, which: i32) -> Option<Arc<IpcPort>> {
+        if self.active_host_special_ports.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.host_special_ports
+            .read()
+            .get(&which)
+            .filter(|p| p.is_active())
+            .cloned()
+    }
+
+    pub(crate) fn set_host_special_port(&self, which: i32, port: Option<Arc<IpcPort>>) {
+        let mut g = self.host_special_ports.write();
+        match port {
+            Some(p) => {
+                g.insert(which, p);
+            }
+            None => {
+                g.remove(&which);
+            }
+        }
+        self.active_host_special_ports.store(g.len(), Ordering::Release);
     }
 
     #[inline]

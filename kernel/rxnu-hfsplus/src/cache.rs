@@ -42,6 +42,7 @@ use crate::{HfsDirEntry, HfsNodeInfo};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) struct BlockLruCache {
     cap: usize,
@@ -61,6 +62,11 @@ impl BlockLruCache {
             order: VecDeque::new(),
             blocks: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.len()
     }
 
     #[inline]
@@ -103,6 +109,11 @@ impl BTreeNodeLruCache {
     }
 
     #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
     pub(crate) fn get(&self, key: (u32, u32)) -> Option<Arc<[u8]>> {
         self.nodes.get(&key).cloned()
     }
@@ -139,6 +150,11 @@ impl DentryLruCache {
             order: VecDeque::new(),
             entries: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
     }
 
     #[inline]
@@ -189,9 +205,9 @@ pub(crate) struct PathLruCache {
     neg_order: VecDeque<(bool, String)>,
     neg_false: BTreeSet<String>,
     neg_true: BTreeSet<String>,
-    pub(crate) positive_hits: u64,
-    pub(crate) negative_hits: u64,
-    pub(crate) misses: u64,
+    pub(crate) positive_hits: AtomicU64,
+    pub(crate) negative_hits: AtomicU64,
+    pub(crate) misses: AtomicU64,
 }
 
 impl PathLruCache {
@@ -210,10 +226,15 @@ impl PathLruCache {
             neg_order: VecDeque::new(),
             neg_false: BTreeSet::new(),
             neg_true: BTreeSet::new(),
-            positive_hits: 0,
-            negative_hits: 0,
-            misses: 0,
+            positive_hits: AtomicU64::new(0),
+            negative_hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.pos_order.len() + self.neg_order.len()
     }
 
     #[inline]
@@ -221,15 +242,15 @@ impl PathLruCache {
         (
             self.pos_order.len(),
             self.neg_order.len(),
-            self.positive_hits,
-            self.negative_hits,
-            self.misses,
+            self.positive_hits.load(Ordering::Relaxed),
+            self.negative_hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
         )
     }
 
     #[inline]
     pub(crate) fn get(
-        &mut self,
+        &self,
         follow_leaf: bool,
         path: &str,
     ) -> Option<Option<(String, HfsNodeInfo)>> {
@@ -239,7 +260,7 @@ impl PathLruCache {
             &self.pos_false
         };
         if let Some(hit) = pos_map.get(path) {
-            self.positive_hits += 1;
+            self.positive_hits.fetch_add(1, Ordering::Relaxed);
             return Some(Some(hit.clone()));
         }
         let neg_set = if follow_leaf {
@@ -248,10 +269,10 @@ impl PathLruCache {
             &self.neg_false
         };
         if neg_set.contains(path) {
-            self.negative_hits += 1;
+            self.negative_hits.fetch_add(1, Ordering::Relaxed);
             return Some(None);
         }
-        self.misses += 1;
+        self.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 

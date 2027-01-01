@@ -328,20 +328,49 @@ impl IokitMigServer {
                     words.truncate(n);
                 }
                 3 => {
-                    let vals: [u32; 2] = [10, 10];
+                    // HOST_SCHED_INFO: min_timeout=1 ms, min_quantum=10 ms
+                    let vals: [u32; 2] = [1, 10];
+                    let n = req_cnt.min(vals.len());
+                    words[..n].copy_from_slice(&vals[..n]);
+                    words.truncate(n);
+                }
+                4 => {
+                    // HOST_RESOURCE_SIZES: task, thread, port, memory_region, memory_object
+                    let vals: [u32; 5] = [512, 512, 160, 128, 128];
                     let n = req_cnt.min(vals.len());
                     words[..n].copy_from_slice(&vals[..n]);
                     words.truncate(n);
                 }
                 5 => {
-                    let vals: [u32; 8] = [80, 63, 63, 31, 0, 0, 0, 63];
+                    // HOST_PRIORITY_INFO: kernel=80, system=63, server=47, user=31, depress=0, idle=0, min=0, max=95
+                    let vals: [u32; 8] = [80, 63, 47, 31, 0, 0, 0, 95];
                     let n = req_cnt.min(vals.len());
                     words[..n].copy_from_slice(&vals[..n]);
                     words.truncate(n);
                 }
                 9 => {
+                    // HOST_VM_PURGABLE (vm_purgeable_info_t): 17 * vm_purgeable_stat_t (16B) = 68 u32 words
+                    let n = req_cnt.min(68);
+                    words.truncate(n);
+                }
+                10 => {
+                    // HOST_DEBUG_INFO_INTERNAL (4 words): config_bank|config_atm|config_csr|config_coalitions
+                    let vals: [u32; 4] = [0x0F, 0, 0, 0];
+                    let n = req_cnt.min(vals.len());
+                    words[..n].copy_from_slice(&vals[..n]);
+                    words.truncate(n);
+                }
+                11 => {
+                    // HOST_CAN_HAS_DEBUGGER (1 word)
                     let vals: [u32; 1] = [1];
                     let n = req_cnt.min(1);
+                    words[..n].copy_from_slice(&vals[..n]);
+                    words.truncate(n);
+                }
+                12 => {
+                    // HOST_PREFERRED_USER_ARCH: CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL
+                    let vals: [u32; 2] = [0x0100_0007, 3];
+                    let n = req_cnt.min(vals.len());
                     words[..n].copy_from_slice(&vals[..n]);
                     words.truncate(n);
                 }
