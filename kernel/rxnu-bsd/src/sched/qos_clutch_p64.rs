@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Authoritative Mach `MIG 3616`/`3617`/`3618`/`3624` (`thread_policy_set` / `thread_policy_get`)
-//! Bridge Hooks & `sysctl kern.sched_qos_summary` (`[1, 145]`).
+//! Bridge Hooks & Sharded `sysctl kern.sched_qos_summary` (`[1, 145]`).
 
 use alloc::format;
 use alloc::string::String;
@@ -20,9 +20,11 @@ use crate::sched::ulock_turnstile::{
 };
 
 use super::{
-    clutch_thread_snapshot, qos_tier_to_clutch_band, CLUTCH_AFFINITY_HITS, CLUTCH_AGING_PROMOS,
-    CLUTCH_ANY_AFFINITY_TAG, CLUTCH_BAND_DISPATCHES, CLUTCH_POLICY_GEN, CLUTCH_QUANTUM_CONTS,
-    CLUTCH_QUANTUM_DECAYS, CLUTCH_TOTAL_DISPATCHES, CLUTCH_WAKEUP_BOOSTS, GLOBAL_CLUTCH_ENGINE,
+    clutch_active_thread_count_per_shard, clutch_thread_snapshot, get_or_insert_meta,
+    qos_tier_to_clutch_band, shard_for, CLUTCH_ACTIVE_THREADS, CLUTCH_AFFINITY_HITS,
+    CLUTCH_AGING_PROMOS, CLUTCH_ANY_AFFINITY_TAG, CLUTCH_BAND_DISPATCHES, CLUTCH_EDF_SELECTIONS,
+    CLUTCH_INTERACTIVITY_UPDATES, CLUTCH_POLICY_GEN, CLUTCH_QUANTUM_CONTS, CLUTCH_QUANTUM_DECAYS,
+    CLUTCH_SHARDS, CLUTCH_TOTAL_DISPATCHES, CLUTCH_WAKEUP_BOOSTS,
 };
 
 static MIG_POLICY_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -44,10 +46,17 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
             let base = qos_tier_to_base_priority(qos, importance);
             set_thread_qos_and_base_priority(tid, qos, base, 0);
             let band = qos_tier_to_clutch_band(qos, base);
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            let m = eng.threads.entry(tid).or_default();
-            m.tier_importance = importance as i8;
-            m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[band];
+            let inserted = {
+                let mut eng = shard_for(tid).engine.write();
+                let (m, is_new) = get_or_insert_meta(&mut eng.threads, tid);
+                m.tier_importance = importance as i8;
+                m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[band];
+                is_new
+            };
+            if inserted {
+                CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+            }
+            CLUTCH_INTERACTIVITY_UPDATES.fetch_add(1, Ordering::Relaxed);
             CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
@@ -59,8 +68,15 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
             if clean_tag != 0 {
                 CLUTCH_ANY_AFFINITY_TAG.store(true, Ordering::Release);
             }
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            eng.threads.entry(tid).or_default().affinity_tag = clean_tag;
+            let inserted = {
+                let mut eng = shard_for(tid).engine.write();
+                let (m, is_new) = get_or_insert_meta(&mut eng.threads, tid);
+                m.affinity_tag = clean_tag;
+                is_new
+            };
+            if inserted {
+                CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+            }
             CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
@@ -73,14 +89,22 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
             } else {
                 set_thread_qos_and_base_priority(tid, THREAD_QOS_LEGACY, BASEPRI_DEFAULT, 0);
             }
+            CLUTCH_INTERACTIVITY_UPDATES.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
         THREAD_PRECEDENCE_POLICY => {
             let Some(&imp) = info.first() else {
                 return Err(KernReturn::InvalidArgument);
             };
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            eng.threads.entry(tid).or_default().precedence_offset = imp.clamp(-16, 16) as i8;
+            let inserted = {
+                let mut eng = shard_for(tid).engine.write();
+                let (m, is_new) = get_or_insert_meta(&mut eng.threads, tid);
+                m.precedence_offset = imp.clamp(-16, 16) as i8;
+                is_new
+            };
+            if inserted {
+                CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+            }
             CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
@@ -89,10 +113,17 @@ fn hook_mig_thread_policy_set(tid: u64, flavor: u32, info: &[i32]) -> Result<(),
                 return Err(KernReturn::InvalidArgument);
             }
             set_thread_qos_override_priority(tid, MAXPRI_USER);
-            let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-            let m = eng.threads.entry(tid).or_default();
-            m.realtime_constraint = true;
-            m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[CLUTCH_BAND_UI];
+            let inserted = {
+                let mut eng = shard_for(tid).engine.write();
+                let (m, is_new) = get_or_insert_meta(&mut eng.threads, tid);
+                m.realtime_constraint = true;
+                m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[CLUTCH_BAND_UI];
+                is_new
+            };
+            if inserted {
+                CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+            }
+            CLUTCH_EDF_SELECTIONS.fetch_add(1, Ordering::Relaxed);
             CLUTCH_POLICY_GEN.fetch_add(1, Ordering::Release);
             Ok(())
         }
@@ -162,10 +193,12 @@ pub fn ensure_mig_thread_policy_hooks_installed() {
 }
 
 /// Formats `sysctl kern.sched_qos_summary` (`[1, 145]`).
+/// Aggregates active threads across the 16 shards one shard at a time without blocking unrelated cores.
 pub fn sched_qos_telemetry_summary() -> String {
     ensure_mig_thread_policy_hooks_installed();
+    let active_threads: usize = clutch_active_thread_count_per_shard().into_iter().sum();
     format!(
-        "dispatches={} ui_disp={} uinit_disp={} leg_disp={} util_disp={} bg_disp={} maint_disp={} affinity_hits={} quantum_conts={} quantum_decays={} wakeup_boosts={} aging_promos={} mig_policy_ops={}",
+        "dispatches={} ui_disp={} uinit_disp={} leg_disp={} util_disp={} bg_disp={} maint_disp={} affinity_hits={} quantum_conts={} quantum_decays={} wakeup_boosts={} aging_promos={} mig_policy_ops={} active_threads={} interactivity_updates={} edf_selections={} shards={}",
         CLUTCH_TOTAL_DISPATCHES.load(Ordering::Relaxed),
         CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_UI].load(Ordering::Relaxed),
         CLUTCH_BAND_DISPATCHES[CLUTCH_BAND_UINIT].load(Ordering::Relaxed),
@@ -179,5 +212,9 @@ pub fn sched_qos_telemetry_summary() -> String {
         CLUTCH_WAKEUP_BOOSTS.load(Ordering::Relaxed),
         CLUTCH_AGING_PROMOS.load(Ordering::Relaxed),
         mig_thread_policy_ops_count(),
+        active_threads,
+        CLUTCH_INTERACTIVITY_UPDATES.load(Ordering::Relaxed),
+        CLUTCH_EDF_SELECTIONS.load(Ordering::Relaxed),
+        CLUTCH_SHARDS,
     )
 }

@@ -9,9 +9,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::wire::{mach_msgh_bits, MACH_MSG_TYPE_COPY_SEND};
 use rxnu_mach::{IpcPort, KernReturn, MachMessage, PortName};
 
@@ -28,29 +28,125 @@ pub(crate) use iosurface_backing_entry::{
     approx_osvalue_wire_bytes, put_u32, put_u64, read_le_u32, read_le_u64,
 };
 
-static GLOBAL_IOSURFACE_SHARED_REGISTRY: IrqSpinLock<Option<Arc<IoSurfaceSharedRegistry>>> =
-    IrqSpinLock::new(None);
+/// Number of cache-line-aligned `IrqRwLock` shards partitioning `IoSurfaceSharedRegistry`.
+pub const IOSURFACE_SHARD_COUNT: usize = 16;
+
+/// Lock-free presence flag for `GLOBAL_IOSURFACE_SHARED_REGISTRY` fast-path checks.
+static HAS_GLOBAL_IOSURFACE_REGISTRY: AtomicBool = AtomicBool::new(false);
+static GLOBAL_IOSURFACE_SHARED_REGISTRY: IrqRwLock<Option<Arc<IoSurfaceSharedRegistry>>> =
+    IrqRwLock::new(None);
 
 pub fn set_global_shared_iosurface_registry(reg: Arc<IoSurfaceSharedRegistry>) {
-    *GLOBAL_IOSURFACE_SHARED_REGISTRY.lock() = Some(reg);
+    *GLOBAL_IOSURFACE_SHARED_REGISTRY.write() = Some(reg);
+    HAS_GLOBAL_IOSURFACE_REGISTRY.store(true, Ordering::Release);
 }
 
 pub fn global_shared_iosurface_registry() -> Option<Arc<IoSurfaceSharedRegistry>> {
-    GLOBAL_IOSURFACE_SHARED_REGISTRY.lock().clone()
+    if !HAS_GLOBAL_IOSURFACE_REGISTRY.load(Ordering::Acquire) {
+        return None;
+    }
+    GLOBAL_IOSURFACE_SHARED_REGISTRY.read().clone()
+}
+
+/// Returns whether a global shared `IOSurface` registry has been installed (lock-free).
+#[inline]
+pub fn has_global_shared_iosurface_registry() -> bool {
+    HAS_GLOBAL_IOSURFACE_REGISTRY.load(Ordering::Acquire)
 }
 
 const MACH_PORT_TOKEN_MAGIC: u64 = 0x494F_5350_0000_0000;
 
-struct RegistryInner {
-    surfaces: BTreeMap<u32, Arc<SharedIoSurfaceBacking>>,
-    port_tokens: BTreeMap<u64, u32>,
-    cv_bridged_keys: Vec<String>,
+/// SplitMix64 hash mapping `surface_id` uniformly across the 16 `IrqRwLock` shards.
+#[inline]
+pub fn iosurface_shard_index(surface_id: u32) -> usize {
+    let mut z = (surface_id as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z as usize) & (IOSURFACE_SHARD_COUNT - 1)
+}
+
+/// Single 64-byte cache-line-aligned shard protecting a disjoint subset of surfaces.
+#[repr(align(64))]
+pub(crate) struct SurfaceShard {
+    pub(crate) map: IrqRwLock<BTreeMap<u32, Arc<SharedIoSurfaceBacking>>>,
+}
+
+impl SurfaceShard {
+    fn new() -> Self {
+        Self {
+            map: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+/// Alignment (bytes) of each `SurfaceShard` for cache-line isolation verification.
+#[inline]
+pub fn surface_shard_align_bytes() -> usize {
+    core::mem::align_of::<SurfaceShard>()
+}
+
+/// Size / array stride (bytes) of each `SurfaceShard`.
+#[inline]
+pub fn surface_shard_stride_bytes() -> usize {
+    core::mem::size_of::<SurfaceShard>()
+}
+
+/// Compatibility shim keeping `iosurface_shared_backing_p65.rs` (`self.inner.lock()`) operating
+/// directly over the 16 sharded `IrqRwLock` maps with zero global spinlock contention.
+pub(crate) struct RegistryInnerCompat {
+    shards: Arc<[SurfaceShard; IOSURFACE_SHARD_COUNT]>,
+    active_surfaces: Arc<AtomicUsize>,
+}
+
+impl RegistryInnerCompat {
+    pub(crate) fn lock(&self) -> RegistryInnerGuard<'_> {
+        let mut surfaces = BTreeMap::new();
+        for shard in self.shards.iter() {
+            let guard = shard.map.read();
+            for (&sid, surf) in guard.iter() {
+                surfaces.insert(sid, Arc::clone(surf));
+            }
+        }
+        let snapshot_ids: Vec<u32> = surfaces.keys().copied().collect();
+        RegistryInnerGuard {
+            compat: self,
+            snapshot_ids,
+            surfaces,
+        }
+    }
+}
+
+pub(crate) struct RegistryInnerGuard<'a> {
+    compat: &'a RegistryInnerCompat,
+    snapshot_ids: Vec<u32>,
+    pub(crate) surfaces: BTreeMap<u32, Arc<SharedIoSurfaceBacking>>,
+}
+
+impl Drop for RegistryInnerGuard<'_> {
+    fn drop(&mut self) {
+        for &sid in &self.snapshot_ids {
+            if !self.surfaces.contains_key(&sid) {
+                let mut shard = self.compat.shards[iosurface_shard_index(sid)].map.write();
+                let should_remove = shard
+                    .get(&sid)
+                    .is_some_and(|s| !s.alive.load(Ordering::Acquire));
+                if should_remove && shard.remove(&sid).is_some() {
+                    self.compat.active_surfaces.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
 }
 
 pub struct IoSurfaceSharedRegistry {
     next_surface_id: AtomicU32,
     next_token_seq: AtomicU64,
-    inner: IrqSpinLock<RegistryInner>,
+    active_surfaces: Arc<AtomicUsize>,
+    surface_shards: Arc<[SurfaceShard; IOSURFACE_SHARD_COUNT]>,
+    port_tokens: IrqRwLock<BTreeMap<u64, u32>>,
+    cv_bridged_keys: IrqRwLock<Vec<String>>,
+    pub(crate) inner: RegistryInnerCompat,
 }
 
 impl Default for IoSurfaceSharedRegistry {
@@ -61,32 +157,57 @@ impl Default for IoSurfaceSharedRegistry {
 
 impl IoSurfaceSharedRegistry {
     pub fn new() -> Self {
+        let active_surfaces = Arc::new(AtomicUsize::new(0));
+        let surface_shards: Arc<[SurfaceShard; IOSURFACE_SHARD_COUNT]> =
+            Arc::new(core::array::from_fn(|_| SurfaceShard::new()));
+        let inner = RegistryInnerCompat {
+            shards: Arc::clone(&surface_shards),
+            active_surfaces: Arc::clone(&active_surfaces),
+        };
         Self {
             next_surface_id: AtomicU32::new(1),
             next_token_seq: AtomicU64::new(1),
-            inner: IrqSpinLock::new(RegistryInner {
-                surfaces: BTreeMap::new(),
-                port_tokens: BTreeMap::new(),
-                cv_bridged_keys: Vec::new(),
-            }),
+            active_surfaces,
+            surface_shards,
+            port_tokens: IrqRwLock::new(BTreeMap::new()),
+            cv_bridged_keys: IrqRwLock::new(Vec::new()),
+            inner,
         }
     }
 
+    #[inline]
+    fn shard(&self, surface_id: u32) -> &SurfaceShard {
+        &self.surface_shards[iosurface_shard_index(surface_id)]
+    }
+
+    /// Returns the number of live surfaces currently stored in the given shard index.
+    pub fn shard_surface_count(&self, shard_idx: usize) -> usize {
+        if shard_idx >= IOSURFACE_SHARD_COUNT {
+            return 0;
+        }
+        self.surface_shards[shard_idx].map.read().len()
+    }
+
     pub fn set_cv_bridged_keys(&self, keys: Vec<String>) {
-        self.inner.lock().cv_bridged_keys = keys;
+        *self.cv_bridged_keys.write() = keys;
     }
+
     pub fn cv_bridged_keys(&self) -> Vec<String> {
-        self.inner.lock().cv_bridged_keys.clone()
+        self.cv_bridged_keys.read().clone()
     }
+
     pub fn active_surface_count(&self) -> usize {
-        self.inner.lock().surfaces.len()
+        self.active_surfaces.load(Ordering::Relaxed)
     }
+
     pub fn port_token_count(&self) -> usize {
-        self.inner.lock().port_tokens.len()
+        self.port_tokens.read().len()
     }
+
     pub fn get_surface(&self, surface_id: u32) -> Option<Arc<SharedIoSurfaceBacking>> {
-        self.inner.lock().surfaces.get(&surface_id).cloned()
+        self.shard(surface_id).map.read().get(&surface_id).cloned()
     }
+
     pub fn surface_phys_frames(&self, surface_id: u32) -> Option<Vec<u64>> {
         self.get_surface(surface_id).map(|s| s.phys_frames())
     }
@@ -96,8 +217,9 @@ impl IoSurfaceSharedRegistry {
         creator_pid: u32,
         spec: IoSurfaceCreateSpec,
     ) -> Result<Arc<SharedIoSurfaceBacking>, KernReturn> {
-        let mut g = self.inner.lock();
-        if g.surfaces.len() >= K_IOSURFACE_MAX_SURFACES {
+        let prev = self.active_surfaces.fetch_add(1, Ordering::AcqRel);
+        if prev >= K_IOSURFACE_MAX_SURFACES {
+            self.active_surfaces.fetch_sub(1, Ordering::Relaxed);
             return Err(KernReturn::ResourceShortage);
         }
         let sid = self.next_surface_id.fetch_add(1, Ordering::Relaxed).max(1);
@@ -107,7 +229,7 @@ impl IoSurfaceSharedRegistry {
             spec,
             0x5258_494F_0000_0000u64 | (sid as u64),
         ));
-        g.surfaces.insert(sid, Arc::clone(&surf));
+        self.shard(sid).map.write().insert(sid, Arc::clone(&surf));
         Ok(surf)
     }
 
@@ -126,15 +248,9 @@ impl IoSurfaceSharedRegistry {
     }
 
     pub fn create_mach_port_token(&self, surface_id: u32) -> Result<u64, KernReturn> {
-        let mut g = self.inner.lock();
-        let surf = g
-            .surfaces
-            .get(&surface_id)
-            .cloned()
-            .ok_or(KernReturn::IoNotFound)?;
+        let surf = self.get_surface(surface_id).ok_or(KernReturn::IoNotFound)?;
         let token = MACH_PORT_TOKEN_MAGIC | self.next_token_seq.fetch_add(1, Ordering::Relaxed);
-        g.port_tokens.insert(token, surface_id);
-        drop(g);
+        self.port_tokens.write().insert(token, surface_id);
         {
             let mut m = surf.meta.lock();
             m.mach_port_refs = m.mach_port_refs.saturating_add(1);
@@ -148,16 +264,13 @@ impl IoSurfaceSharedRegistry {
         token: u64,
         consume_token: bool,
     ) -> Result<Arc<SharedIoSurfaceBacking>, KernReturn> {
-        let surf = {
-            let mut g = self.inner.lock();
-            let sid = if consume_token {
-                g.port_tokens.remove(&token)
-            } else {
-                g.port_tokens.get(&token).copied()
-            }
-            .ok_or(KernReturn::IoNotFound)?;
-            g.surfaces.get(&sid).cloned().ok_or(KernReturn::IoNotFound)?
-        };
+        let sid = if consume_token {
+            self.port_tokens.write().remove(&token)
+        } else {
+            self.port_tokens.read().get(&token).copied()
+        }
+        .ok_or(KernReturn::IoNotFound)?;
+        let surf = self.get_surface(sid).ok_or(KernReturn::IoNotFound)?;
         {
             let mut m = surf.meta.lock();
             if consume_token && m.mach_port_refs > 0 {
@@ -170,11 +283,11 @@ impl IoSurfaceSharedRegistry {
     }
 
     pub fn release_port_token(&self, token: u64) {
-        let mut g = self.inner.lock();
-        let Some(sid) = g.port_tokens.remove(&token) else {
+        let Some(sid) = self.port_tokens.write().remove(&token) else {
             return;
         };
-        let Some(surf) = g.surfaces.get(&sid).cloned() else {
+        let mut shard = self.shard(sid).map.write();
+        let Some(surf) = shard.get(&sid).cloned() else {
             return;
         };
         let dead = {
@@ -184,7 +297,9 @@ impl IoSurfaceSharedRegistry {
         };
         if dead {
             surf.alive.store(false, Ordering::Release);
-            g.surfaces.remove(&sid);
+            if shard.remove(&sid).is_some() {
+                self.active_surfaces.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -193,9 +308,8 @@ impl IoSurfaceSharedRegistry {
         caller_pid: u32,
         surface_id: u32,
     ) -> Result<bool, KernReturn> {
-        let mut g = self.inner.lock();
-        let surf = g
-            .surfaces
+        let mut shard = self.shard(surface_id).map.write();
+        let surf = shard
             .get(&surface_id)
             .cloned()
             .ok_or(KernReturn::IoNotFound)?;
@@ -212,7 +326,9 @@ impl IoSurfaceSharedRegistry {
         };
         if dead {
             surf.alive.store(false, Ordering::Release);
-            g.surfaces.remove(&surface_id);
+            if shard.remove(&surface_id).is_some() {
+                self.active_surfaces.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         Ok(dead)
     }
@@ -229,7 +345,6 @@ impl IoSurfaceSharedRegistry {
             payload,
         });
     }
-
 }
 
 #[path = "iosurface_user_client.rs"]

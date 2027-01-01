@@ -332,14 +332,22 @@ impl KqueueInstance {
 
             if kn.filter == EVFILT_MACHPORT {
                 let pid_raw = kn.ident as u32;
+                let pname = PortName(pid_raw);
+                if let Some(sp) = ipc {
+                    if !sp.is_live_receive_or_pset(pname) {
+                        kn.triggered = false;
+                        kn.data = 0;
+                        continue;
+                    }
+                }
                 if (kn.watch_fflags & MACH_RCV_MSG_FFLAG) == 0 {
                     let mbr = mp_snap.and_then(|s| s.first_ready_member(pid_raw)).or_else(|| {
-                        ipc.and_then(|sp| sp.first_ready_member_on_port_or_pset(PortName(pid_raw)))
+                        ipc.and_then(|sp| sp.first_ready_member_on_port_or_pset(pname))
                     });
                     kn.triggered = mbr.map(|m| { kn.data = m.raw() as i64; true }).unwrap_or(false);
                 } else {
                     let cnt = mp_snap.map(|s| s.pending_count(pid_raw)).unwrap_or_else(|| {
-                        ipc.and_then(|sp| sp.pending_messages_on_port_or_pset(PortName(pid_raw)).ok()).unwrap_or(0)
+                        ipc.and_then(|sp| sp.pending_messages_on_port_or_pset(pname).ok()).unwrap_or(0)
                     });
                     kn.triggered = if cnt > 0 { kn.data = cnt as i64; true } else { false };
                 }
@@ -486,5 +494,59 @@ impl KqueueInstance {
             g.sync_key_indices(key);
         }
         ready
+    }
+
+    /// Atomically verifies under lock order (`ipc` held by caller, then `self.notes.lock()`)
+    /// that an `EVFILT_MACHPORT` knote is still registered, not `defer_delete`d, carries the
+    /// exact registered `udata`, and still targets a live receive right (or port set with a
+    /// live receive-right member) BEFORE dequeuing a `QueuedKmsg` for `MACH_RCV_MSG` delivery.
+    ///
+    /// Returns:
+    /// - `Ok(Some(..))`: knote and receive right are live; message was dequeued atomically.
+    /// - `Ok(None)`: knote and receive right are live, but no message remained in the queue.
+    /// - `Err(())`: knote was `EV_DELETE`d/`defer_delete`d/disabled (non-`EV_DISPATCH`), its
+    ///   `udata` changed (ABA), or the target receive right was destroyed; caller MUST suppress
+    ///   the stale event and MUST NOT re-enable the knote.
+    pub fn try_recv_machport_kmsg_if_knote_live(
+        &self,
+        ipc: &mut IpcSpace,
+        ident: u64,
+        udata: u64,
+        flags: u16,
+    ) -> Result<Option<(rxnu_mach::kmsg::QueuedKmsg, PortName, u64)>, ()> {
+        let g = self.notes.lock();
+        let is_udata_specific = (flags & EV_UDATA_SPECIFIC) != 0;
+        let is_dispatch = (flags & EV_DISPATCH) != 0;
+        let is_oneshot = (flags & EV_ONESHOT) != 0;
+
+        if !is_oneshot {
+            let kn = if is_udata_specific {
+                g.get(&(EVFILT_MACHPORT, ident, udata))
+            } else {
+                g.get(&(EVFILT_MACHPORT, ident, 0)).or_else(|| {
+                    g.range((EVFILT_MACHPORT, ident, 0)..=(EVFILT_MACHPORT, ident, u64::MAX))
+                        .next()
+                        .map(|(_, kn)| kn)
+                })
+            };
+            let Some(kn) = kn else {
+                return Err(());
+            };
+            if kn.udata != udata || kn.defer_delete {
+                return Err(());
+            }
+            if !is_dispatch && !kn.enabled {
+                return Err(());
+            }
+        }
+
+        let target = PortName(ident as u32);
+        if !ipc.is_live_receive_or_pset(target) {
+            return Err(());
+        }
+        match ipc.try_recv_kmsg_from_port_or_pset(target) {
+            Ok(popped) => Ok(popped),
+            Err(_) => Err(()),
+        }
     }
 }

@@ -36,10 +36,28 @@ static SYSCTL_INITPROC_SPAWNED: AtomicI32 = AtomicI32::new(0);
 static SYSCTL_OSVARIANT_STATUS: AtomicU64 = AtomicU64::new(0);
 static SYSCTL_SINGLE_USER_MODE: AtomicI32 = AtomicI32::new(0);
 static SYSCTL_MINIMAL_BOOT: AtomicI32 = AtomicI32::new(0);
-static SYSCTL_KERN_HOSTNAME: rxnu_hal::sync::IrqSpinLock<Vec<u8>> =
-    rxnu_hal::sync::IrqSpinLock::new(Vec::new());
-pub(super) static SYSCTL_HW_MEMPATH: rxnu_hal::sync::IrqSpinLock<Vec<u8>> =
-    rxnu_hal::sync::IrqSpinLock::new(Vec::new());
+pub(super) struct SysctlRwVec(rxnu_hal::sync::IrqRwLock<Vec<u8>>);
+
+impl SysctlRwVec {
+    const fn new() -> Self {
+        Self(rxnu_hal::sync::IrqRwLock::new(Vec::new()))
+    }
+
+    #[inline]
+    pub(super) fn write(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, Vec<u8>> {
+        self.0.write()
+    }
+
+    /// Read-shared compatibility wrapper for sibling `net_hw_io.rs`.
+    #[inline]
+    pub(super) fn lock(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Vec<u8>> {
+        self.0.read()
+    }
+}
+
+static SYSCTL_KERN_HOSTNAME: rxnu_hal::sync::IrqRwLock<Vec<u8>> =
+    rxnu_hal::sync::IrqRwLock::new(Vec::new());
+pub(super) static SYSCTL_HW_MEMPATH: SysctlRwVec = SysctlRwVec::new();
 
 pub fn set_launchd_single_user_mode(enabled: bool) {
     SYSCTL_SINGLE_USER_MODE.store(i32::from(enabled), Ordering::Release);
@@ -92,7 +110,7 @@ pub(super) fn apply_sysctl_write_if_any(
         } else {
             raw.push(0);
         }
-        *SYSCTL_KERN_HOSTNAME.lock() = raw;
+        *SYSCTL_KERN_HOSTNAME.write() = raw;
         return Ok(());
     }
     if (mib[0], mib[1]) == (1, 293) {
@@ -109,7 +127,7 @@ pub(super) fn apply_sysctl_write_if_any(
         if !raw.ends_with(&[0]) {
             raw.push(0);
         }
-        *SYSCTL_HW_MEMPATH.lock() = raw;
+        *SYSCTL_HW_MEMPATH.write() = raw;
         return Ok(());
     }
     if newlen < 4 {
@@ -182,7 +200,7 @@ pub(super) fn evaluate_sysctl_mib(
         (1, 8) => Ok((262_144i32.to_le_bytes().to_vec(), true)),
         (1, 9) => Ok((0i32.to_le_bytes().to_vec(), true)),
         (1, 10) => {
-            let h = SYSCTL_KERN_HOSTNAME.lock();
+            let h = SYSCTL_KERN_HOSTNAME.read();
             Ok((if h.is_empty() { b"rxnu-q35.local\0".to_vec() } else { h.clone() }, false))
         }
         (1, 11) => Ok((0i32.to_le_bytes().to_vec(), true)),

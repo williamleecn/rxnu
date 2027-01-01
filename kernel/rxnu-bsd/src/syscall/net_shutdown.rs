@@ -20,12 +20,46 @@ use rxnu_hal::arch::SyscallFrame;
 use rxnu_net::{SockAddrIn, SockAddrIn6, AF_INET6};
 
 use alloc::collections::BTreeMap;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
-const MAX_VSOCK_SOCKOPT_ENTRIES: usize = 4096;
+const VSOCK_SOCKOPT_SHARDS: usize = 16;
+const MAX_VSOCK_SOCKOPT_PER_SHARD: usize = 256; // 16 * 256 = 4096 total
 
-static VSOCK_SOCKOPTS: IrqSpinLock<BTreeMap<(u32, i32, i32), Vec<u8>>> =
-    IrqSpinLock::new(BTreeMap::new());
+#[repr(align(64))]
+struct AlignedVsockSockoptShard(IrqRwLock<BTreeMap<(u32, i32, i32), Vec<u8>>>);
+
+impl AlignedVsockSockoptShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+fn vsock_sockopt_shard(
+    vid: u32,
+    level: i32,
+    optname: i32,
+) -> &'static IrqRwLock<BTreeMap<(u32, i32, i32), Vec<u8>>> {
+    let mut z = (vid as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((level as u32 as u64) << 32)
+        ^ (optname as u32 as u64);
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    &VSOCK_SOCKOPTS[((z ^ (z >> 31)) as usize) & (VSOCK_SOCKOPT_SHARDS - 1)].0
+}
+
+static VSOCK_SOCKOPTS: [AlignedVsockSockoptShard; VSOCK_SOCKOPT_SHARDS] = [
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+    AlignedVsockSockoptShard::new(), AlignedVsockSockoptShard::new(),
+];
 
 fn is_darwin_vsock_sockopt(level: i32, optname: i32) -> bool {
     level == rxnu_net::SOL_SOCKET_DARWIN
@@ -70,8 +104,8 @@ pub(super) fn set_vsock_sockopt(vid: u32, level: i32, optname: i32, raw: &[u8]) 
             out
         }
     };
-    let mut map = VSOCK_SOCKOPTS.lock();
-    if map.len() >= MAX_VSOCK_SOCKOPT_ENTRIES && !map.contains_key(&(vid, level, optname)) {
+    let mut map = vsock_sockopt_shard(vid, level, optname).write();
+    if map.len() >= MAX_VSOCK_SOCKOPT_PER_SHARD && !map.contains_key(&(vid, level, optname)) {
         if let Some(first) = map.keys().next().copied() {
             map.remove(&first);
         }
@@ -83,7 +117,10 @@ pub(super) fn get_vsock_sockopt(vid: u32, level: i32, optname: i32) -> Option<Ve
     if !is_darwin_vsock_sockopt(level, optname) {
         return None;
     }
-    VSOCK_SOCKOPTS.lock().get(&(vid, level, optname)).cloned()
+    vsock_sockopt_shard(vid, level, optname)
+        .read()
+        .get(&(vid, level, optname))
+        .cloned()
 }
 
 pub(crate) fn snapshot_proc_socket_cred(proc: &BsdProcess) -> rxnu_net::SocketPeerCred {

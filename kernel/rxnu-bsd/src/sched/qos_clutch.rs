@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Stage M64 (`v11.4.0`), Wave 13 (`M244`) & Wave 15 (`Phase LI`, `M254`, `v50.0.0`) — Darwin
-//! Clutch / QoS 6-Band Multi-Core Preemptive CPU Scheduler
-//! (`xnu/osfmk/kern/sched_clutch.c` & `xnu/osfmk/kern/thread_policy.c`).
+//! Stage M64 (`v11.4.0`), Wave 13 (`M244`), Wave 15 (`Phase LI`, `M254`, `v50.0.0`) & Wave 6
+//! Track 3 — 16-Shard 64B-Aligned Darwin 25 Clutch / QoS 6-Band Multi-Core Preemptive CPU
+//! Scheduler (`xnu/osfmk/kern/sched_clutch.c` & `xnu/osfmk/kern/thread_policy.c`).
 //!
 //! Unifies:
+//! - 16 independent 64B-cache-aligned (`#[repr(align(64))]`) `IrqRwLock` shards hashed by
+//!   SplitMix64 on thread ID / PID, strictly holding at most one shard lock at a time.
+//! - Lock-free `AtomicU64` / `AtomicUsize` global telemetry counters (dispatches, per-band
+//!   dispatches, affinity hits, quantum continuations/decays, wakeup boosts, aging promotions,
+//!   interactivity updates, EDF/realtime selections, and active tracked threads).
 //! - 6 Darwin QoS Clutch Buckets (`MAINTENANCE`, `BACKGROUND`, `UTILITY`, `LEGACY/DEFAULT`,
 //!   `USER_INITIATED`, `USER_INTERACTIVE`) + Stage M63 Turnstile Priority-Inheritance boosts.
 //! - Dual-vCPU `WindowServer` (`+22` up to `56`), Foreground Aqua Utility (`+18` up to `52`),
@@ -14,20 +19,49 @@
 //! - Last-CPU & `THREAD_AFFINITY_POLICY` L2 Cache-Affinity placement (`affinity_hits`).
 //! - Per-Tier Quantum Continuation (`1..8` ticks) & CPU-Hog Priority Decay (`quantum_decays`).
 //! - Interactive Sleep / I/O / Lock Wakeup Boost (`+4` transient priority, `wakeup_boosts`).
-//! - Authoritative Mach `MIG 3616`/`3617`/`3618`/`3624` (`thread_policy_set` / `thread_policy_get`).
-
-#[path = "qos_clutch_p64.rs"]
-mod qos_clutch_p64;
-pub use self::qos_clutch_p64::*;
+//! - Authoritative Mach `MIG 3616`/`3617`/`3618`/`3624` (`thread_policy_set` / `thread_policy_get`)
+//!   and `sysctl kern.sched_qos_summary` (`[1, 145]`).
 
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rxnu_hal::sync::IrqRwLock;
 
 use crate::sched::qos_clutch_consts::*;
 use crate::sched::ulock_consts::*;
-use crate::sched::ulock_turnstile::thread_priority_snapshot;
+use crate::sched::ulock_turnstile::{
+    thread_priority_snapshot, ThreadPriRecord,
+};
+
+/// Number of independent 64B-cache-aligned Clutch scheduler shards (`2^4`).
+pub const CLUTCH_SHARDS: usize = 16;
+
+/// SplitMix64 finalizer mapping a thread-group / thread ID / PID key into a well-mixed `u64`.
+#[inline]
+pub const fn clutch_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Maps a thread ID / thread-group ID / PID key to a shard index in `0..CLUTCH_SHARDS`.
+#[inline]
+pub const fn clutch_shard_index(key: u64) -> usize {
+    (clutch_splitmix64(key) as usize) & (CLUTCH_SHARDS - 1)
+}
+
+/// Returns the compile-time alignment in bytes of a single Clutch shard (64 bytes).
+#[inline]
+pub const fn clutch_shard_align_bytes() -> usize {
+    core::mem::align_of::<ClutchShard>()
+}
+
+/// Returns the compile-time size in bytes of a single Clutch shard (multiple of 64 bytes).
+#[inline]
+pub const fn clutch_shard_size_bytes() -> usize {
+    core::mem::size_of::<ClutchShard>()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ClutchThreadMeta {
@@ -62,17 +96,33 @@ impl Default for ClutchThreadMeta {
     }
 }
 
-#[derive(Default)]
-struct ClutchEngine {
+struct ClutchShardState {
     threads: BTreeMap<u64, ClutchThreadMeta>,
-    total_dispatches: u64,
-    band_dispatches: [u64; CLUTCH_BAND_COUNT],
-    affinity_hits: u64,
-    quantum_continuations: u64,
-    quantum_decays: u64,
-    wakeup_boosts: u64,
-    aging_promotions: u64,
 }
+
+impl ClutchShardState {
+    const fn new() -> Self {
+        Self {
+            threads: BTreeMap::new(),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct ClutchShard {
+    engine: IrqRwLock<ClutchShardState>,
+}
+
+impl ClutchShard {
+    const fn new() -> Self {
+        Self {
+            engine: IrqRwLock::new(ClutchShardState::new()),
+        }
+    }
+}
+
+static CLUTCH_SHARD_TABLE: [ClutchShard; CLUTCH_SHARDS] =
+    [const { ClutchShard::new() }; CLUTCH_SHARDS];
 
 pub(crate) static CLUTCH_ANY_AFFINITY_TAG: AtomicBool = AtomicBool::new(false);
 pub(crate) static CLUTCH_POLICY_GEN: AtomicU64 = AtomicU64::new(1);
@@ -90,6 +140,10 @@ pub(crate) static CLUTCH_QUANTUM_CONTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CLUTCH_QUANTUM_DECAYS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CLUTCH_WAKEUP_BOOSTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CLUTCH_AGING_PROMOS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_INTERACTIVITY_UPDATES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_EDF_SELECTIONS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLUTCH_ACTIVE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
 
 #[inline]
 pub(crate) fn clutch_policy_gen() -> u64 {
@@ -151,17 +205,6 @@ pub(crate) fn compute_dynamic_priority_from_cached(
     (raw.clamp(1, MAXPRI_USER as i32) as u8, band)
 }
 
-static GLOBAL_CLUTCH_ENGINE: IrqRwLock<ClutchEngine> = IrqRwLock::new(ClutchEngine {
-    threads: BTreeMap::new(),
-    total_dispatches: 0,
-    band_dispatches: [0; CLUTCH_BAND_COUNT],
-    affinity_hits: 0,
-    quantum_continuations: 0,
-    quantum_decays: 0,
-    wakeup_boosts: 0,
-    aging_promotions: 0,
-});
-
 #[inline]
 pub fn qos_tier_to_clutch_band(qos_tier: u8, effective_prio: u8) -> usize {
     if effective_prio >= BASEPRI_USER_INTERACTIVE || qos_tier == THREAD_QOS_USER_INTERACTIVE {
@@ -189,8 +232,11 @@ pub fn qos_tier_to_clutch_band(qos_tier: u8, effective_prio: u8) -> usize {
 }
 
 #[inline]
-fn compute_dynamic_priority_biased(tid: u64, meta: &ClutchThreadMeta, prio_bias: i8) -> (u8, usize) {
-    let snap = thread_priority_snapshot(tid);
+fn compute_dynamic_priority_from_snap(
+    snap: &ThreadPriRecord,
+    meta: &ClutchThreadMeta,
+    prio_bias: i8,
+) -> (u8, usize) {
     let raw_base = if meta.realtime_constraint {
         MAXPRI_USER as i32
     } else if prio_bias > 0 {
@@ -219,6 +265,23 @@ fn compute_dynamic_priority_biased(tid: u64, meta: &ClutchThreadMeta, prio_bias:
     (raw.clamp(1, MAXPRI_USER as i32) as u8, band)
 }
 
+#[inline]
+fn shard_for(tid: u64) -> &'static ClutchShard {
+    &CLUTCH_SHARD_TABLE[clutch_shard_index(tid)]
+}
+
+#[inline]
+fn get_or_insert_meta<'a>(
+    threads: &'a mut BTreeMap<u64, ClutchThreadMeta>,
+    tid: u64,
+) -> (&'a mut ClutchThreadMeta, bool) {
+    use alloc::collections::btree_map::Entry;
+    match threads.entry(tid) {
+        Entry::Occupied(e) => (e.into_mut(), false),
+        Entry::Vacant(e) => (e.insert(ClutchThreadMeta::default()), true),
+    }
+}
+
 /// Returns `(dynamic_priority, clutch_band, has_cpu_affinity)` for `(tid)` on `target_cpu` with an
 /// optional process-role `prio_bias` (e.g. `WindowServer`, foreground Aqua utility, console/PTY, or occluded demotion).
 pub fn evaluate_thread_clutch_score_with_bias(
@@ -227,9 +290,12 @@ pub fn evaluate_thread_clutch_score_with_bias(
     online_cpus: usize,
     prio_bias: i8,
 ) -> (u8, usize, bool) {
-    let eng = GLOBAL_CLUTCH_ENGINE.read();
-    let meta = eng.threads.get(&tid).copied().unwrap_or_default();
-    let (dyn_prio, band) = compute_dynamic_priority_biased(tid, &meta, prio_bias);
+    let meta = {
+        let eng = shard_for(tid).engine.read();
+        eng.threads.get(&tid).copied().unwrap_or_default()
+    };
+    let snap = thread_priority_snapshot(tid);
+    let (dyn_prio, band) = compute_dynamic_priority_from_snap(&snap, &meta, prio_bias);
     let cpus = online_cpus.max(1);
     let tag_match = meta.affinity_tag != 0 && ((meta.affinity_tag as usize) % cpus) == target_cpu;
     let last_match = meta.last_cpu == Some(target_cpu as u8);
@@ -246,13 +312,13 @@ pub fn evaluate_thread_clutch_score(
     evaluate_thread_clutch_score_with_bias(tid, target_cpu, online_cpus, 0)
 }
 
-/// Preferred home CPU for `tid`, honoring `THREAD_AFFINITY_POLICY` tag or `last_cpu` cache warmth!
+/// Preferred home CPU for `tid`, honoring `THREAD_AFFINITY_POLICY` tag or `last_cpu` cache warmth.
 pub fn preferred_cpu_for_thread(tid: u64, fallback_cpu: usize, online_cpus: usize) -> usize {
     let cpus = online_cpus.max(1);
     if !CLUTCH_ANY_AFFINITY_TAG.load(Ordering::Acquire) {
         return fallback_cpu % cpus;
     }
-    let eng = GLOBAL_CLUTCH_ENGINE.read();
+    let eng = shard_for(tid).engine.read();
     if let Some(meta) = eng.threads.get(&tid) {
         if meta.affinity_tag != 0 {
             return (meta.affinity_tag as usize) % cpus;
@@ -262,7 +328,8 @@ pub fn preferred_cpu_for_thread(tid: u64, fallback_cpu: usize, online_cpus: usiz
 }
 
 /// Records dispatch of `selected_tid` on `cpu`, consuming transient wakeup/aging boosts, reloading
-/// quantum if needed, and aging all `skipped_ready_tids` to guarantee zero lower-band starvation!
+/// quantum if needed, and aging all `skipped_ready_tids` one shard at a time to guarantee zero
+/// lower-band starvation without ever holding multiple shard locks simultaneously.
 pub fn commit_clutch_dispatch_with_bias(
     selected_tid: u64,
     cpu: usize,
@@ -270,14 +337,15 @@ pub fn commit_clutch_dispatch_with_bias(
     prio_bias: i8,
     skipped_ready_tids: &[u64],
 ) {
-    let mut eng = GLOBAL_CLUTCH_ENGINE.write();
     let cpus = online_cpus.max(1);
+    let snap = thread_priority_snapshot(selected_tid);
 
-    let affiliate_hit = {
-        let m = eng.threads.entry(selected_tid).or_default();
+    let (band, affiliate_hit, is_rt, inserted) = {
+        let mut eng = shard_for(selected_tid).engine.write();
+        let (m, is_new) = get_or_insert_meta(&mut eng.threads, selected_tid);
         let hit = m.last_cpu == Some(cpu as u8)
             || (m.affinity_tag != 0 && ((m.affinity_tag as usize) % cpus) == cpu);
-        let (_, band) = compute_dynamic_priority_biased(selected_tid, m, prio_bias);
+        let (_, band) = compute_dynamic_priority_from_snap(&snap, m, prio_bias);
         if m.quantum_remaining == 0 {
             m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[band];
         }
@@ -286,36 +354,44 @@ pub fn commit_clutch_dispatch_with_bias(
         m.wait_skips = 0;
         m.aging_boost = 0;
         m.dispatches += 1;
-        eng.band_dispatches[band] += 1;
-        CLUTCH_BAND_DISPATCHES[band].fetch_add(1, Ordering::Relaxed);
-        hit
+        (band, hit, m.realtime_constraint, is_new)
     };
-    eng.total_dispatches += 1;
+
+    if inserted {
+        CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+    }
+    CLUTCH_BAND_DISPATCHES[band].fetch_add(1, Ordering::Relaxed);
     CLUTCH_TOTAL_DISPATCHES.fetch_add(1, Ordering::Relaxed);
     if affiliate_hit {
-        eng.affinity_hits += 1;
         CLUTCH_AFFINITY_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    if is_rt {
+        CLUTCH_EDF_SELECTIONS.fetch_add(1, Ordering::Relaxed);
     }
 
     for &skip_tid in skipped_ready_tids {
         if skip_tid == selected_tid {
             continue;
         }
-        let mut promoted = false;
-        {
-            let sm = eng.threads.entry(skip_tid).or_default();
+        let (promoted, skip_inserted) = {
+            let mut eng = shard_for(skip_tid).engine.write();
+            let (sm, is_new) = get_or_insert_meta(&mut eng.threads, skip_tid);
+            let mut promo = false;
             sm.wait_skips = sm.wait_skips.saturating_add(1);
             if sm.wait_skips >= CLUTCH_AGING_SKIP_THRESHOLD {
                 sm.wait_skips = 0;
                 if sm.aging_boost < CLUTCH_AGING_MAX_BOOST {
                     sm.aging_boost =
                         (sm.aging_boost + CLUTCH_AGING_STEP).min(CLUTCH_AGING_MAX_BOOST);
-                    promoted = true;
+                    promo = true;
                 }
             }
+            (promo, is_new)
+        };
+        if skip_inserted {
+            CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
         }
         if promoted {
-            eng.aging_promotions += 1;
             CLUTCH_AGING_PROMOS.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -337,50 +413,50 @@ pub fn on_running_thread_quantum_tick_with_bias(
     cur_prio_bias: i8,
     max_ready_peer_prio: Option<u8>,
 ) -> bool {
-    let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-    let (cur_dyn, band) = {
-        let m = eng.threads.entry(cur_tid).or_default();
-        compute_dynamic_priority_biased(cur_tid, m, cur_prio_bias)
-    };
-
-    let mut decayed = false;
-    let mut continued = false;
-    {
-        let m = eng.threads.entry(cur_tid).or_default();
+    let snap = thread_priority_snapshot(cur_tid);
+    let (continued, decayed, inserted) = {
+        let mut eng = shard_for(cur_tid).engine.write();
+        let (m, is_new) = get_or_insert_meta(&mut eng.threads, cur_tid);
+        let (cur_dyn, band) = compute_dynamic_priority_from_snap(&snap, m, cur_prio_bias);
+        let mut cont = false;
+        let mut dec = false;
         if m.quantum_remaining > 1 {
             m.quantum_remaining -= 1;
             if let Some(peer_prio) = max_ready_peer_prio {
                 if cur_dyn > peer_prio {
-                    continued = true;
+                    cont = true;
                 }
             } else {
-                continued = true;
+                cont = true;
             }
         } else {
             m.quantum_remaining = CLUTCH_BAND_QUANTUM_TICKS[band];
             let cap = CLUTCH_BAND_MAX_DECAY[band];
             if m.cpu_decay < cap {
                 m.cpu_decay = (m.cpu_decay + CLUTCH_QUANTUM_DECAY_STEP).min(cap);
-                decayed = true;
+                dec = true;
             }
         }
-    }
+        (cont, dec, is_new)
+    };
 
+    if inserted {
+        CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+    }
     if continued {
-        eng.quantum_continuations += 1;
         CLUTCH_QUANTUM_CONTS.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     if decayed {
-        eng.quantum_decays += 1;
         CLUTCH_QUANTUM_DECAYS.fetch_add(1, Ordering::Relaxed);
+        CLUTCH_INTERACTIVITY_UPDATES.fetch_add(1, Ordering::Relaxed);
     }
     false
 }
 
 /// Invoked on LAPIC preemption timer tick for a running thread `cur_tid`:
 /// - Returns `true` (`ContinueCurrent`) if `cur_tid` still has remaining Clutch quantum ticks AND
-///   strictly outranks `max_ready_peer_prio` (avoiding wasteful context switches into lower QoS bands!).
+///   strictly outranks `max_ready_peer_prio` (avoiding wasteful context switches into lower QoS bands).
 /// - Otherwise consumes/reloads quantum, applies CPU-bound priority decay if quantum hit `0`, and returns `false`.
 #[inline]
 pub fn on_running_thread_quantum_tick(cur_tid: u64, max_ready_peer_prio: Option<u8>) -> bool {
@@ -389,25 +465,54 @@ pub fn on_running_thread_quantum_tick(cur_tid: u64, max_ready_peer_prio: Option<
 
 /// Grants an interactive wakeup boost (`+4`) and clears CPU-hog decay when `tid` wakes from sleep/I/O/lock wait.
 pub fn note_thread_interactive_wakeup(tid: u64) {
-    let mut eng = GLOBAL_CLUTCH_ENGINE.write();
-    let m = eng.threads.entry(tid).or_default();
-    m.cpu_decay = 0;
-    if m.wakeup_boost < CLUTCH_WAKEUP_INTERACTIVE_BOOST {
-        m.wakeup_boost = CLUTCH_WAKEUP_INTERACTIVE_BOOST;
-        eng.wakeup_boosts += 1;
+    let (boosted, inserted) = {
+        let mut eng = shard_for(tid).engine.write();
+        let (m, is_new) = get_or_insert_meta(&mut eng.threads, tid);
+        m.cpu_decay = 0;
+        let did_boost = if m.wakeup_boost < CLUTCH_WAKEUP_INTERACTIVE_BOOST {
+            m.wakeup_boost = CLUTCH_WAKEUP_INTERACTIVE_BOOST;
+            true
+        } else {
+            false
+        };
+        (did_boost, is_new)
+    };
+    if inserted {
+        CLUTCH_ACTIVE_THREADS.fetch_add(1, Ordering::Relaxed);
+    }
+    if boosted {
         CLUTCH_WAKEUP_BOOSTS.fetch_add(1, Ordering::Relaxed);
+        CLUTCH_INTERACTIVITY_UPDATES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 pub fn detach_clutch_thread(tid: u64) {
-    GLOBAL_CLUTCH_ENGINE.write().threads.remove(&tid);
+    let removed = shard_for(tid).engine.write().threads.remove(&tid).is_some();
+    if removed {
+        CLUTCH_ACTIVE_THREADS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub fn clutch_thread_snapshot(tid: u64) -> ClutchThreadMeta {
-    GLOBAL_CLUTCH_ENGINE
+    shard_for(tid)
+        .engine
         .read()
         .threads
         .get(&tid)
         .copied()
         .unwrap_or_default()
 }
+
+/// Returns per-shard tracked thread counts, reading one shard at a time without blocking other shards.
+pub fn clutch_active_thread_count_per_shard() -> [usize; CLUTCH_SHARDS] {
+    let mut counts = [0usize; CLUTCH_SHARDS];
+    for (idx, shard) in CLUTCH_SHARD_TABLE.iter().enumerate() {
+        counts[idx] = shard.engine.read().threads.len();
+    }
+    counts
+}
+
+
+#[path = "qos_clutch_p64.rs"]
+mod qos_clutch_p64;
+pub use qos_clutch_p64::{ensure_mig_thread_policy_hooks_installed, sched_qos_telemetry_summary};

@@ -261,6 +261,9 @@ impl IpcSpace {
         if slot.generation != recv_name.generation() {
             return Err(KernReturn::InvalidName);
         }
+        if !self.is_live_receive_or_pset(recv_name) {
+            return Err(KernReturn::InvalidRight);
+        }
         Ok(self.try_recv_from_port_or_pset(recv_name)?.map(|(m, _, _)| m))
     }
 
@@ -297,110 +300,124 @@ impl IpcSpace {
             return Ok(());
         }
         let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
-        let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
-        if slot.generation != name.generation() {
-            return Err(KernReturn::InvalidName);
-        }
-        let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
-        match right {
-            0 => {
-                if delta > 0 {
-                    if entry.send_urefs == 0 {
-                        entry.port.inc_senders();
-                    }
-                    entry.send_urefs = entry.send_urefs.saturating_add(delta as u32);
-                } else {
-                    let mut sub = (-delta) as u32;
-                    if !entry.port.is_active() && entry.dead_name_uref_granted && sub > 0 {
-                        entry.dead_name_uref_granted = false;
-                        sub -= 1;
-                    }
-                    if sub > 0 && entry.send_urefs > 0 {
-                        entry.send_urefs = entry.send_urefs.saturating_sub(sub);
+        let mut destroyed_receive = false;
+        {
+            let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
+            if slot.generation != name.generation() {
+                return Err(KernReturn::InvalidName);
+            }
+            let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
+            match right {
+                0 => {
+                    if delta > 0 {
                         if entry.send_urefs == 0 {
-                            entry.port.dec_senders();
+                            entry.port.inc_senders();
+                        }
+                        entry.send_urefs = entry.send_urefs.saturating_add(delta as u32);
+                    } else {
+                        let mut sub = (-delta) as u32;
+                        if !entry.port.is_active() && entry.dead_name_uref_granted && sub > 0 {
+                            entry.dead_name_uref_granted = false;
+                            sub -= 1;
+                        }
+                        if sub > 0 && entry.send_urefs > 0 {
+                            entry.send_urefs = entry.send_urefs.saturating_sub(sub);
+                            if entry.send_urefs == 0 {
+                                entry.port.dec_senders();
+                            }
                         }
                     }
                 }
-            }
-            1 => {
-                if delta < 0 && entry.has_receive {
-                    entry.has_receive = false;
-                    entry.port.mark_receive_dead_and_notify();
-                }
-            }
-            2 => {
-                if delta > 0 {
-                    for _ in 0..(delta as u32) {
-                        entry.port.inc_send_once();
-                    }
-                    entry.send_once_urefs = entry.send_once_urefs.saturating_add(delta as u32);
-                } else {
-                    let sub = ((-delta) as u32).min(entry.send_once_urefs);
-                    entry.send_once_urefs -= sub;
-                    for _ in 0..sub {
-                        entry.port.dec_send_once(true);
+                1 => {
+                    if delta < 0 && entry.has_receive {
+                        entry.has_receive = false;
+                        entry.port.mark_receive_dead_and_notify();
+                        destroyed_receive = true;
                     }
                 }
+                2 => {
+                    if delta > 0 {
+                        for _ in 0..(delta as u32) {
+                            entry.port.inc_send_once();
+                        }
+                        entry.send_once_urefs = entry.send_once_urefs.saturating_add(delta as u32);
+                    } else {
+                        let sub = ((-delta) as u32).min(entry.send_once_urefs);
+                        entry.send_once_urefs -= sub;
+                        for _ in 0..sub {
+                            entry.port.dec_send_once(true);
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            if delta < 0 && entry.port.is_active() {
+                let _ = entry.port.prune_inactive_watchers();
+            }
+            if entry.is_vacant() {
+                let dead_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
+                slot.entry = None;
+                self.free_slots.push(idx);
+                if let Some(kuid) = dead_kuid {
+                    self.remove_kuid_slot_if_matches(kuid, idx);
+                }
+                if !self.mk_timer_ports.is_empty() {
+                    self.mk_timer_ports.retain(|&p| p != name);
+                }
+            }
         }
-        if delta < 0 && entry.port.is_active() {
-            let _ = entry.port.prune_inactive_watchers();
-        }
-        if entry.is_vacant() {
-            let dead_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
-            slot.entry = None;
-            self.free_slots.push(idx);
-            if let Some(kuid) = dead_kuid {
-                self.remove_kuid_slot_if_matches(kuid, idx);
-            }
-            if !self.mk_timer_ports.is_empty() {
-                self.mk_timer_ports.retain(|&p| p != name);
-            }
+        if destroyed_receive {
+            self.remove_from_all_port_sets(name);
         }
         Ok(())
     }
 
     pub fn deallocate_port(&mut self, name: PortName) -> Result<(), KernReturn> {
         let idx = name.slot_index().ok_or(KernReturn::InvalidName)?;
-        let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
-        if slot.generation != name.generation() {
-            return Err(KernReturn::InvalidName);
-        }
-        let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
+        let mut destroyed_receive = false;
+        {
+            let slot = self.slots.get_mut(idx).ok_or(KernReturn::InvalidName)?;
+            if slot.generation != name.generation() {
+                return Err(KernReturn::InvalidName);
+            }
+            let entry = slot.entry.as_mut().ok_or(KernReturn::InvalidName)?;
 
-        if !entry.port.is_active() && entry.dead_name_uref_granted {
-            entry.dead_name_uref_granted = false;
-        } else if entry.send_urefs > 0 {
-            entry.send_urefs -= 1;
-            if entry.send_urefs == 0 {
-                entry.port.dec_senders();
+            if !entry.port.is_active() && entry.dead_name_uref_granted {
+                entry.dead_name_uref_granted = false;
+            } else if entry.send_urefs > 0 {
+                entry.send_urefs -= 1;
+                if entry.send_urefs == 0 {
+                    entry.port.dec_senders();
+                }
+            } else if entry.send_once_urefs > 0 {
+                entry.send_once_urefs -= 1;
+                entry.port.dec_send_once(true);
+            } else if entry.has_receive {
+                entry.has_receive = false;
+                entry.port.mark_receive_dead_and_notify();
+                destroyed_receive = true;
+            } else if entry.is_port_set {
+                entry.is_port_set = false;
+                entry.pset_members.clear();
             }
-        } else if entry.send_once_urefs > 0 {
-            entry.send_once_urefs -= 1;
-            entry.port.dec_send_once(true);
-        } else if entry.has_receive {
-            entry.has_receive = false;
-            entry.port.mark_receive_dead_and_notify();
-        } else if entry.is_port_set {
-            entry.is_port_set = false;
-            entry.pset_members.clear();
-        }
 
-        if entry.port.is_active() {
-            let _ = entry.port.prune_inactive_watchers();
+            if entry.port.is_active() {
+                let _ = entry.port.prune_inactive_watchers();
+            }
+            if entry.is_vacant() {
+                let dead_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
+                slot.entry = None;
+                self.free_slots.push(idx);
+                if let Some(kuid) = dead_kuid {
+                    self.remove_kuid_slot_if_matches(kuid, idx);
+                }
+                if !self.mk_timer_ports.is_empty() {
+                    self.mk_timer_ports.retain(|&p| p != name);
+                }
+            }
         }
-        if entry.is_vacant() {
-            let dead_kuid = if entry.is_port_set { None } else { Some(entry.port.kuid()) };
-            slot.entry = None;
-            self.free_slots.push(idx);
-            if let Some(kuid) = dead_kuid {
-                self.remove_kuid_slot_if_matches(kuid, idx);
-            }
-            if !self.mk_timer_ports.is_empty() {
-                self.mk_timer_ports.retain(|&p| p != name);
-            }
+        if destroyed_receive {
+            self.remove_from_all_port_sets(name);
         }
         Ok(())
     }

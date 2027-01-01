@@ -1,9 +1,11 @@
 //! Target-Thread x86_64 Ring-3 Register State (`MIG 3603`/`3604`/`3612`) & `dyld` Notification
 //! Port Keepalive Ring (`MIG 3456`) for `IokitMigServer`.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::kmsg::{copyin_port_right, InFlightPortRight};
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::wire::{
@@ -23,8 +25,19 @@ const X86_THREAD_STATE64_COUNT: usize = 42;
 const X86_THREAD_STATE_COUNT: usize = 44;
 const USER_CANONICAL_TOP: u64 = 0x0000_7FFF_FFFF_F000;
 const DYLD_NOTIFY_RING_CAP: usize = 16;
+const SAVED_REGS_SHARDS: usize = 16;
+const MAX_SAVED_REGS_PER_SHARD: usize = 64;
 
 type LiveThreadRegsHookFn = fn(u32, u64) -> Option<(u64, u64, u64)>;
+
+#[repr(align(64))]
+struct SavedRegsShard(IrqRwLock<BTreeMap<(u32, u64), (u64, u64, u64)>>);
+
+impl SavedRegsShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
 
 static DYLD_NOTIFY_KEEPALIVE_RING: IrqSpinLock<(
     usize,
@@ -36,9 +49,30 @@ static DYLD_NOTIFY_KEEPALIVE_RING: IrqSpinLock<(
         None, None, None, None, None, None, None, None,
     ],
 ));
-static LIVE_THREAD_REGS_HOOK: IrqSpinLock<Option<LiveThreadRegsHookFn>> = IrqSpinLock::new(None);
-static SAVED_LIVE_THREAD_REGS: IrqSpinLock<Vec<(u32, u64, u64, u64, u64)>> =
-    IrqSpinLock::new(Vec::new());
+static LIVE_THREAD_REGS_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static LIVE_THREAD_REGS_HOOK: IrqRwLock<Option<LiveThreadRegsHookFn>> = IrqRwLock::new(None);
+static SAVED_REGS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SAVED_LIVE_THREAD_REGS: [SavedRegsShard; SAVED_REGS_SHARDS] = [
+    SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(),
+    SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(),
+    SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(),
+    SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(), SavedRegsShard::new(),
+];
+
+#[inline]
+fn saved_regs_shard_idx(pid: u32, tid: u64) -> usize {
+    let h = (pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ tid.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 32)) as usize) & (SAVED_REGS_SHARDS - 1)
+}
+
+#[inline]
+fn load_live_thread_regs_hook() -> Option<LiveThreadRegsHookFn> {
+    if !LIVE_THREAD_REGS_HOOK_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    *LIVE_THREAD_REGS_HOOK.read()
+}
 
 fn retain_dyld_notify_right(right: InFlightPortRight) {
     let mut ring = DYLD_NOTIFY_KEEPALIVE_RING.lock();
@@ -95,28 +129,31 @@ fn derive_target_canonical_rip_rsp_rbp(task: &MachTaskContext) -> (u64, u64, u64
 }
 
 fn resolve_target_thread_rip_rsp_rbp(task: &MachTaskContext, tid: u64) -> (u64, u64, u64) {
-    let hook_opt = *LIVE_THREAD_REGS_HOOK.lock();
-    if let Some(hook) = hook_opt {
+    if let Some(hook) = load_live_thread_regs_hook() {
         if let Some((rip, rsp, rbp)) = hook(task.pid, tid) {
             if is_valid_live_user_rip_rsp(rip, rsp) {
                 return (rip, rsp, rbp);
             }
         }
     }
-    {
-        let saved = SAVED_LIVE_THREAD_REGS.lock();
-        if let Some(&(_, _, rip, rsp, rbp)) = saved
-            .iter()
-            .find(|&&(p, t, rip, rsp, _)| {
-                p == task.pid && t == tid && is_valid_live_user_rip_rsp(rip, rsp)
-            })
-            .or_else(|| {
-                saved
-                    .iter()
-                    .find(|&&(p, _, rip, rsp, _)| p == task.pid && is_valid_live_user_rip_rsp(rip, rsp))
-            })
+    if SAVED_REGS_COUNT.load(Ordering::Acquire) > 0 {
+        let idx = saved_regs_shard_idx(task.pid, tid);
+        if let Some(&(rip, rsp, rbp)) = SAVED_LIVE_THREAD_REGS[idx]
+            .0
+            .read()
+            .get(&(task.pid, tid))
+            .filter(|&&(rip, rsp, _)| is_valid_live_user_rip_rsp(rip, rsp))
         {
             return (rip, rsp, rbp);
+        }
+        for shard in &SAVED_LIVE_THREAD_REGS {
+            let g = shard.0.read();
+            if let Some((_, &(rip, rsp, rbp))) = g
+                .range((task.pid, 0)..=(task.pid, u64::MAX))
+                .find(|&(_, &(rip, rsp, _))| is_valid_live_user_rip_rsp(rip, rsp))
+            {
+                return (rip, rsp, rbp);
+            }
         }
     }
     derive_target_canonical_rip_rsp_rbp(task)
@@ -134,7 +171,8 @@ fn fill_x86_thread_state64_words(dst42: &mut [u32], rip: u64, rsp: u64, rbp: u64
 impl IokitMigServer {
     /// Registers an optional scheduler callback returning saved live Ring-3 `(rip, rsp, rbp)` for `(pid, tid)`.
     pub fn register_live_thread_state_hook(hook: fn(u32, u64) -> Option<(u64, u64, u64)>) {
-        *LIVE_THREAD_REGS_HOOK.lock() = Some(hook);
+        *LIVE_THREAD_REGS_HOOK.write() = Some(hook);
+        LIVE_THREAD_REGS_HOOK_PRESENT.store(true, Ordering::Release);
     }
 
     /// Records or updates a thread's saved live Ring-3 `(rip, rsp, rbp)` for `MIG 3603` (`thread_get_state`).
@@ -142,20 +180,43 @@ impl IokitMigServer {
         if !is_valid_live_user_rip_rsp(rip, rsp) {
             return;
         }
-        let mut g = SAVED_LIVE_THREAD_REGS.lock();
-        if let Some(slot) = g.iter_mut().find(|(p, t, ..)| *p == pid && *t == tid) {
-            *slot = (pid, tid, rip, rsp, rbp);
+        let idx = saved_regs_shard_idx(pid, tid);
+        let mut g = SAVED_LIVE_THREAD_REGS[idx].0.write();
+        if let Some(slot) = g.get_mut(&(pid, tid)) {
+            *slot = (rip, rsp, rbp);
             return;
         }
-        if g.len() >= 64 {
-            g.remove(0);
+        if g.len() >= MAX_SAVED_REGS_PER_SHARD && g.pop_first().is_some() {
+            SAVED_REGS_COUNT.fetch_sub(1, Ordering::AcqRel);
         }
-        g.push((pid, tid, rip, rsp, rbp));
+        if g.insert((pid, tid), (rip, rsp, rbp)).is_none() {
+            SAVED_REGS_COUNT.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Evicts saved live Ring-3 thread registers when `pid` exits.
     pub fn clear_live_thread_rip_rsp_rbp_for_pid(pid: u32) {
-        SAVED_LIVE_THREAD_REGS.lock().retain(|&(p, ..)| p != pid);
+        if SAVED_REGS_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for shard in &SAVED_LIVE_THREAD_REGS {
+            let has_pid = shard
+                .0
+                .read()
+                .range((pid, 0)..=(pid, u64::MAX))
+                .next()
+                .is_some();
+            if !has_pid {
+                continue;
+            }
+            let mut g = shard.0.write();
+            let before = g.len();
+            g.retain(|&(p, _), _| p != pid);
+            let removed = before - g.len();
+            if removed > 0 {
+                SAVED_REGS_COUNT.fetch_sub(removed, Ordering::AcqRel);
+            }
+        }
     }
 
     pub(super) fn srv_3456_dyld_notify_register(

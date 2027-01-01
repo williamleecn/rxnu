@@ -1,9 +1,10 @@
-//! `IrqRwLock`-Deduplicated Recipe Bank (`GlobalVoucherTable`) & Per-Thread Voucher Binding.
+//! 16-Shard 64B-Aligned `IrqRwLock`-Deduplicated Recipe Bank (`GlobalVoucherTable`)
+//! & Sharded Per-Thread Voucher Binding.
 
 use super::{
-    compute_canonical_attrs_hash, insert_voucher_send_right, is_valid_specific_voucher_key,
-    lookup_voucher_port_in_task, read_le_u32, voucher_from_ipc_port, IpcVoucherObject,
-    THREAD_VOUCHER_QOS_HOOK,
+    compute_canonical_attrs_hash, insert_voucher_send_right, invoke_thread_voucher_qos_hook,
+    is_valid_specific_voucher_key, lookup_voucher_port_in_task, read_le_u32,
+    voucher_from_ipc_port, voucher_shard_index, IpcVoucherObject, VOUCHER_SHARDS,
 };
 use crate::vm::MachTaskContext;
 use crate::voucher_consts::*;
@@ -16,14 +17,51 @@ use rxnu_hal::sync::IrqRwLock;
 
 struct VoucherRecipeBank {
     by_hash: BTreeMap<u64, Vec<Arc<IpcVoucherObject>>>,
-    by_id: BTreeMap<u64, Arc<IpcVoucherObject>>,
 }
 
 impl VoucherRecipeBank {
     const fn new() -> Self {
         Self {
             by_hash: BTreeMap::new(),
-            by_id: BTreeMap::new(),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct VoucherBankShard {
+    inner: IrqRwLock<VoucherRecipeBank>,
+}
+
+impl VoucherBankShard {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(VoucherRecipeBank::new()),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct VoucherIdShard {
+    inner: IrqRwLock<BTreeMap<u64, Arc<IpcVoucherObject>>>,
+}
+
+impl VoucherIdShard {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct ThreadVoucherShard {
+    inner: IrqRwLock<BTreeMap<u64, Arc<IpcVoucherObject>>>,
+}
+
+impl ThreadVoucherShard {
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(BTreeMap::new()),
         }
     }
 }
@@ -43,8 +81,9 @@ pub struct VoucherTelemetrySnapshot {
 }
 
 pub struct GlobalVoucherTable {
-    bank: IrqRwLock<VoucherRecipeBank>,
-    pub thread_vouchers: IrqRwLock<BTreeMap<u64, Arc<IpcVoucherObject>>>,
+    bank_shards: [VoucherBankShard; VOUCHER_SHARDS],
+    id_shards: [VoucherIdShard; VOUCHER_SHARDS],
+    thread_vouchers: [ThreadVoucherShard; VOUCHER_SHARDS],
     bound_thread_count: AtomicUsize,
     next_voucher_id: AtomicU64,
     created: AtomicU64,
@@ -62,8 +101,9 @@ pub static GLOBAL_VOUCHER_TABLE: GlobalVoucherTable = GlobalVoucherTable::new();
 impl GlobalVoucherTable {
     pub const fn new() -> Self {
         Self {
-            bank: IrqRwLock::new(VoucherRecipeBank::new()),
-            thread_vouchers: IrqRwLock::new(BTreeMap::new()),
+            bank_shards: [const { VoucherBankShard::new() }; VOUCHER_SHARDS],
+            id_shards: [const { VoucherIdShard::new() }; VOUCHER_SHARDS],
+            thread_vouchers: [const { ThreadVoucherShard::new() }; VOUCHER_SHARDS],
             bound_thread_count: AtomicUsize::new(0),
             next_voucher_id: AtomicU64::new(1),
             created: AtomicU64::new(0),
@@ -78,7 +118,8 @@ impl GlobalVoucherTable {
     }
 
     pub fn lookup_by_id(&self, voucher_id: u64) -> Option<Arc<IpcVoucherObject>> {
-        self.bank.read().by_id.get(&voucher_id).cloned()
+        let shard = voucher_shard_index(voucher_id);
+        self.id_shards[shard].inner.read().get(&voucher_id).cloned()
     }
 
     pub(super) fn intern_canonical_attrs(
@@ -87,8 +128,9 @@ impl GlobalVoucherTable {
         legacy_raw16: Option<[u8; 16]>,
     ) -> Arc<IpcVoucherObject> {
         let hash = compute_canonical_attrs_hash(&attrs, legacy_raw16.as_ref());
+        let h_shard = voucher_shard_index(hash);
         {
-            let rg = self.bank.read();
+            let rg = self.bank_shards[h_shard].inner.read();
             if let Some(bucket) = rg.by_hash.get(&hash) {
                 for existing in bucket {
                     if existing.attrs == attrs && existing.legacy_raw16 == legacy_raw16 {
@@ -98,7 +140,7 @@ impl GlobalVoucherTable {
                 }
             }
         }
-        let mut wg = self.bank.write();
+        let mut wg = self.bank_shards[h_shard].inner.write();
         if let Some(bucket) = wg.by_hash.get(&hash) {
             for existing in bucket {
                 if existing.attrs == attrs && existing.legacy_raw16 == legacy_raw16 {
@@ -109,8 +151,12 @@ impl GlobalVoucherTable {
         }
         let vid = self.next_voucher_id.fetch_add(1, Ordering::Relaxed);
         let obj = Arc::new(IpcVoucherObject::new(vid, hash, attrs, legacy_raw16));
+        let id_shard = voucher_shard_index(vid);
+        self.id_shards[id_shard]
+            .inner
+            .write()
+            .insert(vid, Arc::clone(&obj));
         wg.by_hash.entry(hash).or_default().push(Arc::clone(&obj));
-        wg.by_id.insert(vid, Arc::clone(&obj));
         self.created.fetch_add(1, Ordering::Relaxed);
         obj
     }
@@ -168,8 +214,32 @@ impl GlobalVoucherTable {
 
             match cmd {
                 MACH_VOUCHER_ATTR_NOOP => {}
-                MACH_VOUCHER_ATTR_COPY
-                | MACH_VOUCHER_ATTR_AUTO_REDEEM
+                MACH_VOUCHER_ATTR_COPY => {
+                    if !content.is_empty() {
+                        return Err(KernReturn::InvalidArgument);
+                    }
+                    if let Some(prev) = prev_voucher {
+                        if key == MACH_VOUCHER_ATTR_KEY_ALL {
+                            attrs.clear();
+                            for (&pk, pv) in &prev.attrs {
+                                attrs.insert(pk, pv.clone());
+                            }
+                        } else if is_valid_specific_voucher_key(key) {
+                            if let Some(pv) = prev.attrs.get(&key) {
+                                attrs.insert(key, pv.clone());
+                            } else {
+                                attrs.remove(&key);
+                            }
+                        } else {
+                            return Err(KernReturn::InvalidArgument);
+                        }
+                    } else if key != MACH_VOUCHER_ATTR_KEY_ALL
+                        && !is_valid_specific_voucher_key(key)
+                    {
+                        return Err(KernReturn::InvalidArgument);
+                    }
+                }
+                MACH_VOUCHER_ATTR_AUTO_REDEEM
                 | MACH_VOUCHER_ATTR_REDEEM
                 | MACH_VOUCHER_ATTR_SEND_PREPROCESS => {
                     if let Some(prev) = prev_voucher {
@@ -193,10 +263,23 @@ impl GlobalVoucherTable {
                     }
                 }
                 MACH_VOUCHER_ATTR_REMOVE => {
+                    if !content.is_empty() {
+                        return Err(KernReturn::InvalidArgument);
+                    }
                     if key == MACH_VOUCHER_ATTR_KEY_ALL {
-                        attrs.clear();
+                        if let Some(prev) = prev_voucher {
+                            attrs.retain(|pk, pv| prev.attrs.get(pk) != Some(pv));
+                        } else {
+                            attrs.clear();
+                        }
                     } else if is_valid_specific_voucher_key(key) {
-                        attrs.remove(&key);
+                        if let Some(prev) = prev_voucher {
+                            if attrs.get(&key) == prev.attrs.get(&key) {
+                                attrs.remove(&key);
+                            }
+                        } else {
+                            attrs.remove(&key);
+                        }
                     } else if key != MACH_VOUCHER_ATTR_KEY_NONE {
                         return Err(KernReturn::InvalidArgument);
                     }
@@ -259,7 +342,8 @@ impl GlobalVoucherTable {
         if self.bound_thread_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.thread_vouchers.read().get(&tid).cloned()
+        let shard = voucher_shard_index(tid);
+        self.thread_vouchers[shard].inner.read().get(&tid).cloned()
     }
 
     fn apply_thread_voucher_change(
@@ -269,13 +353,23 @@ impl GlobalVoucherTable {
         is_swap: bool,
     ) -> Option<Arc<IpcVoucherObject>> {
         let qos_hint = voucher.as_ref().and_then(|v| v.qos_priority_hint());
+        let shard = voucher_shard_index(tid);
         let prev = {
-            let mut wg = self.thread_vouchers.write();
+            let mut wg = self.thread_vouchers[shard].inner.write();
+            let is_some = voucher.is_some();
             let res = match voucher {
                 Some(v) => wg.insert(tid, v),
                 None => wg.remove(&tid),
             };
-            self.bound_thread_count.store(wg.len(), Ordering::Release);
+            match (res.is_some(), is_some) {
+                (false, true) => {
+                    self.bound_thread_count.fetch_add(1, Ordering::Release);
+                }
+                (true, false) => {
+                    self.bound_thread_count.fetch_sub(1, Ordering::Release);
+                }
+                _ => {}
+            }
             res
         };
         if is_swap {
@@ -287,10 +381,7 @@ impl GlobalVoucherTable {
         if qos_hint.is_some() || prev_qos.is_some() {
             self.qos_propagations.fetch_add(1, Ordering::Relaxed);
         }
-        let hook_opt = *THREAD_VOUCHER_QOS_HOOK.lock();
-        if let Some(hook) = hook_opt {
-            hook(tid, qos_hint);
-        }
+        invoke_thread_voucher_qos_hook(tid, qos_hint);
         prev
     }
 
@@ -307,17 +398,17 @@ impl GlobalVoucherTable {
     }
 
     pub fn clear_thread_voucher(&self, tid: u64) {
+        let shard = voucher_shard_index(tid);
         let removed = {
-            let mut wg = self.thread_vouchers.write();
+            let mut wg = self.thread_vouchers[shard].inner.write();
             let r = wg.remove(&tid).is_some();
-            self.bound_thread_count.store(wg.len(), Ordering::Release);
+            if r {
+                self.bound_thread_count.fetch_sub(1, Ordering::Release);
+            }
             r
         };
         if removed {
-            let hook_opt = *THREAD_VOUCHER_QOS_HOOK.lock();
-            if let Some(hook) = hook_opt {
-                hook(tid, None);
-            }
+            invoke_thread_voucher_qos_hook(tid, None);
         }
     }
 
@@ -339,11 +430,17 @@ impl GlobalVoucherTable {
     }
 
     pub fn telemetry_snapshot(&self) -> VoucherTelemetrySnapshot {
+        let active_bank = self.id_shards.iter().map(|s| s.inner.read().len()).sum();
+        let bound_threads = self
+            .thread_vouchers
+            .iter()
+            .map(|s| s.inner.read().len())
+            .sum();
         VoucherTelemetrySnapshot {
             created: self.created.load(Ordering::Relaxed),
             dedup_hits: self.dedup_hits.load(Ordering::Relaxed),
-            active_bank: self.bank.read().by_id.len(),
-            bound_threads: self.thread_vouchers.read().len(),
+            active_bank,
+            bound_threads,
             extract_ops: self.extract_ops.load(Ordering::Relaxed),
             attr_cmds: self.attr_cmds.load(Ordering::Relaxed),
             thread_binds: self.thread_binds.load(Ordering::Relaxed),

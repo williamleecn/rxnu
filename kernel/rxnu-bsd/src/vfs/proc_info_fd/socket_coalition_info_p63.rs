@@ -18,8 +18,50 @@ use crate::syscall::consts::SYS_COALITION_INFO;
 use crate::syscall::proc_info_consts::*;
 use crate::vfs::{RamFs, RegisteredProcMeta, VfsEntry};
 
-static PID_COALITION_CACHE: IrqRwLock<BTreeMap<(usize, u32), u64>> =
-    IrqRwLock::new(BTreeMap::new());
+const PID_COALITION_CACHE_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct PidCoalitionCacheShard(IrqRwLock<BTreeMap<(usize, u32), u64>>);
+
+impl PidCoalitionCacheShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn coalition_cache_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn coalition_cache_shard_idx(vfs_addr: usize, pid: u32) -> usize {
+    let key = (vfs_addr as u64) ^ ((pid as u64).rotate_left(32));
+    (coalition_cache_splitmix64(key) as usize) & (PID_COALITION_CACHE_SHARDS - 1)
+}
+
+static PID_COALITION_CACHE: [PidCoalitionCacheShard; PID_COALITION_CACHE_SHARDS] =
+    [const { PidCoalitionCacheShard::new() }; PID_COALITION_CACHE_SHARDS];
+
+#[inline]
+fn coalition_cache_get(vfs_addr: usize, pid: u32) -> Option<u64> {
+    PID_COALITION_CACHE[coalition_cache_shard_idx(vfs_addr, pid)]
+        .0
+        .read()
+        .get(&(vfs_addr, pid))
+        .copied()
+}
+
+#[inline]
+fn coalition_cache_set_if_changed(vfs_addr: usize, pid: u32, cid: u64) {
+    let shard = &PID_COALITION_CACHE[coalition_cache_shard_idx(vfs_addr, pid)].0;
+    if shard.read().get(&(vfs_addr, pid)).copied() != Some(cid) {
+        shard.write().insert((vfs_addr, pid), cid);
+    }
+}
 
 #[inline]
 fn vfs_key(vfs: &RamFs) -> usize {
@@ -101,10 +143,7 @@ impl RamFs {
     ) {
         let summary = self.coalition_persona.telemetry_summary();
         if summary.contains(" created=0 ") {
-            let ck = (vfs_key(self), target_pid);
-            if PID_COALITION_CACHE.read().get(&ck).copied() != Some(COALITION_ID_KERNEL) {
-                PID_COALITION_CACHE.write().insert(ck, COALITION_ID_KERNEL);
-            }
+            coalition_cache_set_if_changed(vfs_key(self), target_pid, COALITION_ID_KERNEL);
             return;
         }
         if target_pid == proc.pid && buf_va >= 0x1000 && raw_bufsize >= 8 {
@@ -130,10 +169,7 @@ impl RamFs {
                 let raw8_opt = proc.task.vm.lock().read_user_bytes(buf_va, 8).ok();
                 if let Some(raw8) = raw8_opt {
                     let cid = u64::from_le_bytes(raw8.try_into().unwrap()).max(COALITION_ID_KERNEL);
-                    let ck = (vfs_key(self), proc.pid);
-                    if PID_COALITION_CACHE.read().get(&ck).copied() != Some(cid) {
-                        PID_COALITION_CACHE.write().insert(ck, cid);
-                    }
+                    coalition_cache_set_if_changed(vfs_key(self), proc.pid, cid);
                 }
             }
         }
@@ -145,11 +181,8 @@ impl RamFs {
             return [COALITION_ID_KERNEL, COALITION_ID_KERNEL, 0];
         }
         let k = vfs_key(self);
-        let cache = PID_COALITION_CACHE.read();
-        let cid = cache
-            .get(&(k, pid))
-            .copied()
-            .or_else(|| (ppid != 0).then(|| cache.get(&(k, ppid)).copied()).flatten())
+        let cid = coalition_cache_get(k, pid)
+            .or_else(|| (ppid != 0).then(|| coalition_cache_get(k, ppid)).flatten())
             .unwrap_or_else(|| parse_latest_created_cid(&summary))
             .max(COALITION_ID_KERNEL);
         [cid, cid, 0]
@@ -168,12 +201,11 @@ impl RamFs {
             return COALITION_ID_KERNEL;
         }
         let k = vfs_key(self);
-        let cache = PID_COALITION_CACHE.read();
-        if let Some(&cid) = cache.get(&(k, pid)) {
+        if let Some(cid) = coalition_cache_get(k, pid) {
             return cid.max(COALITION_ID_KERNEL);
         }
         if ppid != 0 {
-            if let Some(&pcid) = cache.get(&(k, ppid)) {
+            if let Some(pcid) = coalition_cache_get(k, ppid) {
                 return pcid.max(COALITION_ID_KERNEL);
             }
         }

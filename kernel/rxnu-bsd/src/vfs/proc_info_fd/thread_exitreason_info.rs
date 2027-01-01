@@ -22,7 +22,32 @@ use crate::syscall::proc_info_consts::*;
 use crate::vfs::types::{load_proc_exit_reason, store_proc_exit_reason, ProcExitReasonEntry};
 use crate::vfs::{fnv1a_ino, RamFs, RegisteredProcMeta, VfsStatInfo};
 
-static ACTIVE_CALLER_TID_HINT: IrqRwLock<BTreeMap<usize, u64>> = IrqRwLock::new(BTreeMap::new());
+const ACTIVE_TID_HINT_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ActiveTidHintShard(IrqRwLock<BTreeMap<usize, u64>>);
+
+impl ActiveTidHintShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn active_tid_hint_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn active_tid_hint_shard_idx(pkey: usize) -> usize {
+    (active_tid_hint_splitmix64(pkey as u64) as usize) & (ACTIVE_TID_HINT_SHARDS - 1)
+}
+
+static ACTIVE_CALLER_TID_HINT: [ActiveTidHintShard; ACTIVE_TID_HINT_SHARDS] =
+    [const { ActiveTidHintShard::new() }; ACTIVE_TID_HINT_SHARDS];
 
 #[inline]
 fn vfs_addr_key(vfs: &RamFs) -> usize {
@@ -86,7 +111,11 @@ impl RamFs {
             return tid;
         }
         let pkey = alloc::sync::Arc::as_ptr(&proc.comm) as usize;
-        if let Some(&hint_tid) = ACTIVE_CALLER_TID_HINT.read().get(&pkey) {
+        if let Some(&hint_tid) = ACTIVE_CALLER_TID_HINT[active_tid_hint_shard_idx(pkey)]
+            .0
+            .read()
+            .get(&pkey)
+        {
             if hint_tid != 0 { return hint_tid; }
         }
         proc.main_tid()
@@ -97,11 +126,17 @@ impl RamFs {
         let pkey = alloc::sync::Arc::as_ptr(&proc.comm) as usize;
         match tid {
             Some(t) if t != 0 => {
-                ACTIVE_CALLER_TID_HINT.write().insert(pkey, t);
+                ACTIVE_CALLER_TID_HINT[active_tid_hint_shard_idx(pkey)]
+                    .0
+                    .write()
+                    .insert(pkey, t);
                 let _ = self.register_proc_thread(proc.pid, t);
             }
             _ => {
-                ACTIVE_CALLER_TID_HINT.write().remove(&pkey);
+                ACTIVE_CALLER_TID_HINT[active_tid_hint_shard_idx(pkey)]
+                    .0
+                    .write()
+                    .remove(&pkey);
             }
         }
     }

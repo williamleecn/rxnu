@@ -343,11 +343,44 @@ pub(crate) struct ProcExitReasonEntry {
     pub reason_text: String,
 }
 
-#[allow(clippy::type_complexity)]
-pub(in crate::vfs) static PROC_THREAD_MAP: IrqRwLock<
-    BTreeMap<usize, BTreeMap<u64, ProcThreadTelemetryEntry>>,
-> = IrqRwLock::new(BTreeMap::new());
 const VFS_PROC_MAP_SHARDS: usize = 16;
+
+type ProcThreadInnerMap = BTreeMap<usize, BTreeMap<u64, ProcThreadTelemetryEntry>>;
+
+#[repr(align(64))]
+struct ProcThreadShard(IrqRwLock<ProcThreadInnerMap>);
+
+impl ProcThreadShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+pub(in crate::vfs) struct ShardedProcThreadMap([ProcThreadShard; VFS_PROC_MAP_SHARDS]);
+
+impl ShardedProcThreadMap {
+    const fn new() -> Self {
+        Self([const { ProcThreadShard::new() }; VFS_PROC_MAP_SHARDS])
+    }
+
+    #[inline]
+    pub(in crate::vfs) fn read_for_key(
+        &self,
+        key: usize,
+    ) -> rxnu_hal::sync::IrqRwReadGuard<'_, ProcThreadInnerMap> {
+        self.0[udata_shard_idx(key)].0.read()
+    }
+
+    #[inline]
+    pub(in crate::vfs) fn write_for_key(
+        &self,
+        key: usize,
+    ) -> rxnu_hal::sync::IrqRwWriteGuard<'_, ProcThreadInnerMap> {
+        self.0[udata_shard_idx(key)].0.write()
+    }
+}
+
+pub(in crate::vfs) static PROC_THREAD_MAP: ShardedProcThreadMap = ShardedProcThreadMap::new();
 
 #[repr(align(64))]
 struct ProcExitReasonShard(IrqRwLock<BTreeMap<(usize, u32), ProcExitReasonEntry>>);
@@ -430,7 +463,7 @@ pub(crate) fn alloc_proc_instance_id() -> usize {
 }
 
 pub(crate) fn purge_proc_instance_maps(key: usize) {
-    PROC_THREAD_MAP.write().remove(&key);
+    PROC_THREAD_MAP.write_for_key(key).remove(&key);
     PROC_UDATA_MAP[udata_shard_idx(key)].0.write().remove(&key);
 }
 
@@ -493,7 +526,7 @@ impl RegisteredProcMeta {
     pub fn register_thread_telemetry(&self, pid: u32, tid: u64) {
         let main_tid = ((pid as u64) << 16) | 1;
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.write();
+        let mut g = PROC_THREAD_MAP.write_for_key(key);
         let map = g.entry(key).or_default();
         map.entry(main_tid)
             .or_insert_with(|| ProcThreadTelemetryEntry::new_default(main_tid, 0));
@@ -508,7 +541,7 @@ impl RegisteredProcMeta {
         let main_tid = ((pid as u64) << 16) | 1;
         if tid != main_tid {
             let key = self.proc_instance_key();
-            let mut g = PROC_THREAD_MAP.write();
+            let mut g = PROC_THREAD_MAP.write_for_key(key);
             if let Some(map) = g.get_mut(&key) {
                 map.remove(&tid);
             }

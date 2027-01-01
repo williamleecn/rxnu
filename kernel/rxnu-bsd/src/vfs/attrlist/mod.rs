@@ -14,8 +14,151 @@ mod attrlist_p63;
 mod object_bulk;
 mod object_bulk_p64;
 
-static VNODE_BIRTHTIME_MAP: IrqSpinLock<BTreeMap<(usize, String), (i64, i64)>> =
-    IrqSpinLock::new(BTreeMap::new());
+use core::sync::atomic::AtomicUsize;
+
+const VNODE_BIRTHTIME_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct VnodeBirthtimeShard(IrqRwLock<BTreeMap<(usize, String), (i64, i64)>>);
+
+impl VnodeBirthtimeShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn birthtime_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn birthtime_fnv1a_path(path: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[inline]
+pub fn birthtime_shard_index(vfs_id: usize, path: &str) -> usize {
+    let mixed = birthtime_splitmix64(birthtime_fnv1a_path(path) ^ (vfs_id as u64));
+    (mixed as usize) & (VNODE_BIRTHTIME_SHARDS - 1)
+}
+
+static BIRTHTIME_OVERRIDE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the current number of cached/overridden vnode birthtime entries.
+#[inline]
+pub fn birthtime_override_count() -> usize {
+    BIRTHTIME_OVERRIDE_COUNT.load(Ordering::Acquire)
+}
+
+/// Pure read lookup for a vnode birthtime override; skips all locks when count is 0.
+#[inline]
+pub fn birthtime_override_get(vfs_id: usize, path: &str) -> Option<(i64, i64)> {
+    if BIRTHTIME_OVERRIDE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let idx = birthtime_shard_index(vfs_id, path);
+    let key = (vfs_id, String::from(path));
+    VNODE_BIRTHTIME_MAP.shards[idx].0.read().get(&key).copied()
+}
+
+struct BirthtimeVal((i64, i64));
+
+impl core::ops::Deref for BirthtimeVal {
+    type Target = (i64, i64);
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+struct BirthtimeEntry<'a> {
+    map: &'a ShardedVnodeBirthtimeMap,
+    key: (usize, String),
+}
+
+impl<'a> BirthtimeEntry<'a> {
+    fn or_insert(self, default: (i64, i64)) -> BirthtimeVal {
+        let idx = birthtime_shard_index(self.key.0, &self.key.1);
+        let shard = &self.map.shards[idx];
+        if BIRTHTIME_OVERRIDE_COUNT.load(Ordering::Acquire) != 0 {
+            if let Some(&val) = shard.0.read().get(&self.key) {
+                return BirthtimeVal(val);
+            }
+        }
+        let mut g = shard.0.write();
+        if let Some(&val) = g.get(&self.key) {
+            return BirthtimeVal(val);
+        }
+        g.insert(self.key, default);
+        BIRTHTIME_OVERRIDE_COUNT.fetch_add(1, Ordering::Release);
+        BirthtimeVal(default)
+    }
+}
+
+struct ShardedVnodeBirthtimeGuard<'a> {
+    map: &'a ShardedVnodeBirthtimeMap,
+}
+
+impl<'a> ShardedVnodeBirthtimeGuard<'a> {
+    #[inline]
+    fn entry(&mut self, key: (usize, String)) -> BirthtimeEntry<'a> {
+        BirthtimeEntry { map: self.map, key }
+    }
+
+    fn insert(&mut self, key: (usize, String), value: (i64, i64)) -> Option<(i64, i64)> {
+        let idx = birthtime_shard_index(key.0, &key.1);
+        let prev = self.map.shards[idx].0.write().insert(key, value);
+        if prev.is_none() {
+            BIRTHTIME_OVERRIDE_COUNT.fetch_add(1, Ordering::Release);
+        }
+        prev
+    }
+}
+
+struct ShardedVnodeBirthtimeMap {
+    shards: [VnodeBirthtimeShard; VNODE_BIRTHTIME_SHARDS],
+}
+
+impl ShardedVnodeBirthtimeMap {
+    const fn new() -> Self {
+        Self {
+            shards: [
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+                VnodeBirthtimeShard::new(),
+            ],
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> ShardedVnodeBirthtimeGuard<'_> {
+        ShardedVnodeBirthtimeGuard { map: self }
+    }
+}
+
+static VNODE_BIRTHTIME_MAP: ShardedVnodeBirthtimeMap = ShardedVnodeBirthtimeMap::new();
 
 #[inline]
 fn attrlist_vfs_key(vfs: &RamFs) -> usize {

@@ -51,8 +51,32 @@ impl ProcExtraKqueuesRwMap {
     }
 }
 
-static PROC_EGID_ARC_MAP: IrqRwLock<BTreeMap<usize, Arc<AtomicU32>>> =
-    IrqRwLock::new(BTreeMap::new());
+const PROC_EGID_MAP_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ProcEgidShard(IrqRwLock<BTreeMap<usize, Arc<AtomicU32>>>);
+
+impl ProcEgidShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn proc_egid_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn proc_egid_shard_idx(key: usize) -> usize {
+    (proc_egid_splitmix64(key as u64) as usize) & (PROC_EGID_MAP_SHARDS - 1)
+}
+
+static PROC_EGID_ARC_MAP: [ProcEgidShard; PROC_EGID_MAP_SHARDS] =
+    [const { ProcEgidShard::new() }; PROC_EGID_MAP_SHARDS];
 pub(in crate::vfs::proc_info_fd) static PROC_EXTRA_KQUEUES_MAP: ProcExtraKqueuesRwMap =
     ProcExtraKqueuesRwMap::new();
 static NEXT_UPTR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -112,7 +136,11 @@ impl RegisteredProcMeta {
     #[inline]
     pub fn effective_gid(&self) -> u32 {
         let key = self.proc_instance_key();
-        let arc_opt = PROC_EGID_ARC_MAP.read().get(&key).cloned();
+        let arc_opt = PROC_EGID_ARC_MAP[proc_egid_shard_idx(key)]
+            .0
+            .read()
+            .get(&key)
+            .cloned();
         arc_opt.map_or_else(
             || self.gid.load(Ordering::Acquire),
             |a| a.load(Ordering::Acquire),
@@ -123,7 +151,7 @@ impl RegisteredProcMeta {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.write();
+        let mut g = PROC_THREAD_MAP.write_for_key(key);
         if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.name = [0u8; 64];
@@ -140,7 +168,7 @@ impl RegisteredProcMeta {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.write();
+        let mut g = PROC_THREAD_MAP.write_for_key(key);
         if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.user_time_ns = ent.user_time_ns.saturating_add(user_ns);
@@ -153,7 +181,7 @@ impl RegisteredProcMeta {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.write();
+        let mut g = PROC_THREAD_MAP.write_for_key(key);
         if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.qos_tier = qos;
@@ -167,7 +195,7 @@ impl RegisteredProcMeta {
         let main_tid = ((pid as u64) << 16) | 1;
         self.register_thread_telemetry(pid, main_tid);
         let key = self.proc_instance_key();
-        let g = PROC_THREAD_MAP.read();
+        let g = PROC_THREAD_MAP.read_for_key(key);
         let mut out = vec![main_tid];
         if let Some(map) = g.get(&key) {
             for &t in map.keys() {
@@ -189,7 +217,7 @@ impl RegisteredProcMeta {
         let target = if tid == 0 { main_tid } else { tid };
         let key = self.proc_instance_key();
         PROC_THREAD_MAP
-            .read()
+            .read_for_key(key)
             .get(&key)
             .and_then(|m| m.get(&target).copied())
     }
@@ -207,7 +235,10 @@ impl RamFs {
             g.get(&pid).map(|m| m.proc_instance_key())
         };
         if let Some(key) = key_opt {
-            PROC_EGID_ARC_MAP.write().insert(key, Arc::clone(egid));
+            PROC_EGID_ARC_MAP[proc_egid_shard_idx(key)]
+                .0
+                .write()
+                .insert(key, Arc::clone(egid));
             PROC_EXTRA_KQUEUES_MAP.write().entry(key).or_default().workq =
                 Some(Arc::downgrade(workq_kq));
         }

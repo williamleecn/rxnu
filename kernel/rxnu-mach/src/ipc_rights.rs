@@ -180,6 +180,11 @@ impl IpcSpace {
             self.free_slots.push(idx);
             self.remove_kuid_slot_if_matches(port.kuid(), idx);
         }
+        self.remove_from_all_port_sets(name);
+        Ok(port)
+    }
+
+    pub(crate) fn remove_from_all_port_sets(&mut self, name: PortName) {
         for pslot in &mut self.slots {
             if let Some(ref mut pe) = pslot.entry {
                 if pe.is_port_set {
@@ -187,7 +192,31 @@ impl IpcSpace {
                 }
             }
         }
-        Ok(port)
+    }
+
+    /// Returns `true` when `recv_or_pset` names a live, active receive right (`has_receive && port.is_active()`)
+    /// or a port set containing at least one live, active receive-right member.
+    pub fn is_live_receive_or_pset(&self, recv_or_pset: PortName) -> bool {
+        let Some(idx) = recv_or_pset.slot_index() else {
+            return false;
+        };
+        let Some(slot) = self.slots.get(idx) else {
+            return false;
+        };
+        if slot.generation != recv_or_pset.generation() {
+            return false;
+        }
+        let Some(entry) = slot.entry.as_ref() else {
+            return false;
+        };
+        if entry.is_port_set {
+            entry
+                .pset_members
+                .iter()
+                .any(|&m| self.lookup_receive_only(m).is_ok())
+        } else {
+            entry.has_receive && entry.port.is_active()
+        }
     }
 
     pub(crate) fn adopt_inflight_send(&mut self, port: Arc<IpcPort>) -> PortName {

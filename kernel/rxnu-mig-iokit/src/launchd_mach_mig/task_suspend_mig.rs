@@ -3,14 +3,16 @@
 //! send-once lifecycle (`XNU task_suspension_notify` auto-resume parity).
 
 use super::*;
+use alloc::collections::BTreeMap;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KObjectOps;
 
-const MAX_TRACKED_SUSPEND_TOKENS: usize = 128;
+const SUSPEND_TOKEN_SHARDS: usize = 16;
+const MAX_TRACKED_SUSPEND_TOKENS_PER_SHARD: usize = 16;
 
 struct SuspendTokenEntry {
-    port_kuid: u64,
     caller_pid: u32,
     port_name: PortName,
     target_pid: u32,
@@ -18,7 +20,37 @@ struct SuspendTokenEntry {
     target: Weak<MachTaskContext>,
 }
 
-static SUSPEND_TOKENS: IrqSpinLock<Vec<SuspendTokenEntry>> = IrqSpinLock::new(Vec::new());
+#[repr(align(64))]
+struct SuspendTokenShard(IrqRwLock<BTreeMap<u64, SuspendTokenEntry>>);
+
+impl SuspendTokenShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+static ACTIVE_SUSPEND_TOKEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SUSPEND_TOKENS: [SuspendTokenShard; SUSPEND_TOKEN_SHARDS] = [
+    SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(),
+    SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(),
+    SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(),
+    SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(), SuspendTokenShard::new(),
+];
+
+#[inline]
+fn suspend_token_shard_idx(port_kuid: u64) -> usize {
+    let h = port_kuid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h ^ (h >> 32)) as usize) & (SUSPEND_TOKEN_SHARDS - 1)
+}
+
+fn prune_resumed_in_shard(map: &mut BTreeMap<u64, SuspendTokenEntry>) {
+    let before = map.len();
+    map.retain(|_, e| !e.resumed.load(Ordering::Acquire));
+    let removed = before - map.len();
+    if removed > 0 {
+        ACTIVE_SUSPEND_TOKEN_COUNT.fetch_sub(removed, Ordering::AcqRel);
+    }
+}
 
 /// Kernel object backing a Darwin `task_suspension_token_t` (`IKOT_TASK_RESUME` send-once right).
 /// Resumes `target` when consumed by `MIG 3437` (`task_resume2`) or when the last send-once
@@ -64,37 +96,87 @@ impl Drop for TaskSuspensionTokenKObj {
 }
 
 fn has_active_token_for_pid(pid: u32) -> bool {
-    let mut g = SUSPEND_TOKENS.lock();
-    g.retain(|e| !e.resumed.load(Ordering::Acquire));
-    g.iter().any(|e| e.target_pid == pid)
+    if ACTIVE_SUSPEND_TOKEN_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    for shard in &SUSPEND_TOKENS {
+        if shard
+            .0
+            .read()
+            .values()
+            .any(|e| e.target_pid == pid && !e.resumed.load(Ordering::Acquire))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn mark_all_tokens_resumed_for_pid(pid: u32) {
-    let mut g = SUSPEND_TOKENS.lock();
-    for e in g.iter() {
-        if e.target_pid == pid {
-            e.resumed.store(true, Ordering::Release);
-        }
+    if ACTIVE_SUSPEND_TOKEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
     }
-    g.retain(|e| !e.resumed.load(Ordering::Acquire));
+    for shard in &SUSPEND_TOKENS {
+        let has_pid = shard.0.read().values().any(|e| e.target_pid == pid);
+        if !has_pid {
+            continue;
+        }
+        let mut g = shard.0.write();
+        for e in g.values() {
+            if e.target_pid == pid {
+                e.resumed.store(true, Ordering::Release);
+            }
+        }
+        prune_resumed_in_shard(&mut g);
+    }
 }
 
 fn take_tracked_token_by_caller_port(
     caller_pid: u32,
     pname: PortName,
 ) -> Option<(u32, Arc<AtomicBool>, Weak<MachTaskContext>)> {
-    let mut g = SUSPEND_TOKENS.lock();
-    g.retain(|e| !e.resumed.load(Ordering::Acquire));
-    let idx = g
-        .iter()
-        .position(|e| e.caller_pid == caller_pid && e.port_name == pname)?;
-    let entry = g.swap_remove(idx);
-    Some((entry.target_pid, entry.resumed, entry.target))
+    if ACTIVE_SUSPEND_TOKEN_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for shard in &SUSPEND_TOKENS {
+        let found_kuid = shard
+            .0
+            .read()
+            .iter()
+            .find(|(_, e)| {
+                e.caller_pid == caller_pid
+                    && e.port_name == pname
+                    && !e.resumed.load(Ordering::Acquire)
+            })
+            .map(|(&kuid, _)| kuid);
+        if let Some(kuid) = found_kuid {
+            let mut g = shard.0.write();
+            let removed = g.remove(&kuid);
+            if removed.is_some() {
+                ACTIVE_SUSPEND_TOKEN_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+            prune_resumed_in_shard(&mut g);
+            if let Some(entry) = removed {
+                return Some((entry.target_pid, entry.resumed, entry.target));
+            }
+        }
+    }
+    None
 }
 
 fn remove_tracked_token_by_kuid(port_kuid: u64) {
-    let mut g = SUSPEND_TOKENS.lock();
-    g.retain(|e| e.port_kuid != port_kuid && !e.resumed.load(Ordering::Acquire));
+    if ACTIVE_SUSPEND_TOKEN_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let shard = &SUSPEND_TOKENS[suspend_token_shard_idx(port_kuid)];
+    if !shard.0.read().contains_key(&port_kuid) {
+        return;
+    }
+    let mut g = shard.0.write();
+    if g.remove(&port_kuid).is_some() {
+        ACTIVE_SUSPEND_TOKEN_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+    prune_resumed_in_shard(&mut g);
 }
 
 impl IokitMigServer {
@@ -134,19 +216,25 @@ impl IokitMigServer {
         let port_kuid = port.kuid();
         let tok_name = caller.ipc.lock().adopt_inflight_send_once(port);
         if target.pid > 1 {
-            let mut g = SUSPEND_TOKENS.lock();
-            g.retain(|e| !e.resumed.load(Ordering::Acquire));
-            if g.len() >= MAX_TRACKED_SUSPEND_TOKENS {
-                g.remove(0);
+            let mut g = SUSPEND_TOKENS[suspend_token_shard_idx(port_kuid)].0.write();
+            prune_resumed_in_shard(&mut g);
+            if g.len() >= MAX_TRACKED_SUSPEND_TOKENS_PER_SHARD && g.pop_first().is_some() {
+                ACTIVE_SUSPEND_TOKEN_COUNT.fetch_sub(1, Ordering::AcqRel);
             }
-            g.push(SuspendTokenEntry {
+            if g.insert(
                 port_kuid,
-                caller_pid: caller.pid,
-                port_name: tok_name,
-                target_pid: target.pid,
-                resumed: resumed_flag,
-                target: Arc::downgrade(target),
-            });
+                SuspendTokenEntry {
+                    caller_pid: caller.pid,
+                    port_name: tok_name,
+                    target_pid: target.pid,
+                    resumed: resumed_flag,
+                    target: Arc::downgrade(target),
+                },
+            )
+            .is_none()
+            {
+                ACTIVE_SUSPEND_TOKEN_COUNT.fetch_add(1, Ordering::Release);
+            }
         }
         Self::encode_single_port_complex_reply_with_disp(
             req_hdr,

@@ -188,14 +188,17 @@ impl XnuSyscallRouter {
                     (0, 0, false)
                 };
                 if rcv_va != 0 {
-                    let popped = proc
-                        .task
-                        .ipc
-                        .lock()
-                        .try_recv_kmsg_from_port_or_pset(PortName(ev.ident as u32))
-                        .ok()
-                        .flatten();
-                    if let Some((qmsg, member_port, member_ctx)) = popped {
+                    let popped_res = {
+                        let mut ipc_guard = proc.task.ipc.lock();
+                        kq.try_recv_machport_kmsg_if_knote_live(
+                            &mut ipc_guard,
+                            ev.ident,
+                            ev.udata,
+                            ev.flags,
+                        )
+                    };
+                    match popped_res {
+                        Ok(Some((qmsg, member_port, member_ctx))) => {
                         let rcv_opts = ev.fflags as u64;
                         let req_tr = rxnu_mach::kmsg::rcv_trailer_len_for_options(rcv_opts);
                         match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
@@ -241,25 +244,38 @@ impl XnuSyscallRouter {
                                 ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
                             }
                         }
-                    } else {
-                        if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
-                            kq.set_knote_enabled_for_udata(
-                                crate::kqueue::EVFILT_MACHPORT,
-                                ev.ident,
-                                ev.udata,
-                                (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0,
-                                true,
-                            );
                         }
-                        if let Some(tid) = cur_tid {
-                            kq.discard_in_flight_oneshot(
-                                tid,
-                                crate::kqueue::EVFILT_MACHPORT,
-                                ev.ident,
-                                ev.udata,
-                            );
+                        Ok(None) => {
+                            if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
+                                kq.set_knote_enabled_for_udata(
+                                    crate::kqueue::EVFILT_MACHPORT,
+                                    ev.ident,
+                                    ev.udata,
+                                    (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0,
+                                    true,
+                                );
+                            }
+                            if let Some(tid) = cur_tid {
+                                kq.discard_in_flight_oneshot(
+                                    tid,
+                                    crate::kqueue::EVFILT_MACHPORT,
+                                    ev.ident,
+                                    ev.udata,
+                                );
+                            }
+                            ev.filter = 0;
                         }
-                        ev.filter = 0;
+                        Err(()) => {
+                            if let Some(tid) = cur_tid {
+                                kq.discard_in_flight_oneshot(
+                                    tid,
+                                    crate::kqueue::EVFILT_MACHPORT,
+                                    ev.ident,
+                                    ev.udata,
+                                );
+                            }
+                            ev.filter = 0;
+                        }
                     }
                 } else {
                     if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {

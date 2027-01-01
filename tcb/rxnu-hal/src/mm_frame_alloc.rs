@@ -221,46 +221,210 @@ impl FrameAllocInner {
 static DIRECT_MAP_LIMIT_CACHE: AtomicU64 = AtomicU64::new(0);
 pub(super) static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocInner> = IrqSpinLock::new(FrameAllocInner::new());
 
-#[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+#[cfg(not(feature = "rkext-guest"))]
 mod per_cpu_mag {
     use super::*;
-    const CAP: usize = 32;
-    const HALF: usize = CAP / 2;
-    struct Mag { frames: [u64; CAP], len: usize }
-    impl Mag {
-        const fn new() -> Self { Self { frames: [0; CAP], len: 0 } }
-        fn pop(&mut self) -> Option<u64> { (self.len > 0).then(|| { self.len -= 1; self.frames[self.len] }) }
-        fn push(&mut self, pa: u64) -> bool { if self.len >= CAP { return false; } self.frames[self.len] = pa; self.len += 1; true }
+    use core::sync::atomic::AtomicUsize;
+
+    pub(super) const NUM_MAG_SLOTS: usize = 16;
+    pub(super) const MAG_CAPACITY: usize = 64;
+    pub(super) const MAG_BATCH: usize = 32;
+
+    struct FrameMagazine {
+        frames: [u64; MAG_CAPACITY],
+        len: usize,
     }
-    static MAGS: [IrqSpinLock<Mag>; crate::smp_tlb::MAX_SMP_CPUS] = [const { IrqSpinLock::new(Mag::new()) }; crate::smp_tlb::MAX_SMP_CPUS];
+
+    impl FrameMagazine {
+        const fn new() -> Self {
+            Self { frames: [0; MAG_CAPACITY], len: 0 }
+        }
+
+        #[inline]
+        fn pop(&mut self) -> Option<u64> {
+            if self.len == 0 {
+                return None;
+            }
+            self.len -= 1;
+            Some(self.frames[self.len])
+        }
+
+        #[inline]
+        fn push(&mut self, pa: u64) -> bool {
+            if self.len >= MAG_CAPACITY {
+                return false;
+            }
+            self.frames[self.len] = pa;
+            self.len += 1;
+            true
+        }
+    }
+
+    #[repr(align(64))]
+    struct AlignedFrameMagazine(IrqSpinLock<FrameMagazine>);
+
+    impl AlignedFrameMagazine {
+        const fn new() -> Self {
+            Self(IrqSpinLock::new(FrameMagazine::new()))
+        }
+    }
+
+    const _: () = assert!(core::mem::align_of::<AlignedFrameMagazine>() == 64);
+    const _: () = assert!(core::mem::size_of::<AlignedFrameMagazine>() % 64 == 0);
+    const _: () = assert!(NUM_MAG_SLOTS.is_power_of_two());
+    const _: () = assert!(MAG_CAPACITY == MAG_BATCH * 2);
+
+    static MAGAZINES: [AlignedFrameMagazine; NUM_MAG_SLOTS] =
+        [const { AlignedFrameMagazine::new() }; NUM_MAG_SLOTS];
+    static MAGAZINE_CACHED_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline(always)]
+    fn slot_index() -> usize {
+        crate::smp_tlb::current_cpu_slot() % NUM_MAG_SLOTS
+    }
+
+    #[inline(always)]
+    pub(super) fn cached_frame_count() -> usize {
+        MAGAZINE_CACHED_FRAMES.load(Ordering::Acquire)
+    }
+
+    /// Drains all cached frames from every per-CPU magazine back into `FRAME_ALLOCATOR`.
+    /// Never nests magazine locks with `FRAME_ALLOCATOR`.
+    pub(super) fn drain_all_magazines() -> usize {
+        let mut drained_total = 0usize;
+        let mut buf = [0u64; MAG_CAPACITY];
+        for slot in 0..NUM_MAG_SLOTS {
+            let mut n = 0usize;
+            {
+                let mut m = MAGAZINES[slot].0.lock();
+                while n < MAG_CAPACITY {
+                    match m.pop() {
+                        Some(pa) => {
+                            buf[n] = pa;
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+            }
+            if n > 0 {
+                let mut g = FRAME_ALLOCATOR.lock();
+                for &pa in &buf[..n] {
+                    g.dealloc_raw_pa(pa);
+                }
+                MAGAZINE_CACHED_FRAMES.fetch_sub(n, Ordering::AcqRel);
+                drained_total += n;
+            }
+        }
+        drained_total
+    }
+
+    /// Drops all cached magazine entries without returning them to `FRAME_ALLOCATOR`.
+    /// Used only during allocator reset / host arena teardown.
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    pub(super) fn clear_all_magazines() {
+        for slot in 0..NUM_MAG_SLOTS {
+            let mut m = MAGAZINES[slot].0.lock();
+            m.len = 0;
+        }
+        MAGAZINE_CACHED_FRAMES.store(0, Ordering::Release);
+    }
+
     #[inline]
     pub(super) fn alloc_one_unzeroed() -> Result<u64, HalError> {
-        let cpu = crate::smp_tlb::current_cpu_slot();
-        if let Some(pa) = MAGS[cpu].lock().pop() { return Ok(pa); }
-        let (first, mut batch, n) = {
+        let slot = slot_index();
+        {
+            let mut m = MAGAZINES[slot].0.lock();
+            if let Some(pa) = m.pop() {
+                MAGAZINE_CACHED_FRAMES.fetch_sub(1, Ordering::AcqRel);
+                return Ok(pa);
+            }
+        }
+        let mut batch = [0u64; MAG_BATCH];
+        let (first, n) = {
             let mut g = FRAME_ALLOCATOR.lock();
-            let first = g.alloc_one_unzeroed()?;
-            let (mut batch, mut n) = ([0u64; HALF], 0usize);
-            while n < HALF { match g.alloc_one_unzeroed() { Ok(p) => { batch[n] = p; n += 1; } Err(_) => break } }
-            (first, batch, n)
+            match g.alloc_one_unzeroed() {
+                Ok(first) => {
+                    let mut n = 0usize;
+                    while n < MAG_BATCH {
+                        match g.alloc_one_unzeroed() {
+                            Ok(p) => {
+                                batch[n] = p;
+                                n += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if n > 0 {
+                        MAGAZINE_CACHED_FRAMES.fetch_add(n, Ordering::AcqRel);
+                    }
+                    (first, n)
+                }
+                Err(e) => {
+                    drop(g);
+                    if drain_all_magazines() == 0 {
+                        return Err(e);
+                    }
+                    let mut g2 = FRAME_ALLOCATOR.lock();
+                    (g2.alloc_one_unzeroed()?, 0)
+                }
+            }
         };
-        let mut overflow = 0usize;
-        { let mut m = MAGS[cpu].lock(); for i in 0..n { if !m.push(batch[i]) { batch[overflow] = batch[i]; overflow += 1; } } }
-        if overflow > 0 { let mut g = FRAME_ALLOCATOR.lock(); for i in 0..overflow { g.dealloc_raw_pa(batch[i]); } }
+        if n > 0 {
+            let mut overflow = 0usize;
+            {
+                let mut m = MAGAZINES[slot].0.lock();
+                for i in 0..n {
+                    if !m.push(batch[i]) {
+                        batch[overflow] = batch[i];
+                        overflow += 1;
+                    }
+                }
+            }
+            if overflow > 0 {
+                let mut g = FRAME_ALLOCATOR.lock();
+                for &pa in &batch[..overflow] {
+                    g.dealloc_raw_pa(pa);
+                }
+                MAGAZINE_CACHED_FRAMES.fetch_sub(overflow, Ordering::AcqRel);
+            }
+        }
         Ok(first)
     }
+
     #[inline]
     pub(super) fn dealloc_one(pa: u64) {
-        if pa == 0 || (pa & 0xFFF) != 0 { return; }
-        let cpu = crate::smp_tlb::current_cpu_slot();
-        let (mut drain, mut n) = ([0u64; HALF], 0usize);
-        {
-            let mut m = MAGS[cpu].lock();
-            if m.push(pa) { return; }
-            while n < HALF { if let Some(p) = m.pop() { drain[n] = p; n += 1; } else { break; } }
-            let _ = m.push(pa);
+        if pa == 0 || (pa & 0xFFF) != 0 {
+            return;
         }
-        if n > 0 { let mut g = FRAME_ALLOCATOR.lock(); for i in 0..n { g.dealloc_raw_pa(drain[i]); } }
+        let slot = slot_index();
+        let mut drain = [0u64; MAG_BATCH];
+        let mut n = 0usize;
+        {
+            let mut m = MAGAZINES[slot].0.lock();
+            if m.push(pa) {
+                MAGAZINE_CACHED_FRAMES.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            while n < MAG_BATCH {
+                match m.pop() {
+                    Some(p) => {
+                        drain[n] = p;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            let _ = m.push(pa);
+            MAGAZINE_CACHED_FRAMES.fetch_add(1, Ordering::AcqRel);
+        }
+        if n > 0 {
+            let mut g = FRAME_ALLOCATOR.lock();
+            for &p in &drain[..n] {
+                g.dealloc_raw_pa(p);
+            }
+            MAGAZINE_CACHED_FRAMES.fetch_sub(n, Ordering::AcqRel);
+        }
     }
 }
 
@@ -274,9 +438,23 @@ pub extern "sysv64" fn kmod_shared_alloc_frame(out_pa: *mut u64) -> i32 {
     if out_pa.is_null() {
         return -1;
     }
-    let pa = match FRAME_ALLOCATOR.lock().alloc_one_unzeroed() {
+    let first = FRAME_ALLOCATOR.lock().alloc_one_unzeroed();
+    let pa = match first {
         Ok(p) => p,
-        Err(_) => return -1,
+        Err(_) => {
+            #[cfg(not(feature = "rkext-guest"))]
+            {
+                if per_cpu_mag::drain_all_magazines() == 0 {
+                    return -1;
+                }
+                match FRAME_ALLOCATOR.lock().alloc_one_unzeroed() {
+                    Ok(p) => p,
+                    Err(_) => return -1,
+                }
+            }
+            #[cfg(feature = "rkext-guest")]
+            return -1;
+        }
     };
     unsafe {
         core::ptr::write_bytes(phys_to_virt_ptr(pa), 0, PAGE_SIZE);
@@ -292,10 +470,7 @@ pub extern "sysv64" fn kmod_shared_dealloc_frame(pa: u64) {
 pub fn alloc_frame() -> Result<PhysFrame, HalError> {
     #[cfg(not(feature = "rkext-guest"))]
     {
-        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         let pa = per_cpu_mag::alloc_one_unzeroed()?;
-        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-        let pa = FRAME_ALLOCATOR.lock().alloc_one_unzeroed()?;
         unsafe { core::ptr::write_bytes(phys_to_virt_ptr(pa), 0, PAGE_SIZE) };
         Ok(PhysFrame { phys_addr: pa })
     }
@@ -320,20 +495,35 @@ pub fn alloc_frames_batch(count: usize, out: &mut Vec<PhysFrame>) -> Result<(), 
     #[cfg(not(feature = "rkext-guest"))]
     {
         let base_len = out.len();
-        {
-            let mut g = FRAME_ALLOCATOR.lock();
-            for _ in 0..count {
-                match g.alloc_one_unzeroed() {
-                    Ok(pa) => out.push(PhysFrame { phys_addr: pa }),
-                    Err(e) => {
-                        for f in out.drain(base_len..) {
-                            let pa = f.into_raw_phys();
-                            if pa != 0 {
-                                g.dealloc_raw_pa(pa);
+        let mut retried = false;
+        loop {
+            let mut err: Option<HalError> = None;
+            {
+                let mut g = FRAME_ALLOCATOR.lock();
+                for _ in 0..count {
+                    match g.alloc_one_unzeroed() {
+                        Ok(pa) => out.push(PhysFrame { phys_addr: pa }),
+                        Err(e) => {
+                            for f in out.drain(base_len..) {
+                                let pa = f.into_raw_phys();
+                                if pa != 0 {
+                                    g.dealloc_raw_pa(pa);
+                                }
                             }
+                            err = Some(e);
+                            break;
                         }
-                        return Err(e);
                     }
+                }
+            }
+            match err {
+                None => break,
+                Some(e) => {
+                    if !retried && per_cpu_mag::drain_all_magazines() > 0 {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(e);
                 }
             }
         }
@@ -361,10 +551,8 @@ pub fn alloc_frames_batch(count: usize, out: &mut Vec<PhysFrame>) -> Result<(), 
 
 #[inline]
 fn dealloc_phys_raw(pa: u64) {
-    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
+    #[cfg(not(feature = "rkext-guest"))]
     per_cpu_mag::dealloc_one(pa);
-    #[cfg(not(any(feature = "rkext-guest", all(target_arch = "x86_64", target_os = "none"))))]
-    FRAME_ALLOCATOR.lock().dealloc_raw_pa(pa);
     #[cfg(feature = "rkext-guest")]
     unsafe {
         __rxnu_sym_dealloc_frame(pa);
@@ -416,7 +604,12 @@ pub(crate) fn alloc_contiguous_phys(pages: usize) -> Result<u64, HalError> {
 }
 
 pub fn allocated_frame_count() -> usize {
-    FRAME_ALLOCATOR.lock().allocated_frames
+    let g = FRAME_ALLOCATOR.lock();
+    #[cfg(not(feature = "rkext-guest"))]
+    let cached = per_cpu_mag::cached_frame_count();
+    #[cfg(feature = "rkext-guest")]
+    let cached = 0;
+    g.allocated_frames.saturating_sub(cached)
 }
 
 pub fn total_managed_frame_count() -> usize {
@@ -448,6 +641,8 @@ pub fn with_host_frame_arena<R>(usable_frames: usize, f: impl FnOnce() -> R) -> 
             KERNEL_PMAP.init(0);
             GLOBAL_COMMPAGE_PHYS.store(0, Ordering::Release);
             DIRECT_MAP_LIMIT_CACHE.store(0, Ordering::Release);
+            #[cfg(not(feature = "rkext-guest"))]
+            per_cpu_mag::clear_all_magazines();
             *FRAME_ALLOCATOR.lock() = FrameAllocInner::new();
             HOST_DIRECT_MAP_BASE.store(PHYS_DIRECT_MAP_BASE, Ordering::Release);
             unsafe { alloc::alloc::dealloc(self.0, self.1) };
@@ -455,6 +650,8 @@ pub fn with_host_frame_arena<R>(usable_frames: usize, f: impl FnOnce() -> R) -> 
     }
     let _reset = ResetGuard(raw_ptr, layout);
     HOST_DIRECT_MAP_BASE.store(base_va, Ordering::Release);
+    #[cfg(not(feature = "rkext-guest"))]
+    per_cpu_mag::clear_all_magazines();
     {
         let mut fa = FRAME_ALLOCATOR.lock();
         *fa = FrameAllocInner::new();

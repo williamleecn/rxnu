@@ -2,21 +2,42 @@
 //! (`xnu/osfmk/mach/thread_act.defs` & `xnu/osfmk/mach/thread_policy.h`).
 
 use super::*;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 pub type ThreadPolicySetHookFn = fn(u64 /* tid */, u32 /* flavor */, &[i32]) -> Result<(), KernReturn>;
 pub type ThreadPolicyGetHookFn =
     fn(u64 /* tid */, u32 /* flavor */, usize /* req_cnt */, bool /* get_default */) -> Result<Vec<i32>, KernReturn>;
 
-static THREAD_POLICY_HOOKS: IrqSpinLock<(Option<ThreadPolicySetHookFn>, Option<ThreadPolicyGetHookFn>)> =
-    IrqSpinLock::new((None, None));
+static THREAD_POLICY_SET_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static THREAD_POLICY_GET_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static THREAD_POLICY_HOOKS: IrqRwLock<(Option<ThreadPolicySetHookFn>, Option<ThreadPolicyGetHookFn>)> =
+    IrqRwLock::new((None, None));
 static MIG_THREAD_POLICY_OPS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn load_thread_policy_set_hook() -> Option<ThreadPolicySetHookFn> {
+    if !THREAD_POLICY_SET_HOOK_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    THREAD_POLICY_HOOKS.read().0
+}
+
+#[inline]
+fn load_thread_policy_get_hook() -> Option<ThreadPolicyGetHookFn> {
+    if !THREAD_POLICY_GET_HOOK_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    THREAD_POLICY_HOOKS.read().1
+}
 
 pub fn register_thread_policy_hooks(
     set_hook: Option<ThreadPolicySetHookFn>,
     get_hook: Option<ThreadPolicyGetHookFn>,
 ) {
-    *THREAD_POLICY_HOOKS.lock() = (set_hook, get_hook);
+    *THREAD_POLICY_HOOKS.write() = (set_hook, get_hook);
+    THREAD_POLICY_SET_HOOK_PRESENT.store(set_hook.is_some(), Ordering::Release);
+    THREAD_POLICY_GET_HOOK_PRESENT.store(get_hook.is_some(), Ordering::Release);
 }
 
 #[inline]
@@ -103,7 +124,7 @@ impl IokitMigServer {
         let cnt = (r.read_u32().unwrap_or(0) as usize).min(16);
         let first_prio = if cnt > 0 { r.read_u32().unwrap_or(31) as i32 } else { 31 };
         if matches!(policy, 1 | 2 | 4) {
-            if let Some(hook) = THREAD_POLICY_HOOKS.lock().0 {
+            if let Some(hook) = load_thread_policy_set_hook() {
                 let prec = if matches!(policy, 2 | 4) { 16 } else { (first_prio - 31).clamp(-16, 16) };
                 let _ = hook(tid, 3, &[prec]);
             }
@@ -132,7 +153,7 @@ impl IokitMigServer {
         r.skip_ndr()?;
         let policy = r.read_u32()?;
         if matches!(policy, 1 | 2 | 4) {
-            if let Some(hook) = THREAD_POLICY_HOOKS.lock().0 {
+            if let Some(hook) = load_thread_policy_set_hook() {
                 let prec = if matches!(policy, 2 | 4) { 16 } else { 0 };
                 let _ = hook(tid, 3, &[prec]);
             }
@@ -160,8 +181,7 @@ impl IokitMigServer {
             info.push(r.read_u32()? as i32);
         }
 
-        let set_opt = THREAD_POLICY_HOOKS.lock().0;
-        if let Some(hook) = set_opt {
+        if let Some(hook) = load_thread_policy_set_hook() {
             hook(tid, flavor, &info)?;
         }
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
@@ -185,8 +205,7 @@ impl IokitMigServer {
         let req_cnt = (r.read_u32().unwrap_or(2) as usize).clamp(1, 16);
         let get_default = r.read_u32().unwrap_or(0) != 0;
 
-        let get_opt = THREAD_POLICY_HOOKS.lock().1;
-        let words: Vec<i32> = if let Some(hook) = get_opt {
+        let words: Vec<i32> = if let Some(hook) = load_thread_policy_get_hook() {
             hook(tid, flavor, req_cnt, get_default)?
         } else {
             alloc::vec![0i32; req_cnt]

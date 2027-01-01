@@ -27,9 +27,9 @@ pub(super) struct DynamicDarwinOsIdentity {
     pub(super) iossupportversion_nul: Option<Vec<u8>>,
 }
 
-static APFS_ROOT_OS_IDENTITY_CACHE: rxnu_hal::sync::IrqSpinLock<
+static APFS_ROOT_OS_IDENTITY_CACHE: rxnu_hal::sync::IrqRwLock<
     alloc::collections::BTreeMap<u64, Option<DynamicDarwinOsIdentity>>,
-> = rxnu_hal::sync::IrqSpinLock::new(alloc::collections::BTreeMap::new());
+> = rxnu_hal::sync::IrqRwLock::new(alloc::collections::BTreeMap::new());
 
 fn derive_darwin_osrelease_from_build(build_ver: &str) -> Option<String> {
     let bytes = build_ver.as_bytes();
@@ -111,14 +111,17 @@ fn parse_darwin_system_version_plist(raw: &[u8]) -> Option<DynamicDarwinOsIdenti
 pub(super) fn resolve_mounted_apfs_os_identity(vfs: &crate::vfs::RamFs) -> Option<DynamicDarwinOsIdentity> {
     let apfs_root = vfs.mounted_apfs_root()?;
     let ns = apfs_root.volume_cache_ns;
-    if let Some(cached) = APFS_ROOT_OS_IDENTITY_CACHE.lock().get(&ns).cloned() {
+    if let Some(cached) = APFS_ROOT_OS_IDENTITY_CACHE.read().get(&ns).cloned() {
         return cached;
     }
     let parsed = vfs
         .read_file_bytes(SYSTEM_VERSION_PLIST_PATH)
         .ok()
         .and_then(|bytes| parse_darwin_system_version_plist(&bytes));
-    let mut cache = APFS_ROOT_OS_IDENTITY_CACHE.lock();
+    let mut cache = APFS_ROOT_OS_IDENTITY_CACHE.write();
+    if let Some(cached) = cache.get(&ns).cloned() {
+        return cached;
+    }
     if cache.len() >= 64 && !cache.contains_key(&ns) {
         cache.clear();
     }

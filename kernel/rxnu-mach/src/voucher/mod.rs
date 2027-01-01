@@ -17,18 +17,50 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+
+/// Number of cache-line-aligned (`64B`) shards for voucher recipe banks, ID maps, and thread bindings.
+pub const VOUCHER_SHARDS: usize = 16;
+
+/// SplitMix64 mixing function for shard selection on `tid`, `voucher_id`, and recipe content hashes.
+#[inline]
+pub const fn voucher_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Maps a 64-bit key (`tid`, `voucher_id`, or recipe digest) to a shard index in `0..VOUCHER_SHARDS`.
+#[inline]
+pub const fn voucher_shard_index(key: u64) -> usize {
+    (voucher_splitmix64(key) as usize) & (VOUCHER_SHARDS - 1)
+}
 
 /// Optional scheduler callback `(tid, qos_priority_hint)` invoked whenever a thread binds, swaps,
 /// or clears a Mach voucher carrying `MACH_VOUCHER_ATTR_KEY_PTHPRIORITY`.
 pub type ThreadVoucherQosHookFn = fn(u64, Option<u8>);
 
-pub(super) static THREAD_VOUCHER_QOS_HOOK: IrqSpinLock<Option<ThreadVoucherQosHookFn>> =
-    IrqSpinLock::new(None);
+pub(super) static THREAD_VOUCHER_QOS_HOOK_SET: AtomicBool = AtomicBool::new(false);
+pub(super) static THREAD_VOUCHER_QOS_HOOK: IrqRwLock<Option<ThreadVoucherQosHookFn>> =
+    IrqRwLock::new(None);
 
 pub fn register_thread_voucher_qos_hook(hook: Option<ThreadVoucherQosHookFn>) {
-    *THREAD_VOUCHER_QOS_HOOK.lock() = hook;
+    let mut wg = THREAD_VOUCHER_QOS_HOOK.write();
+    *wg = hook;
+    THREAD_VOUCHER_QOS_HOOK_SET.store(hook.is_some(), Ordering::Release);
+}
+
+#[inline]
+pub(super) fn invoke_thread_voucher_qos_hook(tid: u64, qos_hint: Option<u8>) {
+    if !THREAD_VOUCHER_QOS_HOOK_SET.load(Ordering::Acquire) {
+        return;
+    }
+    let hook_opt = *THREAD_VOUCHER_QOS_HOOK.read();
+    if let Some(hook) = hook_opt {
+        hook(tid, qos_hint);
+    }
 }
 
 #[inline]
@@ -45,6 +77,9 @@ pub const fn is_valid_specific_voucher_key(key: u32) -> bool {
 const fn canonical_recipe_command_for_key(key: u32) -> u32 {
     match key {
         MACH_VOUCHER_ATTR_KEY_IMPORTANCE => MACH_VOUCHER_ATTR_IMPORTANCE_SELF,
+        MACH_VOUCHER_ATTR_KEY_ATM => MACH_VOUCHER_ATTR_ATM_CREATE,
+        MACH_VOUCHER_ATTR_KEY_BANK => MACH_VOUCHER_ATTR_BANK_CREATE,
+        MACH_VOUCHER_ATTR_KEY_PTHPRIORITY => MACH_VOUCHER_ATTR_PTHPRIORITY_CREATE,
         MACH_VOUCHER_ATTR_KEY_USER_DATA | MACH_VOUCHER_ATTR_KEY_TEST => {
             MACH_VOUCHER_ATTR_USER_DATA_STORE
         }

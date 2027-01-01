@@ -5,7 +5,7 @@
 //! Pinned Second-Chance Clock-LRU `SharedFilePageCache` & VMA Descriptors.
 
 use super::*;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 
 mod page_cache;
@@ -26,12 +26,127 @@ pub use self::page_cache::{
     is_global_page_cached, read_cached_hw_page_slice, trim_global_page_cache_to,
 };
 
+/// Number of 64B-cache-line-aligned shards backing [`IMMUTABLE_RO_HW_POOL`].
+pub const IMMUTABLE_RO_HW_POOL_SHARDS: usize = 16;
+
+/// Single 64B-cache-aligned shard of retained immutable read-only physical frames
+/// backing `dyld_shared_cache` and prewarmed Darwin dylibs across processes.
+#[repr(align(64))]
+struct ImmutableRoHwPoolShard {
+    inner: IrqSpinLock<Vec<PhysFrame>>,
+}
+
+impl ImmutableRoHwPoolShard {
+    const fn new() -> Self {
+        Self {
+            inner: IrqSpinLock::new(Vec::new()),
+        }
+    }
+}
+
+/// RAII guard for a single shard of [`ShardedImmutableRoHwPool`].
+///
+/// Tracks retained-frame additions automatically via `push` so existing callers
+/// such as `shared_frame_p65` stay lock-sharded without changing their call sites.
+pub(crate) struct ImmutableRoHwPoolGuard<'a> {
+    guard: rxnu_hal::sync::IrqSpinGuard<'a, Vec<PhysFrame>>,
+    retained_count: &'a AtomicUsize,
+}
+
+impl<'a> ImmutableRoHwPoolGuard<'a> {
+    #[inline]
+    pub(crate) fn push(&mut self, frame: PhysFrame) {
+        self.guard.push(frame);
+        self.retained_count.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// 16-shard 64B-cache-aligned pool of permanent immutable read-only physical frames.
+///
+/// Distributes concurrent acquisitions via an `AtomicUsize` round-robin counter (or
+/// SplitMix64 on `phys_addr >> 12`) and maintains an `AtomicUsize` retained-frame count
+/// so SMP cores mapping shared RO pages never contend on a single lock.
+pub(crate) struct ShardedImmutableRoHwPool {
+    shards: [ImmutableRoHwPoolShard; IMMUTABLE_RO_HW_POOL_SHARDS],
+    next_shard: AtomicUsize,
+    retained_count: AtomicUsize,
+}
+
+impl ShardedImmutableRoHwPool {
+    const fn new() -> Self {
+        Self {
+            shards: [const { ImmutableRoHwPoolShard::new() }; IMMUTABLE_RO_HW_POOL_SHARDS],
+            next_shard: AtomicUsize::new(0),
+            retained_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_index_round_robin(&self) -> usize {
+        self.next_shard.fetch_add(1, Ordering::Relaxed) & (IMMUTABLE_RO_HW_POOL_SHARDS - 1)
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> ImmutableRoHwPoolGuard<'_> {
+        let idx = self.shard_index_round_robin();
+        ImmutableRoHwPoolGuard {
+            guard: self.shards[idx].inner.lock(),
+            retained_count: &self.retained_count,
+        }
+    }
+
+    #[inline]
+    fn lock_shard(&self, idx: usize) -> ImmutableRoHwPoolGuard<'_> {
+        let masked = idx & (IMMUTABLE_RO_HW_POOL_SHARDS - 1);
+        ImmutableRoHwPoolGuard {
+            guard: self.shards[masked].inner.lock(),
+            retained_count: &self.retained_count,
+        }
+    }
+
+    #[inline]
+    fn count(&self) -> usize {
+        self.retained_count.load(Ordering::Acquire)
+    }
+
+    fn shard_lens(&self) -> [usize; IMMUTABLE_RO_HW_POOL_SHARDS] {
+        let mut lens = [0usize; IMMUTABLE_RO_HW_POOL_SHARDS];
+        for (slot, shard) in lens.iter_mut().zip(self.shards.iter()) {
+            *slot = shard.inner.lock().len();
+        }
+        lens
+    }
+
+    fn drain_all(&self) -> Vec<PhysFrame> {
+        let mut drained = Vec::new();
+        for shard in &self.shards {
+            let mut g = shard.inner.lock();
+            if !g.is_empty() {
+                drained.append(&mut *g);
+            }
+        }
+        if !drained.is_empty() {
+            let removed = drained.len();
+            self.retained_count.fetch_sub(removed, Ordering::AcqRel);
+        }
+        drained
+    }
+}
+
+#[inline]
+fn splitmix64_ro_pool(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 static NEXT_FILE_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_EAGER_MMAP_PREFAULT_ENABLED: AtomicBool = AtomicBool::new(false);
 static GLOBAL_EAGER_MMAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_EAGER_MMAP_PTES: AtomicU64 = AtomicU64::new(0);
 
-static IMMUTABLE_RO_HW_POOL: IrqSpinLock<Vec<PhysFrame>> = IrqSpinLock::new(Vec::new());
+static IMMUTABLE_RO_HW_POOL: ShardedImmutableRoHwPool = ShardedImmutableRoHwPool::new();
 static IMMUTABLE_RO_SIM_POOL: IrqSpinLock<BTreeMap<u64, Arc<[u8; PAGE_SIZE]>>> =
     IrqSpinLock::new(BTreeMap::new());
 static IMMUTABLE_RO_TOTAL_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +161,95 @@ pub fn alloc_file_page_cache_id() -> u64 {
 #[inline]
 pub fn immutable_ro_frame_pool_count() -> usize {
     IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Acquire) as usize
+}
+
+/// Returns the number of shards in [`IMMUTABLE_RO_HW_POOL`] (`16`).
+#[inline]
+pub const fn immutable_ro_hw_pool_shard_count() -> usize {
+    IMMUTABLE_RO_HW_POOL_SHARDS
+}
+
+/// Returns the alignment (in bytes) of each [`IMMUTABLE_RO_HW_POOL`] shard (`64`).
+#[inline]
+pub const fn immutable_ro_hw_pool_shard_align() -> usize {
+    core::mem::align_of::<ImmutableRoHwPoolShard>()
+}
+
+/// Returns the stride/size (in bytes) of each [`IMMUTABLE_RO_HW_POOL`] shard (multiple of `64`).
+#[inline]
+pub const fn immutable_ro_hw_pool_shard_size() -> usize {
+    core::mem::size_of::<ImmutableRoHwPoolShard>()
+}
+
+/// Returns the memory addresses of all 16 [`IMMUTABLE_RO_HW_POOL`] shards for cache-line verification.
+pub fn immutable_ro_hw_pool_shard_addrs() -> [usize; IMMUTABLE_RO_HW_POOL_SHARDS] {
+    let mut addrs = [0usize; IMMUTABLE_RO_HW_POOL_SHARDS];
+    for (slot, shard) in addrs.iter_mut().zip(IMMUTABLE_RO_HW_POOL.shards.iter()) {
+        *slot = core::ptr::addr_of!(*shard) as usize;
+    }
+    addrs
+}
+
+/// Deterministically maps a physical frame address to one of the 16 shards via SplitMix64 on `phys_addr >> 12`.
+#[inline]
+pub fn immutable_ro_hw_pool_shard_index_for_phys(phys_addr: u64) -> usize {
+    (splitmix64_ro_pool(phys_addr >> 12) as usize) & (IMMUTABLE_RO_HW_POOL_SHARDS - 1)
+}
+
+/// Returns the total number of physical frames retained across all 16 [`IMMUTABLE_RO_HW_POOL`] shards.
+#[inline]
+pub fn immutable_ro_hw_pool_count() -> usize {
+    IMMUTABLE_RO_HW_POOL.count()
+}
+
+/// Returns per-shard frame counts by iterating all 16 [`IMMUTABLE_RO_HW_POOL`] shards in ascending order.
+pub fn immutable_ro_hw_pool_shard_lens() -> [usize; IMMUTABLE_RO_HW_POOL_SHARDS] {
+    IMMUTABLE_RO_HW_POOL.shard_lens()
+}
+
+/// Retains an immutable read-only physical frame in the next round-robin [`IMMUTABLE_RO_HW_POOL`] shard.
+pub fn immutable_ro_hw_pool_push(frame: PhysFrame) -> u64 {
+    let pa = frame.phys_addr();
+    {
+        let mut pool = IMMUTABLE_RO_HW_POOL.lock();
+        pool.push(frame);
+    }
+    IMMUTABLE_RO_TOTAL_FRAMES.fetch_add(1, Ordering::Release);
+    pa
+}
+
+/// Retains an immutable read-only physical frame in the SplitMix64-selected [`IMMUTABLE_RO_HW_POOL`] shard.
+pub fn immutable_ro_hw_pool_push_hashed(frame: PhysFrame) -> u64 {
+    let pa = frame.phys_addr();
+    let shard = immutable_ro_hw_pool_shard_index_for_phys(pa);
+    {
+        let mut pool = IMMUTABLE_RO_HW_POOL.lock_shard(shard);
+        pool.push(frame);
+    }
+    IMMUTABLE_RO_TOTAL_FRAMES.fetch_add(1, Ordering::Release);
+    pa
+}
+
+/// Drains and returns all physical frames from all 16 [`IMMUTABLE_RO_HW_POOL`] shards.
+pub fn immutable_ro_hw_pool_drain_all() -> Vec<PhysFrame> {
+    let drained = IMMUTABLE_RO_HW_POOL.drain_all();
+    let removed = drained.len() as u64;
+    if removed > 0 {
+        let mut cur = IMMUTABLE_RO_TOTAL_FRAMES.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(removed);
+            match IMMUTABLE_RO_TOTAL_FRAMES.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    drained
 }
 
 pub fn set_global_eager_mmap_cached_prefault(enabled: bool) {

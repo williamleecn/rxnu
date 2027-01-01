@@ -20,7 +20,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::apic::online_cpu_count;
 use rxnu_hal::smp_tlb::MAX_SMP_CPUS;
-use rxnu_mach::PortName;
 
 pub(in crate::sched) static DEFERRED_REAPED_TASKS: rxnu_hal::sync::IrqSpinLock<
     Vec<ScheduledProcess>,
@@ -206,14 +205,17 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
             ev.filter = 0;
             continue;
         }
-        let popped = proc
-            .task
-            .ipc
-            .lock()
-            .try_recv_kmsg_from_port_or_pset(PortName(ev.ident as u32))
-            .ok()
-            .flatten();
-        if let Some((qmsg, member_port, member_ctx)) = popped {
+        let popped_res = {
+            let mut ipc_guard = proc.task.ipc.lock();
+            kq.try_recv_machport_kmsg_if_knote_live(
+                &mut ipc_guard,
+                ev.ident,
+                ev.udata,
+                ev.flags,
+            )
+        };
+        match popped_res {
+            Ok(Some((qmsg, member_port, member_ctx))) => {
             let rcv_opts = ev.fflags as u64;
             let req_tr = rxnu_mach::kmsg::rcv_trailer_len_for_options(rcv_opts);
             match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
@@ -242,12 +244,18 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
                     ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
                 }
             }
-        } else {
-            if (ev.flags & EV_DISPATCH) != 0 {
-                kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
             }
-            kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
-            ev.filter = 0;
+            Ok(None) => {
+                if (ev.flags & EV_DISPATCH) != 0 {
+                    kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
+                }
+                kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
+                ev.filter = 0;
+            }
+            Err(()) => {
+                kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
+                ev.filter = 0;
+            }
         }
     }
     ready.retain(|ev| ev.filter != 0);

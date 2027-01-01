@@ -9,7 +9,8 @@ use crate::proc::BsdProcess;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 const QTN_SYSCALL_GETINFO_PATH: i32 = 0x50;
 const QTN_SYSCALL_SETINFO_PATH: i32 = 0x51;
@@ -24,8 +25,50 @@ const CSMAGIC_EMBEDDED_ENTITLEMENTS_BE: [u8; 4] = [0xFA, 0xDE, 0x71, 0x71];
 const PLATFORM_MACOS: u32 = 1;
 const DARWIN_26_7_SDK: u32 = 0x001A_0700;
 
-static RESPONSIBLE_PID_OVERRIDES: IrqSpinLock<BTreeMap<u32, u32>> =
-    IrqSpinLock::new(BTreeMap::new());
+const RESPONSIBLE_PID_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ResponsiblePidShard(IrqRwLock<BTreeMap<u32, u32>>);
+
+impl ResponsiblePidShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+const fn resp_splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn responsible_pid_shard_idx(pid: u32) -> usize {
+    (resp_splitmix64(pid as u64) as usize) & (RESPONSIBLE_PID_SHARDS - 1)
+}
+
+static RESPONSIBLE_PID_OVERRIDE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+static RESPONSIBLE_PID_OVERRIDES: [ResponsiblePidShard; RESPONSIBLE_PID_SHARDS] = [
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+    ResponsiblePidShard::new(),
+];
 
 struct RespProcSnap {
     pid: u32,
@@ -67,11 +110,12 @@ fn resolve_responsible_snapshot(
     }
 
     let mut cur_pid = target_pid;
-    {
-        let map = RESPONSIBLE_PID_OVERRIDES.lock();
+    if RESPONSIBLE_PID_OVERRIDE_COUNT.load(Ordering::Acquire) != 0 {
         for _ in 0..4 {
-            match map.get(&cur_pid).copied() {
-                Some(next) if next != 0 && next != cur_pid => cur_pid = next,
+            let shard = &RESPONSIBLE_PID_OVERRIDES[responsible_pid_shard_idx(cur_pid)];
+            let next = shard.0.read().get(&cur_pid).copied();
+            match next {
+                Some(n) if n != 0 && n != cur_pid => cur_pid = n,
                 _ => break,
             }
         }
@@ -207,11 +251,15 @@ pub(crate) fn evaluate_quarantine_mac_syscall(
             let target_pid = i64::from_le_bytes(raw[0..8].try_into().unwrap());
             let resp_pid = i64::from_le_bytes(raw[8..16].try_into().unwrap());
             if target_pid > 0 {
-                let mut map = RESPONSIBLE_PID_OVERRIDES.lock();
+                let tid = target_pid as u32;
+                let shard = &RESPONSIBLE_PID_OVERRIDES[responsible_pid_shard_idx(tid)];
+                let mut map = shard.0.write();
                 if resp_pid <= 0 {
-                    map.remove(&(target_pid as u32));
-                } else {
-                    map.insert(target_pid as u32, resp_pid as u32);
+                    if map.remove(&tid).is_some() {
+                        RESPONSIBLE_PID_OVERRIDE_COUNT.fetch_sub(1, Ordering::Release);
+                    }
+                } else if map.insert(tid, resp_pid as u32).is_none() {
+                    RESPONSIBLE_PID_OVERRIDE_COUNT.fetch_add(1, Ordering::Release);
                 }
             }
             Ok(0)

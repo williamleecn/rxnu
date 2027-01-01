@@ -14,12 +14,97 @@ pub use crate::tty_consts::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+
+const PTY_HANDLE_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct AlignedPtyHandleShard(IrqRwLock<BTreeMap<u64, Weak<PtyPair>>>);
+
+impl AlignedPtyHandleShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+fn pty_handle_shard_index(hid: u64) -> usize {
+    let mut z = hid.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) as usize) & (PTY_HANDLE_SHARDS - 1)
+}
+
+pub(super) struct ShardedPtyHandleRegistry {
+    shards: [AlignedPtyHandleShard; PTY_HANDLE_SHARDS],
+}
+
+impl ShardedPtyHandleRegistry {
+    const fn new() -> Self {
+        Self {
+            shards: [
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+                AlignedPtyHandleShard::new(), AlignedPtyHandleShard::new(),
+            ],
+        }
+    }
+
+    #[inline]
+    fn shard(&self, hid: u64) -> &IrqRwLock<BTreeMap<u64, Weak<PtyPair>>> {
+        &self.shards[pty_handle_shard_index(hid)].0
+    }
+
+    #[inline]
+    pub(super) fn get(&self, hid: u64) -> Option<Arc<PtyPair>> {
+        self.shard(hid).read().get(&hid).and_then(Weak::upgrade)
+    }
+
+    /// Compatibility wrapper for `pty_pair.rs` (`PTY_HANDLE_REGISTRY.lock()`).
+    #[inline]
+    pub(super) fn lock(&self) -> PtyRegistryWriteProxy<'_> {
+        PtyRegistryWriteProxy { reg: self }
+    }
+}
+
+pub(super) struct PtyRegistryWriteProxy<'a> {
+    reg: &'a ShardedPtyHandleRegistry,
+}
+
+impl PtyRegistryWriteProxy<'_> {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.reg.shards.iter().map(|s| s.0.read().len()).sum()
+    }
+
+    #[inline]
+    pub(super) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&u64, &mut Weak<PtyPair>) -> bool,
+    {
+        for s in &self.reg.shards {
+            s.0.write().retain(&mut f);
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, hid: u64, weak: Weak<PtyPair>) {
+        let mut shard = self.reg.shard(hid).write();
+        if shard.len() >= 16 {
+            shard.retain(|_, w| w.strong_count() > 0);
+        }
+        shard.insert(hid, weak);
+    }
+}
 
 static NEXT_PIPE_HANDLE_ID: AtomicU64 = AtomicU64::new(0x5049_5045_0000);
 pub(super) static NEXT_PTY_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
-pub(super) static PTY_HANDLE_REGISTRY: IrqSpinLock<BTreeMap<u64, Weak<PtyPair>>> =
-    IrqSpinLock::new(BTreeMap::new());
+pub(super) static PTY_HANDLE_REGISTRY: ShardedPtyHandleRegistry = ShardedPtyHandleRegistry::new();
 
 #[inline]
 pub(super) fn insert_holder_pid(slots: &mut [u32; 4], overflow: &mut bool, pid: u32) {
@@ -49,7 +134,7 @@ pub fn poll_pty_evfilt_read(tag: &str) -> Option<(usize, bool)> {
         return None;
     };
     let hid = id_str.parse::<u64>().ok()?;
-    let pty = PTY_HANDLE_REGISTRY.lock().get(&hid).and_then(Weak::upgrade)?;
+    let pty = PTY_HANDLE_REGISTRY.get(hid)?;
     if is_master {
         Some((pty.readable_master_bytes(), pty.is_slave_closed_eof()))
     } else {

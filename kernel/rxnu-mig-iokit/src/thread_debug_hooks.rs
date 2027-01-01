@@ -11,7 +11,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::wire::{encode_mig_error_reply, MachMsgHeaderWire};
 use rxnu_mach::{IpcPort, KernReturn, KernelObject, PortName};
@@ -105,45 +106,77 @@ type RemoteThreadCreateFn = fn(u32, Option<&LiveThreadState64>, bool) -> Option<
 type RemoteThreadTerminateFn = fn(u32, u64) -> bool;
 type RemoteThreadResumeFn = fn(u32, u64);
 
-static LIVE_TASK_THREADS_HOOK: IrqSpinLock<Option<ListTaskThreadsFn>> = IrqSpinLock::new(None);
-static LIVE_FULL_STATE_GET_HOOK: IrqSpinLock<Option<GetFullThreadStateFn>> = IrqSpinLock::new(None);
-static LIVE_FULL_STATE_SET_HOOK: IrqSpinLock<Option<SetFullThreadStateFn>> = IrqSpinLock::new(None);
-static REMOTE_THREAD_CREATE_HOOK: IrqSpinLock<Option<RemoteThreadCreateFn>> = IrqSpinLock::new(None);
-static REMOTE_THREAD_TERMINATE_HOOK: IrqSpinLock<Option<RemoteThreadTerminateFn>> =
-    IrqSpinLock::new(None);
-static REMOTE_THREAD_RESUME_HOOK: IrqSpinLock<Option<RemoteThreadResumeFn>> = IrqSpinLock::new(None);
+static LIVE_TASK_THREADS_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static LIVE_TASK_THREADS_HOOK: IrqRwLock<Option<ListTaskThreadsFn>> = IrqRwLock::new(None);
+static LIVE_FULL_STATE_GET_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static LIVE_FULL_STATE_GET_HOOK: IrqRwLock<Option<GetFullThreadStateFn>> = IrqRwLock::new(None);
+static LIVE_FULL_STATE_SET_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static LIVE_FULL_STATE_SET_HOOK: IrqRwLock<Option<SetFullThreadStateFn>> = IrqRwLock::new(None);
+static REMOTE_THREAD_CREATE_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static REMOTE_THREAD_CREATE_HOOK: IrqRwLock<Option<RemoteThreadCreateFn>> = IrqRwLock::new(None);
+static REMOTE_THREAD_TERMINATE_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static REMOTE_THREAD_TERMINATE_HOOK: IrqRwLock<Option<RemoteThreadTerminateFn>> =
+    IrqRwLock::new(None);
+static REMOTE_THREAD_RESUME_HOOK_PRESENT: AtomicBool = AtomicBool::new(false);
+static REMOTE_THREAD_RESUME_HOOK: IrqRwLock<Option<RemoteThreadResumeFn>> = IrqRwLock::new(None);
+
+#[inline]
+fn load_remote_thread_create_hook() -> Option<RemoteThreadCreateFn> {
+    if !REMOTE_THREAD_CREATE_HOOK_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    *REMOTE_THREAD_CREATE_HOOK.read()
+}
 
 pub(crate) fn query_live_task_threads(pid: u32) -> Vec<u64> {
-    if let Some(hook) = *LIVE_TASK_THREADS_HOOK.lock() {
-        let tids = hook(pid);
-        if !tids.is_empty() {
-            return tids;
+    if LIVE_TASK_THREADS_HOOK_PRESENT.load(Ordering::Acquire) {
+        let hook_opt = *LIVE_TASK_THREADS_HOOK.read();
+        if let Some(hook) = hook_opt {
+            let tids = hook(pid);
+            if !tids.is_empty() {
+                return tids;
+            }
         }
     }
     alloc::vec![((pid as u64) << 16) | 1]
 }
 
 pub(crate) fn query_live_full_thread_state(pid: u32, tid: u64) -> Option<LiveThreadState64> {
-    let hook = (*LIVE_FULL_STATE_GET_HOOK.lock())?;
+    if !LIVE_FULL_STATE_GET_HOOK_PRESENT.load(Ordering::Acquire) {
+        return None;
+    }
+    let hook = (*LIVE_FULL_STATE_GET_HOOK.read())?;
     hook(pid, tid)
 }
 
 pub(crate) fn apply_live_full_thread_state(pid: u32, tid: u64, st: &LiveThreadState64) -> bool {
-    if let Some(hook) = *LIVE_FULL_STATE_SET_HOOK.lock() {
+    if !LIVE_FULL_STATE_SET_HOOK_PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let hook_opt = *LIVE_FULL_STATE_SET_HOOK.read();
+    if let Some(hook) = hook_opt {
         return hook(pid, tid, st);
     }
     false
 }
 
 pub(crate) fn notify_remote_thread_terminate(pid: u32, tid: u64) -> bool {
-    if let Some(hook) = *REMOTE_THREAD_TERMINATE_HOOK.lock() {
+    if !REMOTE_THREAD_TERMINATE_HOOK_PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let hook_opt = *REMOTE_THREAD_TERMINATE_HOOK.read();
+    if let Some(hook) = hook_opt {
         return hook(pid, tid);
     }
     false
 }
 
 pub(crate) fn notify_remote_thread_resume(pid: u32, tid: u64) {
-    if let Some(hook) = *REMOTE_THREAD_RESUME_HOOK.lock() {
+    if !REMOTE_THREAD_RESUME_HOOK_PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    let hook_opt = *REMOTE_THREAD_RESUME_HOOK.read();
+    if let Some(hook) = hook_opt {
         hook(pid, tid);
     }
 }
@@ -170,27 +203,33 @@ pub(crate) fn decode_state64_from_mig_body(body: &[u8]) -> Option<LiveThreadStat
 
 impl IokitMigServer {
     pub fn register_live_task_threads_hook(hook: ListTaskThreadsFn) {
-        *LIVE_TASK_THREADS_HOOK.lock() = Some(hook);
+        *LIVE_TASK_THREADS_HOOK.write() = Some(hook);
+        LIVE_TASK_THREADS_HOOK_PRESENT.store(true, Ordering::Release);
     }
 
     pub fn register_live_full_thread_state_hooks(
         get_hook: GetFullThreadStateFn,
         set_hook: SetFullThreadStateFn,
     ) {
-        *LIVE_FULL_STATE_GET_HOOK.lock() = Some(get_hook);
-        *LIVE_FULL_STATE_SET_HOOK.lock() = Some(set_hook);
+        *LIVE_FULL_STATE_GET_HOOK.write() = Some(get_hook);
+        LIVE_FULL_STATE_GET_HOOK_PRESENT.store(true, Ordering::Release);
+        *LIVE_FULL_STATE_SET_HOOK.write() = Some(set_hook);
+        LIVE_FULL_STATE_SET_HOOK_PRESENT.store(true, Ordering::Release);
     }
 
     pub fn register_remote_thread_create_hook(hook: RemoteThreadCreateFn) {
-        *REMOTE_THREAD_CREATE_HOOK.lock() = Some(hook);
+        *REMOTE_THREAD_CREATE_HOOK.write() = Some(hook);
+        REMOTE_THREAD_CREATE_HOOK_PRESENT.store(true, Ordering::Release);
     }
 
     pub fn register_remote_thread_lifecycle_hooks(
         terminate_hook: RemoteThreadTerminateFn,
         resume_hook: RemoteThreadResumeFn,
     ) {
-        *REMOTE_THREAD_TERMINATE_HOOK.lock() = Some(terminate_hook);
-        *REMOTE_THREAD_RESUME_HOOK.lock() = Some(resume_hook);
+        *REMOTE_THREAD_TERMINATE_HOOK.write() = Some(terminate_hook);
+        REMOTE_THREAD_TERMINATE_HOOK_PRESENT.store(true, Ordering::Release);
+        *REMOTE_THREAD_RESUME_HOOK.write() = Some(resume_hook);
+        REMOTE_THREAD_RESUME_HOOK_PRESENT.store(true, Ordering::Release);
     }
 
     /// `MIG 3402` (`task_threads`): returns send rights to ALL live threads of `target`.
@@ -228,7 +267,7 @@ impl IokitMigServer {
         if start_running && state_opt.is_none() {
             return Ok(encode_mig_error_reply(req_hdr, KernReturn::InvalidArgument));
         }
-        let Some(create_hook) = *REMOTE_THREAD_CREATE_HOOK.lock() else {
+        let Some(create_hook) = load_remote_thread_create_hook() else {
             return Ok(encode_mig_error_reply(req_hdr, KernReturn::NotSupported));
         };
         let Some(new_tid) = create_hook(target.pid, state_opt.as_ref(), start_running) else {
