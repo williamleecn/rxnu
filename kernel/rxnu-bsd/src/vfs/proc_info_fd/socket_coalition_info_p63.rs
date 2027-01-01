@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use rxnu_hal::arch::{encode_xnu_syscall, SyscallFrame, SYSCALL_CLASS_UNIX};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 use crate::coalition_persona_consts::{COALITION_ID_KERNEL, COALITION_INFO_GET_DEBUG_INFO};
 use crate::errno::BsdResult;
@@ -18,8 +18,8 @@ use crate::syscall::consts::SYS_COALITION_INFO;
 use crate::syscall::proc_info_consts::*;
 use crate::vfs::{RamFs, RegisteredProcMeta, VfsEntry};
 
-static PID_COALITION_CACHE: IrqSpinLock<BTreeMap<(usize, u32), u64>> =
-    IrqSpinLock::new(BTreeMap::new());
+static PID_COALITION_CACHE: IrqRwLock<BTreeMap<(usize, u32), u64>> =
+    IrqRwLock::new(BTreeMap::new());
 
 #[inline]
 fn vfs_key(vfs: &RamFs) -> usize {
@@ -101,9 +101,10 @@ impl RamFs {
     ) {
         let summary = self.coalition_persona.telemetry_summary();
         if summary.contains(" created=0 ") {
-            PID_COALITION_CACHE
-                .lock()
-                .insert((vfs_key(self), target_pid), COALITION_ID_KERNEL);
+            let ck = (vfs_key(self), target_pid);
+            if PID_COALITION_CACHE.read().get(&ck).copied() != Some(COALITION_ID_KERNEL) {
+                PID_COALITION_CACHE.write().insert(ck, COALITION_ID_KERNEL);
+            }
             return;
         }
         if target_pid == proc.pid && buf_va >= 0x1000 && raw_bufsize >= 8 {
@@ -129,7 +130,10 @@ impl RamFs {
                 let raw8_opt = proc.task.vm.lock().read_user_bytes(buf_va, 8).ok();
                 if let Some(raw8) = raw8_opt {
                     let cid = u64::from_le_bytes(raw8.try_into().unwrap()).max(COALITION_ID_KERNEL);
-                    PID_COALITION_CACHE.lock().insert((vfs_key(self), proc.pid), cid);
+                    let ck = (vfs_key(self), proc.pid);
+                    if PID_COALITION_CACHE.read().get(&ck).copied() != Some(cid) {
+                        PID_COALITION_CACHE.write().insert(ck, cid);
+                    }
                 }
             }
         }
@@ -141,7 +145,7 @@ impl RamFs {
             return [COALITION_ID_KERNEL, COALITION_ID_KERNEL, 0];
         }
         let k = vfs_key(self);
-        let cache = PID_COALITION_CACHE.lock();
+        let cache = PID_COALITION_CACHE.read();
         let cid = cache
             .get(&(k, pid))
             .copied()
@@ -164,7 +168,7 @@ impl RamFs {
             return COALITION_ID_KERNEL;
         }
         let k = vfs_key(self);
-        let cache = PID_COALITION_CACHE.lock();
+        let cache = PID_COALITION_CACHE.read();
         if let Some(&cid) = cache.get(&(k, pid)) {
             return cid.max(COALITION_ID_KERNEL);
         }

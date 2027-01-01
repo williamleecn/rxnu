@@ -133,7 +133,7 @@ pub(crate) fn finalize_iosurface_method_outputs(
                     .ok();
 
                 if is_lookup {
-                    let cached = IOSURFACE_TASK_VA_CACHE.lock().get(&(task.pid, sid)).copied();
+                    let cached = iosurface_va_cache_get(task.pid, sid);
                     if let Some(entry) = cached {
                         if validate_cached_iosurface_entry(
                             task,
@@ -190,15 +190,7 @@ pub(crate) fn finalize_iosurface_method_outputs(
 
                 if is_create || is_lookup {
                     let eff_sz = if alloc_size != 0 { alloc_size } else { mapped_pix_sz };
-                    let mut cache = IOSURFACE_TASK_VA_CACHE.lock();
-                    if !cache.contains_key(&(task.pid, sid))
-                        && cache.len() >= MAX_IOSURFACE_VA_CACHE_ENTRIES
-                    {
-                        if let Some(&first_k) = cache.keys().next() {
-                            cache.remove(&first_k);
-                        }
-                    }
-                    cache.insert((task.pid, sid), (out_pix_va, out_st_va, out_ts_va, eff_sz));
+                    iosurface_va_cache_insert(task.pid, sid, (out_pix_va, out_st_va, out_ts_va, eff_sz));
                 }
             }
         }

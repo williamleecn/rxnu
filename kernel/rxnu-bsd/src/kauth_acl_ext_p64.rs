@@ -75,9 +75,15 @@ impl KauthAclExtSubsystem {
             if fsec.acl_entrycount != KAUTH_FILESEC_NOACL {
                 for ace in &fsec.acl_entries {
                     if (ace.ace_flags & KAUTH_ACE_ONLY_INHERIT) != 0 { continue; }
+                    if ace.ace_applicable == KAUTH_WKG_NOBODY_GUID {
+                        continue;
+                    }
+                    let matches_wkg = (ace.ace_applicable == KAUTH_WKG_EVERYBODY_GUID)
+                        || (ace.ace_applicable == KAUTH_WKG_OWNER_GUID && caller_uid == owner_uid)
+                        || (ace.ace_applicable == KAUTH_WKG_GROUP_GUID && caller_gid == owner_gid);
                     if ace.ace_applicable != caller_uid_guid
                         && ace.ace_applicable != caller_gid_guid
-                        && ace.ace_applicable != KAUTH_WKG_EVERYBODY_GUID
+                        && !matches_wkg
                     {
                         continue;
                     }
@@ -160,6 +166,19 @@ impl KauthAclExtSubsystem {
         caller_gid: u32,
         path_exists_fn: impl Fn(&str) -> Option<(u32, u32, u16)>,
     ) -> Result<Vec<i32>, Errno> {
+        self.evaluate_accessx_batch_with_flags(base_cwd, raw_buf, caller_uid, caller_gid, path_exists_fn, |_| 0)
+    }
+
+    /// Evaluates `#284 access_extended` with BSD immutable/append flag checks (`UF_*`/`SF_*`).
+    pub fn evaluate_accessx_batch_with_flags(
+        &self,
+        base_cwd: &str,
+        raw_buf: &[u8],
+        caller_uid: u32,
+        caller_gid: u32,
+        path_exists_fn: impl Fn(&str) -> Option<(u32, u32, u16)>,
+        path_bsd_flags_fn: impl Fn(&str) -> u32,
+    ) -> Result<Vec<i32>, Errno> {
         if raw_buf.len() > ACCESSX_MAX_TABLESIZE {
             return Err(Errno::Enomem);
         }
@@ -240,14 +259,24 @@ impl KauthAclExtSubsystem {
                 }
             }
 
+            let bflags = path_bsd_flags_fn(&norm_path);
+            let imm_mask = crate::vfs::consts::UF_IMMUTABLE_DARWIN | crate::vfs::consts::SF_IMMUTABLE_DARWIN;
+            let app_mask = crate::vfs::consts::UF_APPEND_DARWIN | crate::vfs::consts::SF_APPEND_DARWIN;
+            let mut_flags = AD_W_OK | AD_WRITE_OK | AD_APPEND_OK | AD_DELETE_OK | AD_WATTR_OK | AD_WEXT_OK | AD_WPERM_OK | AD_CHOWN_OK;
+            if (bflags & imm_mask) != 0 && (desc.ad_flags & mut_flags) != 0 {
+                results.push(Errno::Eperm.code() as i32); continue;
+            }
+            if (bflags & app_mask) != 0 && (desc.ad_flags & (AD_W_OK | AD_WRITE_OK | AD_DELETE_OK)) != 0 {
+                results.push(Errno::Eperm.code() as i32); continue;
+            }
+
             let mut rights = 0u32;
             if (desc.ad_flags & ACCESS_EXTENDED_MASK) != 0 {
                 rights |= ((desc.ad_flags & ACCESS_EXTENDED_MASK) as u32) >> 8;
-            } else {
-                if (desc.ad_flags & AD_R_OK) != 0 { rights |= KAUTH_VNODE_READ_DATA; }
-                if (desc.ad_flags & AD_W_OK) != 0 { rights |= KAUTH_VNODE_WRITE_DATA; }
-                if (desc.ad_flags & AD_X_OK) != 0 { rights |= KAUTH_VNODE_EXECUTE; }
             }
+            if (desc.ad_flags & AD_R_OK) != 0 { rights |= KAUTH_VNODE_READ_DATA; }
+            if (desc.ad_flags & AD_W_OK) != 0 { rights |= KAUTH_VNODE_WRITE_DATA; }
+            if (desc.ad_flags & AD_X_OK) != 0 { rights |= KAUTH_VNODE_EXECUTE; }
 
             if (desc.ad_flags & AD_CHOWN_OK) != 0 && caller_uid != 0 && caller_uid != fb.0 {
                 results.push(eacces); continue;

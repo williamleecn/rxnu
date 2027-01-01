@@ -20,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use rxnu_crypto::Sha256;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::FilePageSource;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -39,7 +39,7 @@ static CS_CRYPTO_VERIFY_DISABLED: AtomicBool = AtomicBool::new(cfg!(feature = "n
 pub fn set_cs_crypto_verify_disabled(disabled: bool) {
     let prev = CS_CRYPTO_VERIFY_DISABLED.swap(disabled, Ordering::SeqCst);
     if prev != disabled {
-        GLOBAL_CS_SIG_CACHE.lock().clear();
+        GLOBAL_CS_SIG_CACHE.write().clear();
     }
 }
 
@@ -49,36 +49,79 @@ pub fn is_cs_crypto_verify_disabled() -> bool {
     CS_CRYPTO_VERIFY_DISABLED.load(Ordering::Relaxed)
 }
 
+/// Bounded FIFO cache kept inside a single `IrqRwLock` (read-only hits, lock depth strictly 1).
+pub(super) struct BoundedRwCache<K, V> {
+    map: BTreeMap<K, V>,
+    order: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Ord + Copy, V> BoundedRwCache<K, V> {
+    pub(super) const fn new(cap: usize) -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    pub(super) fn insert(&mut self, key: K, val: V) {
+        if !self.map.contains_key(&key) {
+            if self.map.len() >= self.cap {
+                if let Some(old_k) = self.order.pop_front() {
+                    self.map.remove(&old_k);
+                }
+            }
+            self.order.push_back(key);
+        }
+        self.map.insert(key, val);
+    }
+
+    fn entry_or_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        if !self.map.contains_key(&key) {
+            if self.map.len() >= self.cap {
+                if let Some(old_k) = self.order.pop_front() {
+                    self.map.remove(&old_k);
+                }
+            }
+            self.order.push_back(key);
+        }
+        self.map.entry(key).or_default()
+    }
+}
+
 #[allow(clippy::type_complexity)]
-static GLOBAL_CS_SIG_CACHE: IrqSpinLock<BTreeMap<(u64, bool), Option<Arc<MachOCodeSignature>>>> =
-    IrqSpinLock::new(BTreeMap::new());
-static GLOBAL_VERIFIED_CS_PAGES: IrqRwLock<BTreeMap<(u64, [u8; CS_CDHASH_LEN]), Vec<u64>>> =
-    IrqRwLock::new(BTreeMap::new());
-static GLOBAL_VERIFIED_CS_ORDER: IrqSpinLock<VecDeque<(u64, [u8; CS_CDHASH_LEN])>> =
-    IrqSpinLock::new(VecDeque::new());
-static GLOBAL_FAT_SLICE_PARENTS: IrqRwLock<BTreeMap<u64, (u64, u64, u64)>> =
-    IrqRwLock::new(BTreeMap::new());
-static GLOBAL_FAT_SLICE_ORDER: IrqSpinLock<VecDeque<u64>> =
-    IrqSpinLock::new(VecDeque::new());
+static GLOBAL_CS_SIG_CACHE: IrqRwLock<BoundedRwCache<(u64, bool), Option<Arc<MachOCodeSignature>>>> =
+    IrqRwLock::new(BoundedRwCache::new(MAX_CACHED_CODE_SIGNATURES));
+static GLOBAL_VERIFIED_CS_PAGES: IrqRwLock<BoundedRwCache<(u64, [u8; CS_CDHASH_LEN]), Vec<u64>>> =
+    IrqRwLock::new(BoundedRwCache::new(MAX_VERIFIED_CS_PAGE_ENTRIES));
+static GLOBAL_FAT_SLICE_PARENTS: IrqRwLock<BoundedRwCache<u64, (u64, u64, u64)>> =
+    IrqRwLock::new(BoundedRwCache::new(MAX_VERIFIED_CS_PAGE_ENTRIES));
 
 fn record_fat_slice_parent(slice_cid: u64, raw_cid: u64, slice_off: u64, raw_flen: u64) {
     if slice_cid == 0 || raw_cid == 0 || slice_cid == raw_cid {
         return;
     }
-    if GLOBAL_FAT_SLICE_PARENTS.read().contains_key(&slice_cid) {
+    if GLOBAL_FAT_SLICE_PARENTS.read().get(&slice_cid).is_some() {
         return;
     }
-    let mut g = GLOBAL_FAT_SLICE_PARENTS.write();
-    if !g.contains_key(&slice_cid) {
-        let mut order = GLOBAL_FAT_SLICE_ORDER.lock();
-        if g.len() >= MAX_VERIFIED_CS_PAGE_ENTRIES {
-            if let Some(old_k) = order.pop_front() {
-                g.remove(&old_k);
-            }
-        }
-        order.push_back(slice_cid);
-    }
-    g.insert(slice_cid, (raw_cid, slice_off, raw_flen));
+    GLOBAL_FAT_SLICE_PARENTS
+        .write()
+        .insert(slice_cid, (raw_cid, slice_off, raw_flen));
 }
 
 #[inline]
@@ -123,17 +166,7 @@ pub(super) fn mark_cs_page_verified(cid: u64, cdhash: &[u8; CS_CDHASH_LEN], page
     }
     let (word, bit) = (page_idx / 64, 1u64 << (page_idx % 64));
     let mut g = GLOBAL_VERIFIED_CS_PAGES.write();
-    let key = (cid, *cdhash);
-    if !g.contains_key(&key) {
-        let mut order = GLOBAL_VERIFIED_CS_ORDER.lock();
-        if g.len() >= MAX_VERIFIED_CS_PAGE_ENTRIES {
-            if let Some(old_k) = order.pop_front() {
-                g.remove(&old_k);
-            }
-        }
-        order.push_back(key);
-    }
-    let vec_bits = g.entry(key).or_default();
+    let vec_bits = g.entry_or_default((cid, *cdhash));
     if vec_bits.len() <= word {
         vec_bits.resize(word + 1, 0);
     }

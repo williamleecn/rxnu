@@ -10,7 +10,7 @@
 //!   holders (whose acquire bypassed the kernel) and early-unlock prepost races.
 
 use super::{
-    pop_highest_prio_pair, KsynRwEntry, RwLockDecision, RwUnlockDecision, GLOBAL_KSYN_ENGINE,
+    pop_highest_prio_pair, psynch_shard, KsynRwEntry, RwLockDecision, RwUnlockDecision,
 };
 use crate::psynch_consts::*;
 use alloc::vec;
@@ -86,7 +86,7 @@ pub fn global_psynch_rw_rdlock_seq(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwLockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -195,7 +195,7 @@ pub fn global_psynch_rw_wrlock_seq(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwLockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -295,7 +295,7 @@ pub fn global_psynch_rw_unlock_seq(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> RwUnlockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.rw_unlocks += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;

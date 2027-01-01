@@ -1,6 +1,8 @@
 //! Stage M65 (`v12.0.0` GA) — Multi-Core Contended `KsynGlobalEngine` (`psynch_rw_*`, `psynch_mutex*`,
 //! `psynch_cv*` Writer-Preference Anti-Starvation, Turnstile PI & `PTHREAD_PROCESS_SHARED` Keying).
 
+#![forbid(unsafe_code)]
+
 mod rwlock;
 mod rwlock_seq;
 pub use rwlock::*;
@@ -13,10 +15,6 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use rxnu_hal::sync::IrqSpinLock;
-
-// ============================================================================
-// Stage M65 (`v12.0.0` GA) — Multi-Core Contended `KsynGlobalEngine`
-// ============================================================================
 
 #[derive(Default)]
 struct KsynMutexEntry {
@@ -107,17 +105,37 @@ struct KsynGlobalEngine {
     stats: GlobalPsynchStats,
 }
 
-static GLOBAL_KSYN_ENGINE: IrqSpinLock<KsynGlobalEngine> = IrqSpinLock::new(KsynGlobalEngine {
-    mutexes: BTreeMap::new(),
-    condvars: BTreeMap::new(),
-    rwlocks: BTreeMap::new(),
-    stats: GlobalPsynchStats {
-        mtx_waits: 0, mtx_drops: 0, mtx_pi_boosts: 0, cv_waits: 0, cv_signals: 0,
-        rw_rd_fast: 0, rw_rd_blocked: 0, rw_wr_fast: 0, rw_wr_blocked: 0,
-        rw_writer_pref_blocks: 0, rw_downgrades: 0, rw_upgrades: 0, rw_yields: 0,
-        rw_unlocks: 0, prio_wakes: 0, pshared_ops: 0,
-    },
-});
+const KSYN_SHARD_COUNT: usize = 64;
+
+impl KsynGlobalEngine {
+    const fn new() -> Self {
+        Self {
+            mutexes: BTreeMap::new(), condvars: BTreeMap::new(), rwlocks: BTreeMap::new(),
+            stats: GlobalPsynchStats {
+                mtx_waits: 0, mtx_drops: 0, mtx_pi_boosts: 0, cv_waits: 0, cv_signals: 0,
+                rw_rd_fast: 0, rw_rd_blocked: 0, rw_wr_fast: 0, rw_wr_blocked: 0,
+                rw_writer_pref_blocks: 0, rw_downgrades: 0, rw_upgrades: 0, rw_yields: 0,
+                rw_unlocks: 0, prio_wakes: 0, pshared_ops: 0,
+            },
+        }
+    }
+}
+
+#[repr(C, align(64))]
+struct KsynShard(IrqSpinLock<KsynGlobalEngine>);
+
+const EMPTY_SHARD: KsynShard = KsynShard(IrqSpinLock::new(KsynGlobalEngine::new()));
+static GLOBAL_KSYN_SHARDS: [KsynShard; KSYN_SHARD_COUNT] = [EMPTY_SHARD; KSYN_SHARD_COUNT];
+
+#[inline]
+pub(super) const fn psynch_shard_index(key: u64) -> usize {
+    ((key >> 3) ^ (key >> 12)) as usize & (KSYN_SHARD_COUNT - 1)
+}
+
+#[inline]
+fn psynch_shard(key: u64) -> &'static IrqSpinLock<KsynGlobalEngine> {
+    &GLOBAL_KSYN_SHARDS[psynch_shard_index(key)].0
+}
 
 #[inline]
 fn pop_highest_prio_pair(
@@ -142,7 +160,7 @@ pub fn global_psynch_mutex_wait(
     owner_hint_tid: u64,
     is_pshared: bool,
 ) -> MutexWaitDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.mtx_waits += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -193,7 +211,7 @@ pub fn global_psynch_mutex_drop(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> MutexDropDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.mtx_drops += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -243,7 +261,7 @@ pub fn global_psynch_cv_wait_seq(
     waiter_l_seq: u32,
     is_pshared: bool,
 ) -> bool {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.cv_waits += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -303,7 +321,7 @@ pub fn global_psynch_cv_wake_seq(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> (u32, Vec<u64>) {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.cv_signals += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -382,7 +400,7 @@ pub fn global_psynch_cv_clear_prepost_seq(
     preposeq: u32,
     is_pshared: bool,
 ) -> u32 {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -409,62 +427,61 @@ pub fn global_psynch_cv_clear_prepost_seq(
     0
 }
 
+#[inline]
+fn detach_mutex(m: &mut KsynMutexEntry, tid: u64, release_held: bool) {
+    m.waiters.retain(|&(w, _)| w != tid);
+    if release_held && m.owner_tid == Some(tid) { m.owner_tid = None; }
+}
+
+#[inline]
+fn detach_rw(rw: &mut KsynRwEntry, tid: u64, release_held: bool) {
+    rw.waiting_readers.retain(|&(w, _)| w != tid);
+    rw.waiting_writers.retain(|&(w, _)| w != tid);
+    if release_held {
+        rw.active_readers.retain(|&r| r != tid);
+        if rw.active_writer == Some(tid) { rw.active_writer = None; }
+    }
+}
+
 /// Removes `tid` from global `ksyn` waitqueues (and releases active ownership if `release_held` is true).
 pub fn global_psynch_detach_thread(tid: u64, specific_key: Option<u64>, release_held: bool) {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
     if let Some(k) = specific_key {
-        if let Some(m) = eng.mutexes.get_mut(&k) {
-            m.waiters.retain(|&(w, _)| w != tid);
-            if release_held && m.owner_tid == Some(tid) {
-                m.owner_tid = None;
-            }
-        }
-        if let Some(cv) = eng.condvars.get_mut(&k) {
-            cv.waiters.retain(|&(w, _)| w != tid);
-        }
-        if let Some(rw) = eng.rwlocks.get_mut(&k) {
-            rw.waiting_readers.retain(|&(w, _)| w != tid);
-            rw.waiting_writers.retain(|&(w, _)| w != tid);
-            if release_held {
-                rw.active_readers.retain(|&r| r != tid);
-                if rw.active_writer == Some(tid) {
-                    rw.active_writer = None;
-                }
-            }
-        }
-    } else {
-        for m in eng.mutexes.values_mut() {
-            m.waiters.retain(|&(w, _)| w != tid);
-            if release_held && m.owner_tid == Some(tid) {
-                m.owner_tid = None;
-            }
-        }
-        for cv in eng.condvars.values_mut() {
-            cv.waiters.retain(|&(w, _)| w != tid);
-        }
-        for rw in eng.rwlocks.values_mut() {
-            rw.waiting_readers.retain(|&(w, _)| w != tid);
-            rw.waiting_writers.retain(|&(w, _)| w != tid);
-            if release_held {
-                rw.active_readers.retain(|&r| r != tid);
-                if rw.active_writer == Some(tid) {
-                    rw.active_writer = None;
-                }
-            }
-        }
+        let mut eng = psynch_shard(k).lock();
+        if let Some(m) = eng.mutexes.get_mut(&k) { detach_mutex(m, tid, release_held); }
+        if let Some(cv) = eng.condvars.get_mut(&k) { cv.waiters.retain(|&(w, _)| w != tid); }
+        if let Some(rw) = eng.rwlocks.get_mut(&k) { detach_rw(rw, tid, release_held); }
+        return;
+    }
+    for shard in &GLOBAL_KSYN_SHARDS {
+        let mut eng = shard.0.lock();
+        for m in eng.mutexes.values_mut() { detach_mutex(m, tid, release_held); }
+        for cv in eng.condvars.values_mut() { cv.waiters.retain(|&(w, _)| w != tid); }
+        for rw in eng.rwlocks.values_mut() { detach_rw(rw, tid, release_held); }
     }
 }
 
 pub fn global_psynch_stats_snapshot() -> GlobalPsynchStats {
-    GLOBAL_KSYN_ENGINE.lock().stats
+    let mut acc = GlobalPsynchStats::default();
+    for shard in &GLOBAL_KSYN_SHARDS {
+        let s = shard.0.lock().stats;
+        acc.mtx_waits += s.mtx_waits; acc.mtx_drops += s.mtx_drops;
+        acc.mtx_pi_boosts += s.mtx_pi_boosts; acc.cv_waits += s.cv_waits;
+        acc.cv_signals += s.cv_signals; acc.rw_rd_fast += s.rw_rd_fast;
+        acc.rw_rd_blocked += s.rw_rd_blocked; acc.rw_wr_fast += s.rw_wr_fast;
+        acc.rw_wr_blocked += s.rw_wr_blocked; acc.rw_writer_pref_blocks += s.rw_writer_pref_blocks;
+        acc.rw_downgrades += s.rw_downgrades; acc.rw_upgrades += s.rw_upgrades;
+        acc.rw_yields += s.rw_yields; acc.rw_unlocks += s.rw_unlocks;
+        acc.prio_wakes += s.prio_wakes; acc.pshared_ops += s.pshared_ops;
+    }
+    acc
 }
 
 pub fn reset_global_psynch_for_tests() {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
-    eng.mutexes.clear();
-    eng.condvars.clear();
-    eng.rwlocks.clear();
-    eng.stats = GlobalPsynchStats::default();
+    for shard in &GLOBAL_KSYN_SHARDS {
+        let mut eng = shard.0.lock();
+        eng.mutexes.clear(); eng.condvars.clear(); eng.rwlocks.clear();
+        eng.stats = GlobalPsynchStats::default();
+    }
 }
 
 /// Formats `sysctl kern.psynch_summary` (`[1, 146]`).
@@ -472,21 +489,8 @@ pub fn psynch_telemetry_summary() -> String {
     let s = global_psynch_stats_snapshot();
     format!(
         "mtx_waits={} mtx_drops={} mtx_pi_boosts={} cv_waits={} cv_signals={} rw_rd_fast={} rw_rd_blocked={} rw_wr_fast={} rw_wr_blocked={} rw_writer_pref_blocks={} rw_downgrades={} rw_upgrades={} rw_yields={} rw_unlocks={} prio_wakes={} pshared_ops={}",
-        s.mtx_waits,
-        s.mtx_drops,
-        s.mtx_pi_boosts,
-        s.cv_waits,
-        s.cv_signals,
-        s.rw_rd_fast,
-        s.rw_rd_blocked,
-        s.rw_wr_fast,
-        s.rw_wr_blocked,
-        s.rw_writer_pref_blocks,
-        s.rw_downgrades,
-        s.rw_upgrades,
-        s.rw_yields,
-        s.rw_unlocks,
-        s.prio_wakes,
-        s.pshared_ops,
+        s.mtx_waits, s.mtx_drops, s.mtx_pi_boosts, s.cv_waits, s.cv_signals,
+        s.rw_rd_fast, s.rw_rd_blocked, s.rw_wr_fast, s.rw_wr_blocked, s.rw_writer_pref_blocks,
+        s.rw_downgrades, s.rw_upgrades, s.rw_yields, s.rw_unlocks, s.prio_wakes, s.pshared_ops,
     )
 }

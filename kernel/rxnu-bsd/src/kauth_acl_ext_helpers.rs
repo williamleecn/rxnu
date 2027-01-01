@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! BSD Extended ACL / `xsecurity` syscall handlers (`#277..#284`, `#291`, `#292`),
 //! user-VM copy helpers, and `sysctl [1, 183]` summary formatters for `KauthAclExtSubsystem`.
 
@@ -254,9 +256,14 @@ impl KauthAclExtSubsystem {
 
         let raw_buf = vm_read_bytes(proc, entries_va, size)?;
         let base_cwd = proc.cwd.lock().clone();
-        let results = self.evaluate_accessx_batch(&base_cwd, &raw_buf, check_uid, check_gid, |p| {
-            self.vfs_fallback_attrs(proc, p, true).ok()
-        })?;
+        let results = self.evaluate_accessx_batch_with_flags(
+            &base_cwd,
+            &raw_buf,
+            check_uid,
+            check_gid,
+            |p| self.vfs_fallback_attrs(proc, p, true).ok(),
+            |p| proc.vfs.get_path_bsd_flags(p, true),
+        )?;
 
         let mut out_bytes = Vec::with_capacity(results.len() * 4);
         for code in results { out_bytes.extend_from_slice(&code.to_le_bytes()); }

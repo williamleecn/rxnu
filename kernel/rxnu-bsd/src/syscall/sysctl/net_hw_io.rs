@@ -50,6 +50,11 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
                 .min(u32::MAX as u64) as u32;
             Ok((purgeable.to_le_bytes().to_vec(), true))
         }
+        (2, 18) => {
+            let pageable_internal =
+                (rxnu_hal::mm::allocated_frame_count() as u64).min(u32::MAX as u64) as u32;
+            Ok((pageable_internal.to_le_bytes().to_vec(), true))
+        }
         (3, 1) => Ok((proc.vfs.format_df_table(), false)),
         (4, 2) => {
             let proto = mib.get(2).copied().unwrap_or(0);
@@ -160,7 +165,7 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
         (6, 120) => Ok((1i32.to_le_bytes().to_vec(), true)),
         (6, 121) => Ok((0i32.to_le_bytes().to_vec(), true)),
         (6, 122) => Ok((2u32.to_le_bytes().to_vec(), true)),
-        (6, 123) => Ok((0u32.to_le_bytes().to_vec(), true)),
+        (6, 123) => Ok((1u32.to_le_bytes().to_vec(), true)),
         (6, 124) => Ok((1u64.to_le_bytes().to_vec(), true)),
         (6, 125) => Ok((262144u64.to_le_bytes().to_vec(), true)),
         (6, 126) => Ok(((online_cpu_count().max(1) as i32).to_le_bytes().to_vec(), true)),

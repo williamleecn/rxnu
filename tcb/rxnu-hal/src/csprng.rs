@@ -32,7 +32,18 @@ impl ChaCha20RngState {
     }
 }
 
-static GLOBAL_CSPRNG: IrqSpinLock<ChaCha20RngState> = IrqSpinLock::new(ChaCha20RngState::new());
+const CSPRNG_SHARDS: usize = crate::smp_tlb::MAX_SMP_CPUS;
+
+#[repr(C, align(64))]
+struct CsprngShard(IrqSpinLock<ChaCha20RngState>);
+
+static CSPRNG_SHARDS_TBL: [CsprngShard; CSPRNG_SHARDS] =
+    [const { CsprngShard(IrqSpinLock::new(ChaCha20RngState::new())) }; CSPRNG_SHARDS];
+
+#[inline(always)]
+fn current_shard_idx() -> usize {
+    crate::arch::current_cpu_slot() & (CSPRNG_SHARDS - 1)
+}
 static EXTERNAL_HW_ENTROPY_RESEEDS: AtomicU64 = AtomicU64::new(0);
 static EXTERNAL_HW_ENTROPY_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -161,24 +172,32 @@ impl ChaCha20RngState {
         self.initialized = true;
     }
 
-    fn reseed_from_hardware(&mut self) {
+    fn reseed_from_hardware(&mut self, shard_idx: usize) {
+        let domain = (shard_idx as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let round_base = (shard_idx as u64) << 16;
         for i in 0..4 {
-            let e = read_hw_entropy_u64(i as u64);
+            let e = read_hw_entropy_u64(round_base | (i as u64));
             self.key[i * 2] ^= e as u32;
             self.key[i * 2 + 1] ^= (e >> 32) as u32;
         }
-        let n0 = read_hw_entropy_u64(99);
-        let n1 = read_hw_entropy_u64(100);
+        self.key[0] ^= domain as u32;
+        self.key[1] ^= (domain >> 32) as u32;
+        let n0 = read_hw_entropy_u64(round_base | 99);
+        let n1 = read_hw_entropy_u64(round_base | 100);
         self.nonce[0] ^= n0 as u32;
         self.nonce[1] ^= (n0 >> 32) as u32;
-        self.nonce[2] ^= n1 as u32;
+        self.nonce[2] ^= (n1 as u32) ^ (domain.rotate_left(13) as u32);
         self.fast_key_erasure();
     }
 
-    fn mix_external_seed(&mut self, seed: &[u8]) {
+    fn mix_external_seed(&mut self, shard_idx: usize, seed: &[u8]) {
         if !self.initialized {
-            self.reseed_from_hardware();
+            self.reseed_from_hardware(shard_idx);
         }
+        let domain_tag = ((shard_idx as u32).wrapping_add(1)).wrapping_mul(0x9E37_79B9);
+        self.nonce[2] ^= domain_tag;
         for (idx, chunk) in seed.chunks(4).enumerate() {
             let mut w = [0u8; 4];
             w[..chunk.len()].copy_from_slice(chunk);
@@ -192,9 +211,9 @@ impl ChaCha20RngState {
         self.fast_key_erasure();
     }
 
-    fn fill(&mut self, dst: &mut [u8]) {
+    fn fill(&mut self, shard_idx: usize, dst: &mut [u8]) {
         if !self.initialized || self.bytes_since_rekey >= (1024 * 1024) {
-            self.reseed_from_hardware();
+            self.reseed_from_hardware(shard_idx);
         }
         let mut off = 0usize;
         while off < dst.len() {
@@ -202,7 +221,7 @@ impl ChaCha20RngState {
                 self.buf = chacha20_block(&self.key, self.counter, &self.nonce);
                 self.counter = self.counter.wrapping_add(1);
                 if self.counter == 0 {
-                    self.reseed_from_hardware();
+                    self.reseed_from_hardware(shard_idx);
                     self.buf = chacha20_block(&self.key, self.counter, &self.nonce);
                     self.counter = 2;
                 }
@@ -227,7 +246,9 @@ pub fn mix_external_hw_entropy(seed: &[u8]) {
     if seed.is_empty() {
         return;
     }
-    GLOBAL_CSPRNG.lock().mix_external_seed(seed);
+    for (shard_idx, shard) in CSPRNG_SHARDS_TBL.iter().enumerate() {
+        shard.0.lock().mix_external_seed(shard_idx, seed);
+    }
     EXTERNAL_HW_ENTROPY_RESEEDS.fetch_add(1, Ordering::Relaxed);
     EXTERNAL_HW_ENTROPY_BYTES.fetch_add(seed.len() as u64, Ordering::Relaxed);
 }
@@ -245,7 +266,8 @@ pub fn fill_csprng_bytes(dst: &mut [u8]) {
     if dst.is_empty() {
         return;
     }
-    GLOBAL_CSPRNG.lock().fill(dst);
+    let idx = current_shard_idx();
+    CSPRNG_SHARDS_TBL[idx].0.lock().fill(idx, dst);
 }
 
 #[inline]

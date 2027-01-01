@@ -95,14 +95,14 @@ rxnu/
 
 | 层级 | 锁域 | 核心机制与性能不变量 |
 | :--- | :--- | :--- |
-| **L1** | **进程、IOKit 与子系统协调** | 扁平化 `shared_region` 与 `TaskVmSpace` 锁序；`vm` 地址无锁预读 + `fds -> ipc -> kq.notes` 规范原子轮询 + `KnoteTable` 增量就绪集合；`RegistryEntry` 属性/父子拓扑全面升级为 `IrqRwLock` 并发读 |
-| **L2** | **地址空间与文件页缓存** | 进程级 `TaskVmSpace`（内置 `last_vma_start` `AtomicU64` 热点 VMA 提示与 `VM_BEHAVIOR_*` 追踪）；**64 分片 `IrqRwLock` `GLOBAL_FILE_PAGE_CACHE`** 单分片 `#PF` 只读查询 |
+| **L1** | **进程、IOKit 与子系统协调** | 扁平化 `shared_region` 与 `TaskVmSpace` 锁序；**64 分片 64B 对齐 `GLOBAL_KSYN_SHARDS`**（`pthread_mutex`/`cond`/`rwlock` 无全局锁竞争）；**32 分片 `KQUEUE_UPTR_SHADOW_MAP`** 与 `PROC_*` 元数据表 `IrqRwLock` 并发读；**16 分片 `IrqRwLock` `IOSURFACE_TASK_VA_CACHE`** 与 `RegistryEntry` `IrqRwLock` 拓扑 |
+| **L2** | **地址空间、代码签名与文件页缓存** | 进程级 `TaskVmSpace`（`last_vma_start` `AtomicU64` 热点提示、非破坏性 `mincore`/`MADV_ZERO`、`VM_BEHAVIOR_*`）；**64 分片 `IrqRwLock` `GLOBAL_FILE_PAGE_CACHE`** 单分片 4-way Clock-LRU；`GLOBAL_CS_SIG_CACHE` 与 `GLOBAL_FAT_SLICE_CACHE` 升级为单层 `IrqRwLock` 有界缓存 |
 | **L3** | **调度器与无锁计费原语** | `GLOBAL_PREEMPT_SCHED` 内置 **`O(log N)` `tid_to_idx` 索引**；**256 槽 64B 缓存行隔离的无锁 `AtomicU64` `proc_rusage` CPU/上下文切换计费表**（16 分片溢出回退） |
 | **L4** | **内核 PMAP 与 TLB Shootdown** | 跨核 shootdown 前释放 `KERNEL_PMAP_LOCK`；**64B 缓存行隔离的 FIFO ticket `TLB_SHOOTDOWN_*` 原子状态机**；`VirtIO-GPU`、`AHCI`、`VirtIO-Net`、`e1000e`、`NVMe` 轮询内主动响应 shootdown，且网卡空 RX 环采用 `try_lock()` 无阻塞快返 |
-| **L5** | **内存分配与硬件直映边界** | **每核 12 级 SLUB（`<= 32 KiB`）**与 **32 帧 4 KiB 页弹匣**；无锁 `DIRECT_MAP_LIMIT_CACHE` 与 `250 us` 节流的直映 `Commpage` 纳秒近似时间更新；`IA32_PAT` WC 帧缓冲与 `CR4.SMEP` 隔离 |
+| **L5** | **内存分配、每核熵源与硬件直映** | **每核 12 级 SLUB（`<= 32 KiB`）**与 **32 帧 4 KiB 页弹匣**；**8 路 64B 对齐每核 `ChaCha20` CSPRNG 分片**；无锁 `DIRECT_MAP_LIMIT_CACHE` 与 `250 us` 节流直映 `Commpage` 时间更新；`IA32_PAT` WC 帧缓冲与 `CR4.SMEP` 隔离 |
 
 ### 存储、安全与 Darwin 25（`xnu-12377.121.6`）ABI 能力
 
-- **存储、文件系统与扩展 `fcntl`**：无锁 Data 卷 APFS `decmpfs`（`Zlib` / `LZVN` / `LZFSE` `bvx1`/`bvx2` Types `1..12`）、`AES-128/256-XTS`、`SHA-384/512` 与 `HMAC-SHA384/512`、原生 Apple UDIF `.dmg`（`koly` + `mish`）虚拟块读取器、动态 HFS+ `EROFS` 只读强约束，以及 `F_PUNCHHOLE` / `F_TRIM_ACTIVE_FILE` / `F_SPECULATIVE_READ` / `_PC_XATTR_SIZE_BITS` 完整校验。
+- **存储、文件系统与扩展权限**：无锁 Data 卷 APFS `decmpfs`（`Zlib` / `LZVN` / `LZFSE` `bvx1`/`bvx2` Types `1..12`）、`AES-128/256-XTS`、`SHA-384/512` 与 `HMAC-SHA384/512`、原生 Apple UDIF `.dmg`（`koly` v4 + `mish`）虚拟块读取器、动态 HFS+ `EROFS` 只读强约束、`access_extended`（13 项 XNU 扩展权限 + `KAUTH_WKG_*` GUID + `UF_IMMUTABLE`/`SF_IMMUTABLE`/`UF_APPEND` 校验）、`open_dprotected_np` `O_DP_GETRAW*` 标志校验，以及 `F_PUNCHHOLE` / `F_TRIM_ACTIVE_FILE` / `F_SPECULATIVE_READ` / `_PC_XATTR_SIZE_BITS`。
 - **安全与代码签名**：加固版 `AMFI` trustcache、`Arc` 共享 `MachOCodeSignature`、实时 `launch_constraints_v31` 与 `trustcache_execpol` 执行策略。
-- **网络、IPC 与 CommPage**：`BBRv3` + `FQ-CoDel`、带边界归一化的 IPv4/IPv6/TCP `SocketOptsExt` + `ENOPROTOOPT`、`IpcSpace` 纯 `SEND_ONCE` 与接收/发送槽位严格隔离、非破坏性 `mach_port_peek`、原生 **`mach_msg2_trap (-47)`**、原子 `SYS_PSYNCH_RW_DOWNGRADE`、CommPage **`+0x02C` / `+0x048` / `+0x080` / `+0x088`**，以及 `MIG 408` / `3405` / `3421`。
+- **网络、IPC、Sysctl 与 CommPage**：`BBRv3` + `FQ-CoDel`、带边界归一化的 IPv4/IPv6/TCP `SocketOptsExt`、`SOL_LOCAL` 真实 8 字 `LOCAL_PEERTOKEN` `audit_token_t` 与 Darwin 25 `SOL_SOCKET` 选项、`IpcSpace` 纯 `SEND_ONCE` 槽位隔离、`mach_port_get_attributes`（flavors `1, 2, 3, 7` 空指针保护）与非破坏性 `mach_port_peek`、原生 **`mach_msg2_trap (-47)`**、原子 `SYS_PSYNCH_RW_DOWNGRADE`、完整 `hw.optional.*` / `hw.perflevel0.*` / `vm.page_pageable_internal_count` sysctl 矩阵、CommPage **`+0x02C` / `+0x048` / `+0x080` / `+0x088`**，以及 `MIG 201` / `408` / `3405` / `3421`。

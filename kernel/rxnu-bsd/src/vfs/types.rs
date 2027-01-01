@@ -344,12 +344,12 @@ pub(crate) struct ProcExitReasonEntry {
 }
 
 #[allow(clippy::type_complexity)]
-pub(in crate::vfs) static PROC_THREAD_MAP: IrqSpinLock<
+pub(in crate::vfs) static PROC_THREAD_MAP: IrqRwLock<
     BTreeMap<usize, BTreeMap<u64, ProcThreadTelemetryEntry>>,
-> = IrqSpinLock::new(BTreeMap::new());
-static PROC_EXIT_REASON_MAP: IrqSpinLock<BTreeMap<(usize, u32), ProcExitReasonEntry>> =
-    IrqSpinLock::new(BTreeMap::new());
-static PROC_UDATA_MAP: IrqSpinLock<BTreeMap<usize, u64>> = IrqSpinLock::new(BTreeMap::new());
+> = IrqRwLock::new(BTreeMap::new());
+static PROC_EXIT_REASON_MAP: IrqRwLock<BTreeMap<(usize, u32), ProcExitReasonEntry>> =
+    IrqRwLock::new(BTreeMap::new());
+static PROC_UDATA_MAP: IrqRwLock<BTreeMap<usize, u64>> = IrqRwLock::new(BTreeMap::new());
 static NEXT_PROC_INSTANCE_ID: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(1);
 
@@ -358,16 +358,16 @@ pub(crate) fn alloc_proc_instance_id() -> usize {
 }
 
 pub(crate) fn purge_proc_instance_maps(key: usize) {
-    PROC_THREAD_MAP.lock().remove(&key);
-    PROC_UDATA_MAP.lock().remove(&key);
+    PROC_THREAD_MAP.write().remove(&key);
+    PROC_UDATA_MAP.write().remove(&key);
 }
 
 pub(crate) fn store_proc_exit_reason(vfs_addr: usize, pid: u32, entry: ProcExitReasonEntry) {
-    PROC_EXIT_REASON_MAP.lock().insert((vfs_addr, pid), entry);
+    PROC_EXIT_REASON_MAP.write().insert((vfs_addr, pid), entry);
 }
 
 pub(crate) fn load_proc_exit_reason(vfs_addr: usize, pid: u32) -> Option<ProcExitReasonEntry> {
-    PROC_EXIT_REASON_MAP.lock().get(&(vfs_addr, pid)).cloned()
+    PROC_EXIT_REASON_MAP.read().get(&(vfs_addr, pid)).cloned()
 }
 
 pub struct RegisteredProcMeta {
@@ -399,19 +399,19 @@ impl RegisteredProcMeta {
     #[inline]
     pub fn load_udata_token(&self) -> u64 {
         let key = self.proc_instance_key();
-        PROC_UDATA_MAP.lock().get(&key).copied().unwrap_or(0)
+        PROC_UDATA_MAP.read().get(&key).copied().unwrap_or(0)
     }
 
     #[inline]
     pub fn store_udata_token(&self, token: u64) {
         let key = self.proc_instance_key();
-        PROC_UDATA_MAP.lock().insert(key, token);
+        PROC_UDATA_MAP.write().insert(key, token);
     }
 
     pub fn register_thread_telemetry(&self, pid: u32, tid: u64) {
         let main_tid = ((pid as u64) << 16) | 1;
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.lock();
+        let mut g = PROC_THREAD_MAP.write();
         let map = g.entry(key).or_default();
         map.entry(main_tid)
             .or_insert_with(|| ProcThreadTelemetryEntry::new_default(main_tid, 0));
@@ -426,7 +426,7 @@ impl RegisteredProcMeta {
         let main_tid = ((pid as u64) << 16) | 1;
         if tid != main_tid {
             let key = self.proc_instance_key();
-            let mut g = PROC_THREAD_MAP.lock();
+            let mut g = PROC_THREAD_MAP.write();
             if let Some(map) = g.get_mut(&key) {
                 map.remove(&tid);
             }

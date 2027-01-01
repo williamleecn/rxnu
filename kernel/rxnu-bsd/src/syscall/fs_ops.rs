@@ -137,6 +137,9 @@ impl XnuSyscallRouter {
             SYS_OPEN | SYS_OPEN_NOCANCEL | SYS_OPEN_EXTENDED | SYS_OPEN_DPROTECTED_NP => {
                 let path = resolve_ctty_alias(proc, copyin_uncollapsed_cwd_path(proc, frame.arg0_rdi)?);
                 let oflags = frame.arg1_rsi as i32;
+                if num == SYS_OPEN_DPROTECTED_NP && (frame.arg3_r10 & !0x3) != 0 {
+                    return Err(Errno::Einval);
+                }
                 let (mode, dp_class) = if num == SYS_OPEN_EXTENDED {
                     (frame.arg4_r8 as u16, None)
                 } else {

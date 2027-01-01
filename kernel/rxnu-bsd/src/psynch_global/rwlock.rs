@@ -1,7 +1,7 @@
 //! Contended `psynch_rw_*` Reader-Writer Lock Operations with Writer-Preference Anti-Starvation.
 
 use super::{
-    pop_highest_prio_pair, KsynRwEntry, RwLockDecision, RwUnlockDecision, GLOBAL_KSYN_ENGINE,
+    pop_highest_prio_pair, psynch_shard, KsynRwEntry, RwLockDecision, RwUnlockDecision,
 };
 use crate::psynch_consts::*;
 use alloc::vec;
@@ -14,7 +14,7 @@ pub fn global_psynch_rw_rdlock(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwLockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -73,7 +73,7 @@ pub fn global_psynch_rw_wrlock(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwLockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -194,7 +194,7 @@ pub fn global_psynch_rw_unlock(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> RwUnlockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.rw_unlocks += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -230,7 +230,7 @@ pub fn global_psynch_rw_downgrade(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwUnlockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.rw_downgrades += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -274,7 +274,7 @@ pub fn global_psynch_rw_upgrade(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwLockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.rw_upgrades += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -325,7 +325,7 @@ pub fn global_psynch_rw_yieldwrlock(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> RwUnlockDecision {
-    let mut eng = GLOBAL_KSYN_ENGINE.lock();
+    let mut eng = psynch_shard(key).lock();
     eng.stats.rw_yields += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;

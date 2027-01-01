@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 use rio_kit::{SharedMemDescriptor, UserClient};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KObjectOps;
 
 #[path = "iosurface_connect_mig_p64.rs"]
@@ -36,50 +36,111 @@ const MAX_IOSURFACE_VA_CACHE_ENTRIES: usize = 8192;
 
 type IoSurfaceVaCacheEntry = (u64, u64, u64, usize);
 
-/// Per-`(pid, surface_id)` Ring-3 VA cache `(pix_va, state_va, ts_va, alloc_size)` avoiding duplicate mappings.
-static IOSURFACE_TASK_VA_CACHE: IrqSpinLock<BTreeMap<(u32, u32), IoSurfaceVaCacheEntry>> =
-    IrqSpinLock::new(BTreeMap::new());
+const IOSURFACE_VA_CACHE_SHARDS: usize = 16;
+const MAX_IOSURFACE_VA_CACHE_PER_SHARD: usize =
+    MAX_IOSURFACE_VA_CACHE_ENTRIES / IOSURFACE_VA_CACHE_SHARDS;
+
+#[inline]
+const fn iosurface_va_shard_idx(pid: u32, sid: u32) -> usize {
+    ((pid as usize).wrapping_mul(31) ^ (sid as usize)) & (IOSURFACE_VA_CACHE_SHARDS - 1)
+}
+
+/// 16-shard `IrqRwLock` per-`(pid, surface_id)` Ring-3 VA cache `(pix_va, state_va, ts_va, alloc_size)`.
+static IOSURFACE_TASK_VA_CACHE: [IrqRwLock<BTreeMap<(u32, u32), IoSurfaceVaCacheEntry>>;
+    IOSURFACE_VA_CACHE_SHARDS] = [
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+    IrqRwLock::new(BTreeMap::new()),
+];
+
+/// Lock-free-reader lookup in the `(pid, sid)` `IrqRwLock` shard.
+#[inline]
+pub(crate) fn iosurface_va_cache_get(pid: u32, sid: u32) -> Option<IoSurfaceVaCacheEntry> {
+    IOSURFACE_TASK_VA_CACHE[iosurface_va_shard_idx(pid, sid)]
+        .read()
+        .get(&(pid, sid))
+        .copied()
+}
+
+/// Inserts or updates `(pid, sid)` in its `IrqRwLock` shard with bounded per-shard eviction.
+pub(crate) fn iosurface_va_cache_insert(
+    pid: u32,
+    sid: u32,
+    entry: IoSurfaceVaCacheEntry,
+) {
+    let mut cache = IOSURFACE_TASK_VA_CACHE[iosurface_va_shard_idx(pid, sid)].write();
+    if !cache.contains_key(&(pid, sid)) && cache.len() >= MAX_IOSURFACE_VA_CACHE_PER_SHARD {
+        if let Some(&first_k) = cache.keys().next() {
+            cache.remove(&first_k);
+        }
+    }
+    cache.insert((pid, sid), entry);
+}
 
 /// Evicts all cached `((entry_pid, _), _)` `IOSurface` VA entries belonging to `pid` on process exit.
 /// Does not unmap `WindowServer`'s active VAs on other PIDs so `WindowServer` never faults mid-composite.
 pub fn cleanup_iosurface_va_cache_for_pid(pid: u32) {
-    IOSURFACE_TASK_VA_CACHE
-        .lock()
-        .retain(|&(entry_pid, _), _| entry_pid != pid);
+    for shard in &IOSURFACE_TASK_VA_CACHE {
+        shard.write().retain(|&(entry_pid, _), _| entry_pid != pid);
+    }
 }
 
 /// Returns the number of cached `(pid, surface_id)` VA entries currently recorded for `pid`.
 pub fn iosurface_va_cache_count_for_pid(pid: u32) -> usize {
     IOSURFACE_TASK_VA_CACHE
-        .lock()
-        .keys()
-        .filter(|&&(entry_pid, _)| entry_pid == pid)
-        .count()
+        .iter()
+        .map(|shard| {
+            shard
+                .read()
+                .keys()
+                .filter(|&&(entry_pid, _)| entry_pid == pid)
+                .count()
+        })
+        .sum()
 }
 
 pub(crate) fn evict_iosurface_task_va(pid: u32, sid: u32) {
     if sid != 0 {
-        IOSURFACE_TASK_VA_CACHE.lock().remove(&(pid, sid));
+        IOSURFACE_TASK_VA_CACHE[iosurface_va_shard_idx(pid, sid)]
+            .write()
+            .remove(&(pid, sid));
     }
 }
 
 fn evict_iosurface_recycled_sid(sid: u32) {
     if sid != 0 {
-        IOSURFACE_TASK_VA_CACHE.lock().retain(|&(_, s), _| s != sid);
+        for shard in &IOSURFACE_TASK_VA_CACHE {
+            shard.write().retain(|&(_, s), _| s != sid);
+        }
     }
 }
 
 pub(crate) fn evict_iosurface_task_va_by_addr(pid: u32, vaddr: u64) {
     let page_va = vaddr & !0xFFFu64;
     if page_va != 0 {
-        IOSURFACE_TASK_VA_CACHE
-            .lock()
-            .retain(|&(p, _), &mut (pix_va, st_va, ts_va, _)| {
-                p != pid
-                    || ((pix_va & !0xFFFu64) != page_va
-                        && (st_va & !0xFFFu64) != page_va
-                        && (ts_va & !0xFFFu64) != page_va)
-            });
+        for shard in &IOSURFACE_TASK_VA_CACHE {
+            shard
+                .write()
+                .retain(|&(p, _), &mut (pix_va, st_va, ts_va, _)| {
+                    p != pid
+                        || ((pix_va & !0xFFFu64) != page_va
+                            && (st_va & !0xFFFu64) != page_va
+                            && (ts_va & !0xFFFu64) != page_va)
+                });
+        }
     }
 }
 

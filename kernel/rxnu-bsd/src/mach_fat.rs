@@ -1,15 +1,17 @@
+#![forbid(unsafe_code)]
+
 //! Stage M28 (`v4.2.0`) .. Stage M51 (`v9.1.0`) — Universal `Fat Mach-O` (`0xCAFEBABE` 32-bit &
 //! `0xCAFEBABF` 64-bit) Architecture Slice Selector, Deterministic Cross-Process `cache_id`,
 //! Cached Fat Header Table, & Lazy `FilePageSource` Adapter (`xnu/bsd/kern/mach_fat.c`).
 
 use crate::errno::{BsdResult, Errno};
 use crate::macho::CPU_TYPE_X86_64;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::{alloc_file_page_cache_id, FilePageSource};
 use rxnu_mach::KernReturn;
 
@@ -23,8 +25,41 @@ pub const CPU_SUBTYPE_MASK: u32 = 0x00FF_FFFF;
 pub const MAX_FAT_ARCH: usize = 32;
 const MAX_CACHED_FAT_HEADERS: usize = 2048;
 
-static GLOBAL_FAT_SLICE_CACHE: IrqSpinLock<BTreeMap<u64, Option<FatArchSlice>>> =
-    IrqSpinLock::new(BTreeMap::new());
+struct BoundedFatSliceCache {
+    map: BTreeMap<u64, Option<FatArchSlice>>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl BoundedFatSliceCache {
+    const fn new(cap: usize) -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+            cap,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &u64) -> Option<Option<FatArchSlice>> {
+        self.map.get(key).copied()
+    }
+
+    fn insert(&mut self, key: u64, val: Option<FatArchSlice>) {
+        if !self.map.contains_key(&key) {
+            if self.map.len() >= self.cap {
+                if let Some(old_k) = self.order.pop_front() {
+                    self.map.remove(&old_k);
+                }
+            }
+            self.order.push_back(key);
+        }
+        self.map.insert(key, val);
+    }
+}
+
+static GLOBAL_FAT_SLICE_CACHE: IrqRwLock<BoundedFatSliceCache> =
+    IrqRwLock::new(BoundedFatSliceCache::new(MAX_CACHED_FAT_HEADERS));
 static FAT_SLICE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns total hits in the Universal Fat Mach-O `x86_64` slice descriptor cache.
@@ -154,7 +189,7 @@ pub fn select_x86_64_fat_slice(
 pub fn query_x86_64_slice_range(source: &Arc<dyn FilePageSource>) -> BsdResult<Option<FatArchSlice>> {
     let cid = source.cache_id();
     if cid != 0 {
-        if let Some(&cached) = GLOBAL_FAT_SLICE_CACHE.lock().get(&cid) {
+        if let Some(cached) = GLOBAL_FAT_SLICE_CACHE.read().get(&cid) {
             FAT_SLICE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(cached);
         }
@@ -170,13 +205,7 @@ pub fn query_x86_64_slice_range(source: &Arc<dyn FilePageSource>) -> BsdResult<O
         .map_err(Errno::from_kern_return)?;
     let parsed = select_x86_64_fat_slice(&hdr[..n], total)?;
     if cid != 0 {
-        let mut g = GLOBAL_FAT_SLICE_CACHE.lock();
-        if !g.contains_key(&cid) && g.len() >= MAX_CACHED_FAT_HEADERS {
-            if let Some(&first_k) = g.keys().next() {
-                g.remove(&first_k);
-            }
-        }
-        g.insert(cid, parsed);
+        GLOBAL_FAT_SLICE_CACHE.write().insert(cid, parsed);
     }
     Ok(parsed)
 }

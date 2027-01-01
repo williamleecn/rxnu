@@ -11,7 +11,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard, IrqSpinLock};
 
 use crate::errno::BsdResult;
 use crate::kqueue::{EV_ADD, EV_DELETE, EV_ENABLE, EV_ERROR, EV_ONESHOT, EV_UDATA_SPECIFIC, KqueueInstance};
@@ -25,16 +25,64 @@ pub(in crate::vfs::proc_info_fd) struct ProcExtraKqueues {
     pub(in crate::vfs::proc_info_fd) workloops: BTreeMap<u64, Weak<KqueueInstance>>,
 }
 
-static PROC_EGID_ARC_MAP: IrqSpinLock<BTreeMap<usize, Arc<AtomicU32>>> =
-    IrqSpinLock::new(BTreeMap::new());
-pub(in crate::vfs::proc_info_fd) static PROC_EXTRA_KQUEUES_MAP: IrqSpinLock<BTreeMap<usize, ProcExtraKqueues>> =
-    IrqSpinLock::new(BTreeMap::new());
+pub(in crate::vfs::proc_info_fd) struct ProcExtraKqueuesRwMap(
+    IrqRwLock<BTreeMap<usize, ProcExtraKqueues>>,
+);
+
+impl ProcExtraKqueuesRwMap {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+
+    #[inline]
+    pub(in crate::vfs::proc_info_fd) fn read(&self) -> IrqRwReadGuard<'_, BTreeMap<usize, ProcExtraKqueues>> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub(in crate::vfs::proc_info_fd) fn write(&self) -> IrqRwWriteGuard<'_, BTreeMap<usize, ProcExtraKqueues>> {
+        self.0.write()
+    }
+
+    /// Read-only compatibility shim for callers in `uptrs_dirty_p65.rs`.
+    #[inline]
+    pub(in crate::vfs::proc_info_fd) fn lock(&self) -> IrqRwReadGuard<'_, BTreeMap<usize, ProcExtraKqueues>> {
+        self.0.read()
+    }
+}
+
+static PROC_EGID_ARC_MAP: IrqRwLock<BTreeMap<usize, Arc<AtomicU32>>> =
+    IrqRwLock::new(BTreeMap::new());
+pub(in crate::vfs::proc_info_fd) static PROC_EXTRA_KQUEUES_MAP: ProcExtraKqueuesRwMap =
+    ProcExtraKqueuesRwMap::new();
 static NEXT_UPTR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[allow(clippy::type_complexity)]
-static KQUEUE_UPTR_SHADOW_MAP: IrqSpinLock<
-    BTreeMap<usize, BTreeMap<(i16, u64, u64), (u64, u64)>>,
-> = IrqSpinLock::new(BTreeMap::new());
+const KQUEUE_UPTR_SHARDS: usize = 32;
+type KqueueUptrShardMap = BTreeMap<usize, BTreeMap<(i16, u64, u64), (u64, u64)>>;
+
+static KQUEUE_UPTR_SHADOW_MAP: [IrqSpinLock<KqueueUptrShardMap>; KQUEUE_UPTR_SHARDS] = [
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+    IrqSpinLock::new(BTreeMap::new()), IrqSpinLock::new(BTreeMap::new()),
+];
+
+#[inline]
+fn kqueue_uptr_shard(kq_ptr: usize) -> &'static IrqSpinLock<KqueueUptrShardMap> {
+    &KQUEUE_UPTR_SHADOW_MAP[((kq_ptr >> 4) ^ (kq_ptr >> 13)) & (KQUEUE_UPTR_SHARDS - 1)]
+}
 
 fn resolve_shadow_knote_key(
     g: &BTreeMap<(i16, u64, u64), (u64, u64)>,
@@ -64,7 +112,7 @@ impl RegisteredProcMeta {
     #[inline]
     pub fn effective_gid(&self) -> u32 {
         let key = self.proc_instance_key();
-        let arc_opt = PROC_EGID_ARC_MAP.lock().get(&key).cloned();
+        let arc_opt = PROC_EGID_ARC_MAP.read().get(&key).cloned();
         arc_opt.map_or_else(
             || self.gid.load(Ordering::Acquire),
             |a| a.load(Ordering::Acquire),
@@ -75,7 +123,7 @@ impl RegisteredProcMeta {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.lock();
+        let mut g = PROC_THREAD_MAP.write();
         if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.name = [0u8; 64];
@@ -92,7 +140,7 @@ impl RegisteredProcMeta {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.lock();
+        let mut g = PROC_THREAD_MAP.write();
         if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.user_time_ns = ent.user_time_ns.saturating_add(user_ns);
@@ -105,7 +153,7 @@ impl RegisteredProcMeta {
         let eff_tid = if tid == 0 { ((pid as u64) << 16) | 1 } else { tid };
         self.register_thread_telemetry(pid, eff_tid);
         let key = self.proc_instance_key();
-        let mut g = PROC_THREAD_MAP.lock();
+        let mut g = PROC_THREAD_MAP.write();
         if let Some(map) = g.get_mut(&key) {
             if let Some(ent) = map.get_mut(&eff_tid) {
                 ent.qos_tier = qos;
@@ -119,7 +167,7 @@ impl RegisteredProcMeta {
         let main_tid = ((pid as u64) << 16) | 1;
         self.register_thread_telemetry(pid, main_tid);
         let key = self.proc_instance_key();
-        let g = PROC_THREAD_MAP.lock();
+        let g = PROC_THREAD_MAP.read();
         let mut out = vec![main_tid];
         if let Some(map) = g.get(&key) {
             for &t in map.keys() {
@@ -141,7 +189,7 @@ impl RegisteredProcMeta {
         let target = if tid == 0 { main_tid } else { tid };
         let key = self.proc_instance_key();
         PROC_THREAD_MAP
-            .lock()
+            .read()
             .get(&key)
             .and_then(|m| m.get(&target).copied())
     }
@@ -159,8 +207,8 @@ impl RamFs {
             g.get(&pid).map(|m| m.proc_instance_key())
         };
         if let Some(key) = key_opt {
-            PROC_EGID_ARC_MAP.lock().insert(key, Arc::clone(egid));
-            PROC_EXTRA_KQUEUES_MAP.lock().entry(key).or_default().workq =
+            PROC_EGID_ARC_MAP.write().insert(key, Arc::clone(egid));
+            PROC_EXTRA_KQUEUES_MAP.write().entry(key).or_default().workq =
                 Some(Arc::downgrade(workq_kq));
         }
     }
@@ -172,7 +220,7 @@ impl RamFs {
         };
         if let Some(key) = key_opt {
             PROC_EXTRA_KQUEUES_MAP
-                .lock()
+                .write()
                 .entry(key)
                 .or_default()
                 .workloops
@@ -189,7 +237,7 @@ impl RamFs {
         is_workloop_id: bool,
     ) {
         let kq_ptr = Arc::as_ptr(kq) as usize;
-        let mut g = KQUEUE_UPTR_SHADOW_MAP.lock();
+        let mut g = kqueue_uptr_shard(kq_ptr).lock();
         let notes = g.entry(kq_ptr).or_default();
 
         for &(filter, ident, flags, udata) in changes {
@@ -253,7 +301,7 @@ impl RamFs {
         }
         let key = meta.proc_instance_key();
         let (wq_weak, wl_weaks): (Option<Weak<KqueueInstance>>, Vec<(u64, Weak<KqueueInstance>)>) = {
-            let eg = PROC_EXTRA_KQUEUES_MAP.lock();
+            let eg = PROC_EXTRA_KQUEUES_MAP.read();
             if let Some(ex) = eg.get(&key) {
                 (
                     ex.workq.clone(),
@@ -284,18 +332,16 @@ impl RamFs {
         }
 
         let mut seq_uptrs: Vec<(u64, u64)> = Vec::new();
-        {
-            let mut sg = KQUEUE_UPTR_SHADOW_MAP.lock();
-            for (kq_ptr, is_empty) in live_kqs {
-                if is_empty {
-                    sg.remove(&kq_ptr);
-                    continue;
-                }
-                if let Some(notes) = sg.get(&kq_ptr) {
-                    for &(seq, udata) in notes.values() {
-                        if udata != 0 {
-                            seq_uptrs.push((seq, udata));
-                        }
+        for (kq_ptr, is_empty) in live_kqs {
+            let mut sg = kqueue_uptr_shard(kq_ptr).lock();
+            if is_empty {
+                sg.remove(&kq_ptr);
+                continue;
+            }
+            if let Some(notes) = sg.get(&kq_ptr) {
+                for &(seq, udata) in notes.values() {
+                    if udata != 0 {
+                        seq_uptrs.push((seq, udata));
                     }
                 }
             }

@@ -4,6 +4,34 @@
 
 use super::*;
 
+fn build_peer_audit_token(
+    proc: &BsdProcess,
+    peer_pid: u32,
+    fallback_euid: u32,
+    fallback_egid: u32,
+) -> [u8; 32] {
+    let vals = if peer_pid == proc.pid {
+        proc.task.current_audit_token().vals
+    } else {
+        let task_opt = proc
+            .vfs
+            .proc_signals
+            .lock()
+            .get(&peer_pid)
+            .and_then(|m| m.task.upgrade());
+        if let Some(t) = task_opt {
+            t.current_audit_token().vals
+        } else {
+            [0, fallback_euid, fallback_egid, fallback_euid, fallback_egid, peer_pid, 0, 1]
+        }
+    };
+    let mut tok = [0u8; 32];
+    for (i, w) in vals.iter().enumerate() {
+        tok[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    tok
+}
+
 pub(crate) fn handle_sys_getsockopt(
     proc: &Arc<BsdProcess>,
     frame: &SyscallFrame,
@@ -26,8 +54,16 @@ pub(crate) fn handle_sys_getsockopt(
             (0xFFFF, 0x1022) => (nosig as i32).to_le_bytes().to_vec(),
             (0xFFFF, 0x1001 | 0x1002) => 65536i32.to_le_bytes().to_vec(),
             (0xFFFF, 0x1003 | 0x1004) => 1i32.to_le_bytes().to_vec(),
-            (0xFFFF, 0x0080 | 0x1083) => vec![0u8; 8],
+            (0xFFFF, 0x0080) => vec![0u8; 8],
+            (0xFFFF, 0x1083) => get_vsock_sockopt(vid, level, optname).unwrap_or_else(|| vec![0u8; 8]),
+            (0xFFFF, 0x1108 | 0x1111 | 0x1120) => {
+                get_vsock_sockopt(vid, level, optname).unwrap_or_else(|| vec![0u8; 16])
+            }
             (0xFFFF, 0x1005 | 0x1006) => vec![0u8; 16],
+            (0xFFFF, 0x0800 | 0x1082 | 0x1086 | 0x1107 | 0x1109 | 0x1116) => {
+                get_vsock_sockopt(vid, level, optname)
+                    .unwrap_or_else(|| 0i32.to_le_bytes().to_vec())
+            }
             (0xFFFF, 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0200 | 0x1080..=0x11FF) => {
                 0i32.to_le_bytes().to_vec()
             }
@@ -51,13 +87,7 @@ pub(crate) fn handle_sys_getsockopt(
                     }
                     2 | 3 => (peer_pid as i32).to_le_bytes().to_vec(),
                     4 | 5 => vec![0u8; 16],
-                    _ => {
-                        let mut tok = vec![0u8; 32];
-                        tok[4..8].copy_from_slice(&p_uid.to_le_bytes());
-                        tok[8..12].copy_from_slice(&p_gid.to_le_bytes());
-                        tok[20..24].copy_from_slice(&peer_pid.to_le_bytes());
-                        tok
-                    }
+                    _ => build_peer_audit_token(proc, peer_pid, p_uid, p_gid).to_vec(),
                 }
             }
             _ => return Err(Errno::Enoprotoopt),
@@ -136,13 +166,7 @@ pub(crate) fn handle_sys_getsockopt(
                     (pc.pid as i32).to_le_bytes().to_vec()
                 }
                 rxnu_net::LOCAL_PEERUUID | rxnu_net::LOCAL_PEEREUUID => vec![0u8; 16],
-                _ => {
-                    let mut tok = vec![0u8; 32];
-                    tok[4..8].copy_from_slice(&pc.euid.to_le_bytes());
-                    tok[8..12].copy_from_slice(&pc.egid.to_le_bytes());
-                    tok[20..24].copy_from_slice(&pc.pid.to_le_bytes());
-                    tok
-                }
+                _ => build_peer_audit_token(proc, pc.pid, pc.euid, pc.egid).to_vec(),
             };
             ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
             return Ok(0);

@@ -12,7 +12,7 @@ use core::sync::atomic::Ordering;
 
 use rxnu_hal::arch::current_syscall_user_gs_base;
 use rxnu_hal::mm::PAGE_SIZE;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 use crate::errno::{BsdResult, Errno};
 use crate::macos_cli_top_ps_consts::{POLICY_TIMESHARE_DARWIN, TH_STATE_RUNNING, TH_STATE_WAITING};
@@ -22,7 +22,7 @@ use crate::syscall::proc_info_consts::*;
 use crate::vfs::types::{load_proc_exit_reason, store_proc_exit_reason, ProcExitReasonEntry};
 use crate::vfs::{fnv1a_ino, RamFs, RegisteredProcMeta, VfsStatInfo};
 
-static ACTIVE_CALLER_TID_HINT: IrqSpinLock<BTreeMap<usize, u64>> = IrqSpinLock::new(BTreeMap::new());
+static ACTIVE_CALLER_TID_HINT: IrqRwLock<BTreeMap<usize, u64>> = IrqRwLock::new(BTreeMap::new());
 
 #[inline]
 fn vfs_addr_key(vfs: &RamFs) -> usize {
@@ -86,7 +86,7 @@ impl RamFs {
             return tid;
         }
         let pkey = alloc::sync::Arc::as_ptr(&proc.comm) as usize;
-        if let Some(&hint_tid) = ACTIVE_CALLER_TID_HINT.lock().get(&pkey) {
+        if let Some(&hint_tid) = ACTIVE_CALLER_TID_HINT.read().get(&pkey) {
             if hint_tid != 0 { return hint_tid; }
         }
         proc.main_tid()
@@ -97,11 +97,11 @@ impl RamFs {
         let pkey = alloc::sync::Arc::as_ptr(&proc.comm) as usize;
         match tid {
             Some(t) if t != 0 => {
-                ACTIVE_CALLER_TID_HINT.lock().insert(pkey, t);
+                ACTIVE_CALLER_TID_HINT.write().insert(pkey, t);
                 let _ = self.register_proc_thread(proc.pid, t);
             }
             _ => {
-                ACTIVE_CALLER_TID_HINT.lock().remove(&pkey);
+                ACTIVE_CALLER_TID_HINT.write().remove(&pkey);
             }
         }
     }

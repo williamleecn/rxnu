@@ -231,6 +231,8 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
 
+            // XNU `osfmk/mach/port.h` flavors: LIMITS_INFO(1)=1w, RECEIVE_STATUS(2)=10w,
+            // DNREQUESTS_SIZE(3)=1w, INFO_EXT(7)=17w.
             MACH_TRAP_KERNELRPC_PORT_GET_ATTRIBUTES => {
                 let pname = PortName(frame.arg1_rsi as u32);
                 let (flavor, info_va, cnt_va) = (frame.arg2_rdx as i32, frame.arg3_r10, frame.arg4_r8);
@@ -251,6 +253,9 @@ impl XnuSyscallRouter {
                 };
                 let mut raw = [0u8; 68];
                 let byte_len = (words.len() * 4).min(raw.len());
+                if byte_len > 0 && info_va == 0 {
+                    return KernReturn::InvalidAddress.code() as i64;
+                }
                 for (i, &w) in words.iter().enumerate() {
                     let off = i * 4;
                     if off + 4 <= raw.len() {
@@ -258,7 +263,7 @@ impl XnuSyscallRouter {
                     }
                 }
                 let mut vm = proc.task.vm.lock();
-                if info_va != 0 && byte_len > 0 {
+                if byte_len > 0 {
                     if let Err(kr) = vm.write_user_bytes(info_va, &raw[..byte_len]) {
                         return kr.code() as i64;
                     }

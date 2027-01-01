@@ -105,7 +105,8 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "hw.l1icachesize" | "hw.l1dcachesize" => Some(&[6, 106]),
         "hw.l2cachesize" => Some(&[6, 107]),
         "hw.packages" => Some(&[6, 108]),
-        "hw.optional.sse2"
+        "hw.optional.sse"
+        | "hw.optional.sse2"
         | "hw.optional.sse3"
         | "hw.optional.supplementalsse3"
         | "hw.optional.sse4_1"
@@ -113,6 +114,8 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         | "hw.optional.x86_64"
         | "hw.optional.floatingpoint"
         | "hw.optional.mmx"
+        | "hw.optional.popcnt"
+        | "hw.optional.pclmulqdq"
         | "hw.optional.aes"
         | "hw.optional.rdrand" => Some(&[6, 120]),
         "hw.optional.avx1_0" => Some(&[6, 127]),
@@ -122,13 +125,25 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "hw.optional.bmi1" => Some(&[6, 131]),
         "hw.optional.bmi2" => Some(&[6, 109]),
         "hw.optional.erms" => Some(&[6, 132]),
-        "hw.optional.avx512f" => Some(&[6, 121]),
+        "hw.optional.avx512f"
+        | "hw.optional.avx512cd"
+        | "hw.optional.avx512bw"
+        | "hw.optional.avx512dq"
+        | "hw.optional.avx512vl"
+        | "hw.optional.arm64"
+        | "hw.optional.amx_bf16"
+        | "hw.optional.amx_tile"
+        | "hw.optional.amx_int8" => Some(&[6, 121]),
         "hw.cpusubfamily" => Some(&[6, 122]),
         "hw.cputhreadtype" => Some(&[6, 123]),
         "hw.cacheconfig" => Some(&[6, 124]),
         "hw.cachesize" => Some(&[6, 125]),
         "hw.nperflevels" => Some(&[6, 136]),
-        "hw.perflevel0.physicalcpu" | "hw.perflevel0.logicalcpu" => Some(&[6, 126]),
+        "hw.perflevel0.physicalcpu"
+        | "hw.perflevel0.physicalcpu_max"
+        | "hw.perflevel0.logicalcpu"
+        | "hw.perflevel0.logicalcpu_max" => Some(&[6, 126]),
+        "hw.perflevel0.l1icachesize" | "hw.perflevel0.l1dcachesize" => Some(&[6, 106]),
         "hw.perflevel0.cpusperl2" => Some(&[6, 137]),
         "hw.perflevel0.l2cachesize" => Some(&[6, 138]),
         "hw.perflevel0.name" => Some(&[6, 139]),
@@ -385,6 +400,7 @@ pub(in crate::syscall) fn map_sysctl_name_to_mib(name: &str) -> Option<&'static 
         "vm.page_wire_count" => Some(&[2, 15]),
         "vm.compressor_mode" => Some(&[2, 16]),
         "vm.page_purgeable_count" => Some(&[2, 17]),
+        "vm.page_pageable_internal_count" => Some(&[2, 18]),
         "security.mac.amfi.allow_any_signature" => Some(&[9, 1, 1, 8]),
         "security.mac.amfi.dyld_policy_allow_all" => Some(&[9, 1, 1, 9]),
         _ => super::kern_introspect_p74::map_p74_sysctl_name_to_mib(name)

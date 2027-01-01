@@ -19,6 +19,73 @@ use alloc::vec::Vec;
 use rxnu_hal::arch::SyscallFrame;
 use rxnu_net::{SockAddrIn, SockAddrIn6, AF_INET6};
 
+use alloc::collections::BTreeMap;
+use rxnu_hal::sync::IrqSpinLock;
+
+const MAX_VSOCK_SOCKOPT_ENTRIES: usize = 4096;
+
+static VSOCK_SOCKOPTS: IrqSpinLock<BTreeMap<(u32, i32, i32), Vec<u8>>> =
+    IrqSpinLock::new(BTreeMap::new());
+
+fn is_darwin_vsock_sockopt(level: i32, optname: i32) -> bool {
+    level == rxnu_net::SOL_SOCKET_DARWIN
+        && matches!(
+            optname,
+            rxnu_net::SO_TIMESTAMP_MONOTONIC
+                | rxnu_net::SO_RANDOMPORT
+                | rxnu_net::SO_NP_EXTENSIONS
+                | rxnu_net::SO_TRAFFIC_CLASS
+                | rxnu_net::SO_DELEGATED
+                | rxnu_net::SO_DELEGATED_UUID
+                | rxnu_net::SO_NECP_ATTRIBUTES
+                | rxnu_net::SO_NECP_CLIENTUUID
+                | rxnu_net::SO_NET_SERVICE_TYPE
+                | rxnu_net::SO_NECP_LISTENUUID
+        )
+}
+
+pub(super) fn set_vsock_sockopt(vid: u32, level: i32, optname: i32, raw: &[u8]) {
+    if !is_darwin_vsock_sockopt(level, optname) {
+        return;
+    }
+    let stored = match optname {
+        rxnu_net::SO_DELEGATED_UUID
+        | rxnu_net::SO_NECP_CLIENTUUID
+        | rxnu_net::SO_NECP_LISTENUUID => {
+            let mut out = vec![0u8; 16];
+            let n = raw.len().min(16);
+            out[..n].copy_from_slice(&raw[..n]);
+            out
+        }
+        rxnu_net::SO_NP_EXTENSIONS => {
+            let mut out = vec![0u8; 8];
+            let n = raw.len().min(8);
+            out[..n].copy_from_slice(&raw[..n]);
+            out
+        }
+        _ => {
+            let mut out = vec![0u8; 4];
+            let n = raw.len().min(4);
+            out[..n].copy_from_slice(&raw[..n]);
+            out
+        }
+    };
+    let mut map = VSOCK_SOCKOPTS.lock();
+    if map.len() >= MAX_VSOCK_SOCKOPT_ENTRIES && !map.contains_key(&(vid, level, optname)) {
+        if let Some(first) = map.keys().next().copied() {
+            map.remove(&first);
+        }
+    }
+    map.insert((vid, level, optname), stored);
+}
+
+pub(super) fn get_vsock_sockopt(vid: u32, level: i32, optname: i32) -> Option<Vec<u8>> {
+    if !is_darwin_vsock_sockopt(level, optname) {
+        return None;
+    }
+    VSOCK_SOCKOPTS.lock().get(&(vid, level, optname)).cloned()
+}
+
 pub(crate) fn snapshot_proc_socket_cred(proc: &BsdProcess) -> rxnu_net::SocketPeerCred {
     let egid = proc.egid.load(core::sync::atomic::Ordering::Acquire);
     let mut groups = [0u32; 16];
@@ -241,13 +308,24 @@ pub(crate) fn handle_sys_setsockopt(
     } else {
         0
     };
-    if proc.fds.lock().get_vsock_id(fd).is_some() {
+    if let Some(vid) = proc.fds.lock().get_vsock_id(fd) {
         if (level, optname) == (0xFFFF, 0x1022) {
             crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.set_fd_nosigpipe(
                 proc.pid,
                 fd,
                 val_u32 != 0,
             );
+        } else if is_darwin_vsock_sockopt(level, optname) {
+            let raw_bytes = if optlen > 0 {
+                proc.task
+                    .vm
+                    .lock()
+                    .read_user_bytes(optval_va, optlen.min(64))
+                    .map_err(Errno::from_kern_return)?
+            } else {
+                Vec::new()
+            };
+            set_vsock_sockopt(vid, level, optname, &raw_bytes);
         }
         return Ok(0);
     }

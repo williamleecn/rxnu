@@ -10,7 +10,7 @@ use rxnu_mach::vm::FilePageSource;
 use super::{
     is_cs_crypto_verify_disabled, is_cs_page_already_verified, le_u32, lookup_fat_slice_parent,
     mark_cs_page_verified, record_fat_slice_parent, unwrap_fat_source_reusing_caches,
-    MachOCodeSignature, GLOBAL_CS_SIG_CACHE, MAX_CACHED_CODE_SIGNATURES, MH_MAGIC_64,
+    MachOCodeSignature, GLOBAL_CS_SIG_CACHE, MH_MAGIC_64,
 };
 use crate::dylib_cache::read_source_reusing_caches;
 use crate::errno::{BsdResult, Errno};
@@ -57,7 +57,7 @@ impl MachOCodeSignature {
     ) -> Option<Self> {
         let raw_cid = raw_source.cache_id();
         if raw_cid != 0 {
-            if let Some(hit) = GLOBAL_CS_SIG_CACHE.lock().get(&(raw_cid, is_apple_platform)).cloned() {
+            if let Some(hit) = GLOBAL_CS_SIG_CACHE.read().get(&(raw_cid, is_apple_platform)).cloned() {
                 return hit.map(|a| (*a).clone());
             }
         }
@@ -109,13 +109,9 @@ impl MachOCodeSignature {
                 .flatten()
         })();
         if raw_cid != 0 {
-            let mut g = GLOBAL_CS_SIG_CACHE.lock();
-            if g.len() >= MAX_CACHED_CODE_SIGNATURES && !g.contains_key(&(raw_cid, is_apple_platform)) {
-                if let Some(&first_k) = g.keys().next() {
-                    g.remove(&first_k);
-                }
-            }
-            g.insert((raw_cid, is_apple_platform), parsed_opt.clone());
+            GLOBAL_CS_SIG_CACHE
+                .write()
+                .insert((raw_cid, is_apple_platform), parsed_opt.clone());
         }
         parsed_opt.map(|a| (*a).clone())
     }
