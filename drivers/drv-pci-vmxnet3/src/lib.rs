@@ -29,7 +29,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -45,7 +45,7 @@ pub struct PciVmxnet3Controller {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<Vmxnet3Telemetry>,
-    state: IrqSpinLock<Vmxnet3HwState>,
+    state: IrqRwLock<Vmxnet3HwState>,
 }
 
 impl PciVmxnet3Controller {
@@ -73,7 +73,7 @@ impl PciVmxnet3Controller {
             },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(Vmxnet3HwState {
+            state: IrqRwLock::new(Vmxnet3HwState {
                 bars,
                 _dma_pages: Vec::new(),
                 dma_ios: None,
@@ -172,7 +172,7 @@ impl PciVmxnet3Controller {
             bdf: dev.bdf,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(Vmxnet3HwState {
+            state: IrqRwLock::new(Vmxnet3HwState {
                 bars,
                 _dma_pages: dma_pages,
                 dma_ios: Some(dma_ios),
@@ -215,7 +215,7 @@ impl PciVmxnet3Controller {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn mac_address(&self) -> [u8; 6] {
@@ -236,7 +236,7 @@ impl PciVmxnet3Controller {
 
     /// Reads back the BAR0 `VMXNET3_REG_TXPROD` (`0x600`) producer doorbell register when mapped.
     pub fn read_txprod_doorbell(&self) -> Result<u32, KernReturn> {
-        let st = self.state.lock();
+        let st = self.state.read();
         if st.bars.bar0_len()? >= VMXNET3_REG_TXPROD + 4 {
             st.bars.read_bar0_u32(VMXNET3_REG_TXPROD)
         } else {
@@ -249,7 +249,7 @@ impl PciVmxnet3Controller {
         if slot >= VMXNET3_TX_RING_LEN {
             return Err(KernReturn::InvalidArgument);
         }
-        let st = self.state.lock();
+        let st = self.state.read();
         let mut raw = [0u8; Vmxnet3TxDescWire::SIZE];
         st.read_dma_page(
             VMXNET3_DMA_TX_RING_PAGE_IDX,
@@ -279,7 +279,7 @@ impl PciVmxnet3Controller {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.write_dma_page(VMXNET3_DMA_PKT_BUF_PAGE_IDX, 0, frame_bytes)?;
 
         let (slot, gen, pkt_iova) = (

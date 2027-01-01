@@ -24,7 +24,7 @@ use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -42,7 +42,7 @@ pub struct PciPvscsiController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<PvscsiTelemetry>,
-    state: IrqSpinLock<PvscsiHwState>,
+    state: IrqRwLock<PvscsiHwState>,
 }
 
 pub type PvscsiPciController = PciPvscsiController;
@@ -68,7 +68,7 @@ impl PciPvscsiController {
             _pci_dev: None, vtd: None,
             bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: PVSCSI_BAR0_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -138,7 +138,7 @@ impl PciPvscsiController {
 
         Ok(Arc::new(Self {
             _pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf,
-            bar_index, vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            bar_index, vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -170,10 +170,10 @@ impl PciPvscsiController {
     #[inline] pub fn dma_iova_base(&self) -> u64 { self.telemetry_seqlock.read().iova_base }
     #[inline] pub fn vtd_domain_id(&self) -> u16 { self.telemetry_seqlock.read().vtd_domain_id }
     #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
-    #[inline] pub fn bar0_len_bytes(&self) -> usize { self.state.lock().bar0.len().unwrap_or(0) }
+    #[inline] pub fn bar0_len_bytes(&self) -> usize { self.state.read().bar0.len().unwrap_or(0) }
     #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
-    #[inline] pub fn last_setup_rings_desc(&self) -> PvscsiCmdDescSetupRingsWire { self.state.lock().last_setup_rings }
+    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
+    #[inline] pub fn last_setup_rings_desc(&self) -> PvscsiCmdDescSetupRingsWire { self.state.read().last_setup_rings }
     #[inline] pub fn telemetry_snapshot(&self) -> PvscsiTelemetry { self.telemetry_seqlock.read() }
     #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
 
@@ -184,12 +184,12 @@ impl PciPvscsiController {
     }
 
     pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> {
-        self.state.lock().bar0.read_u32(reg_offset)
+        self.state.read().bar0.read_u32(reg_offset)
     }
 
     pub fn read_rings_state(&self) -> Result<PvscsiRingsStateWire, KernReturn> {
         let mut raw = [0u8; PvscsiRingsStateWire::SIZE];
-        self.state.lock().read_dma_page(PVSCSI_DMA_RINGS_STATE_PAGE_IDX, 0, &mut raw)?;
+        self.state.read().read_dma_page(PVSCSI_DMA_RINGS_STATE_PAGE_IDX, 0, &mut raw)?;
         PvscsiRingsStateWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
@@ -198,7 +198,7 @@ impl PciPvscsiController {
             return Err(KernReturn::InvalidArgument);
         }
         let mut raw = [0u8; PvscsiRingReqDescWire::SIZE];
-        self.state.lock().read_dma_page(PVSCSI_DMA_REQ_RING_PAGE_IDX, slot * PvscsiRingReqDescWire::SIZE, &mut raw)?;
+        self.state.read().read_dma_page(PVSCSI_DMA_REQ_RING_PAGE_IDX, slot * PvscsiRingReqDescWire::SIZE, &mut raw)?;
         PvscsiRingReqDescWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
@@ -207,7 +207,7 @@ impl PciPvscsiController {
             return Err(KernReturn::InvalidArgument);
         }
         let mut raw = [0u8; PvscsiRingCmpDescWire::SIZE];
-        self.state.lock().read_dma_page(PVSCSI_DMA_CMP_RING_PAGE_IDX, slot * PvscsiRingCmpDescWire::SIZE, &mut raw)?;
+        self.state.read().read_dma_page(PVSCSI_DMA_CMP_RING_PAGE_IDX, slot * PvscsiRingCmpDescWire::SIZE, &mut raw)?;
         PvscsiRingCmpDescWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
@@ -216,7 +216,7 @@ impl PciPvscsiController {
             return Ok(0);
         }
         let take = dst.len().min(PVSCSI_DMA_PAGE_BYTES);
-        self.state.lock().read_dma_page(PVSCSI_DMA_DATA_PAGE_IDX, 0, &mut dst[..take])?;
+        self.state.read().read_dma_page(PVSCSI_DMA_DATA_PAGE_IDX, 0, &mut dst[..take])?;
         Ok(take)
     }
 
@@ -242,7 +242,7 @@ impl PciPvscsiController {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let next_probes = st.snap.inquiry_probes.saturating_add(1);
         let ctx = PVSCSI_REQ_CONTEXT_MAGIC | next_probes;
 

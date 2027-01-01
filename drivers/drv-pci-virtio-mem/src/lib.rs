@@ -30,7 +30,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -48,7 +48,7 @@ pub struct PciVirtioMemController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<VirtioMemTelemetry>,
-    state: IrqSpinLock<VirtioMemHwState>,
+    state: IrqRwLock<VirtioMemHwState>,
 }
 
 pub type VirtioMemPciController = PciVirtioMemController;
@@ -80,7 +80,7 @@ impl PciVirtioMemController {
         Ok(Arc::new(Self {
             pci_dev: None, vtd: None, bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: VIRTIO_MEM_BAR4_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -141,7 +141,7 @@ impl PciVirtioMemController {
         let snap = hw.snap;
         Ok(Arc::new(Self {
             pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf, bar_index,
-            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -201,13 +201,13 @@ impl PciVirtioMemController {
     #[inline] pub fn dma_iova_base(&self) -> u64 { self.telemetry_seqlock.read().iova_base }
     #[inline] pub fn vtd_domain_id(&self) -> u16 { self.telemetry_seqlock.read().vtd_domain_id }
     #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
-    #[inline] pub fn bar4_len_bytes(&self) -> usize { self.state.lock().bar4.len().unwrap_or(0) }
-    #[inline] pub fn is_compact_4k_mmio(&self) -> bool { self.state.lock().layout.compact_4k }
+    #[inline] pub fn bar4_len_bytes(&self) -> usize { self.state.read().bar4.len().unwrap_or(0) }
+    #[inline] pub fn is_compact_4k_mmio(&self) -> bool { self.state.read().layout.compact_4k }
     #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
     #[inline] pub fn acpi_pxm_negotiated(&self) -> bool { self.telemetry_seqlock.read().acpi_pxm }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
-    #[inline] pub fn last_config(&self) -> VirtioMemConfigWire { self.state.lock().last_cfg }
-    #[inline] pub fn page_bus_addrs(&self) -> [u64; VIRTIO_MEM_DMA_PAGES] { self.state.lock().page_bus_addrs }
+    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
+    #[inline] pub fn last_config(&self) -> VirtioMemConfigWire { self.state.read().last_cfg }
+    #[inline] pub fn page_bus_addrs(&self) -> [u64; VIRTIO_MEM_DMA_PAGES] { self.state.read().page_bus_addrs }
     #[inline] pub fn telemetry_snapshot(&self) -> VirtioMemTelemetry { self.telemetry_seqlock.read() }
     #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
 
@@ -217,29 +217,29 @@ impl PciVirtioMemController {
         (t.pci_bus, t.region_base_pa, t.region_size_bytes, t.block_size_bytes, t.plugged_mb, t.iova_base)
     }
 
-    pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> { self.state.lock().bar4.read_u32(reg_offset) }
-    pub fn read_reg_u64(&self, reg_offset: usize) -> Result<u64, KernReturn> { self.state.lock().bar4.read_u64(reg_offset) }
+    pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> { self.state.read().bar4.read_u32(reg_offset) }
+    pub fn read_reg_u64(&self, reg_offset: usize) -> Result<u64, KernReturn> { self.state.read().bar4.read_u64(reg_offset) }
 
     pub fn read_config_dma_mirror(&self) -> Result<VirtioMemConfigWire, KernReturn> {
         let mut raw = [0u8; VIRTIO_MEM_CONFIG_BYTES];
-        self.state.lock().read_dma_page(VIRTIO_MEM_DMA_PAYLOAD_PAGE_IDX, VIRTIO_MEM_CFG_MIRROR_DMA_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(VIRTIO_MEM_DMA_PAYLOAD_PAGE_IDX, VIRTIO_MEM_CFG_MIRROR_DMA_OFFSET, &mut raw)?;
         VirtioMemConfigWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_last_req_dma_mirror(&self) -> Result<VirtioMemReqWire, KernReturn> {
         let mut raw = [0u8; VIRTIO_MEM_REQ_BYTES];
-        self.state.lock().read_dma_page(VIRTIO_MEM_DMA_PAYLOAD_PAGE_IDX, VIRTIO_MEM_REQ_DMA_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(VIRTIO_MEM_DMA_PAYLOAD_PAGE_IDX, VIRTIO_MEM_REQ_DMA_OFFSET, &mut raw)?;
         VirtioMemReqWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_last_resp_dma_mirror(&self) -> Result<VirtioMemRespWire, KernReturn> {
         let mut raw = [0u8; VIRTIO_MEM_RESP_BYTES];
-        self.state.lock().read_dma_page(VIRTIO_MEM_DMA_PAYLOAD_PAGE_IDX, VIRTIO_MEM_RESP_DMA_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(VIRTIO_MEM_DMA_PAYLOAD_PAGE_IDX, VIRTIO_MEM_RESP_DMA_OFFSET, &mut raw)?;
         VirtioMemRespWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn set_simulated_requested_size_bytes(&self, requested_bytes: u64) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let blk = st.last_cfg.block_size;
         if blk == 0 || requested_bytes > st.last_cfg.usable_region_size || (requested_bytes % blk) != 0 {
             return Err(KernReturn::InvalidArgument);
@@ -271,7 +271,7 @@ impl PciVirtioMemController {
     }
 
     pub fn submit_raw_request(&self, req: &VirtioMemReqWire) -> Result<(VirtioMemRespWire, u64, u64), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let (resp, cfg) = st.execute_guest_request(req)?;
         self.audit_vtd_clean(&mut st)?;
         st.snap.guest_requests = st.snap.guest_requests.saturating_add(1);
@@ -300,7 +300,7 @@ impl PciVirtioMemController {
         &self, req_type: u16, nb_blocks: u16, block_offset_idx: u32,
     ) -> Result<(u32, u32, u64, u64), KernReturn> {
         let (region_base, block_size) = {
-            let st = self.state.lock();
+            let st = self.state.read();
             (st.last_cfg.addr, st.last_cfg.block_size)
         };
         let req = VirtioMemReqWire::from_block_offset(req_type, region_base, block_size, block_offset_idx, nb_blocks)
@@ -312,7 +312,7 @@ impl PciVirtioMemController {
     pub fn enable_msix_interrupt_vector(&self, apic_id: u8, vector: u8) -> Result<(usize, u8), KernReturn> {
         let dev = self.pci_dev.as_ref().ok_or(KernReturn::NotSupported)?;
         let (cap_off, bir) = kfail(dev.enable_msix_entry(0, apic_id, vector))?;
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let c_off = st.layout.common_off;
         st.bar4.write_u16(c_off + COMMON_CFG_Q_SELECT, VIRTIO_MEM_VQ_GUEST_REQUEST)?;
         st.bar4.write_u16(c_off + COMMON_CFG_Q_MSIX, 0)?;

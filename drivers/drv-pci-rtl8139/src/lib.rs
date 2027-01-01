@@ -21,7 +21,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -42,7 +42,7 @@ pub struct PciRtl8139Controller {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<Rtl8139Telemetry>,
-    state: IrqSpinLock<Rtl8139HwState>,
+    state: IrqRwLock<Rtl8139HwState>,
 }
 
 impl PciRtl8139Controller {
@@ -70,7 +70,7 @@ impl PciRtl8139Controller {
             },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(Rtl8139HwState {
+            state: IrqRwLock::new(Rtl8139HwState {
                 bar1,
                 _dma_pages: Vec::new(),
                 dma_ios: None,
@@ -179,7 +179,7 @@ impl PciRtl8139Controller {
             bdf: dev.bdf,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(Rtl8139HwState {
+            state: IrqRwLock::new(Rtl8139HwState {
                 bar1,
                 _dma_pages: dma_pages,
                 dma_ios: Some(dma_ios),
@@ -220,15 +220,15 @@ impl PciRtl8139Controller {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn reset_poll_iterations(&self) -> u32 {
-        self.state.lock().rst_poll_iters
+        self.state.read().rst_poll_iters
     }
     #[inline]
     pub fn active_tx_slot(&self) -> usize {
-        self.state.lock().tx_slot
+        self.state.read().tx_slot
     }
     #[inline]
     pub fn mac_address(&self) -> [u8; 6] {
@@ -249,12 +249,12 @@ impl PciRtl8139Controller {
 
     /// Reads back a 32-bit BAR1 MMIO register (`RBSTART`, `RCR`, `TSAD0..3`, `TSD0..3`).
     pub fn read_bar1_reg_u32(&self, offset: usize) -> Result<u32, KernReturn> {
-        self.state.lock().bar1.read_u32(offset)
+        self.state.read().bar1.read_u32(offset)
     }
 
     /// Reads back an 8-bit BAR1 MMIO register (`CMD`, `CONFIG1`).
     pub fn read_bar1_reg_u8(&self, offset: usize) -> Result<u8, KernReturn> {
-        self.state.lock().bar1.read_u8(offset)
+        self.state.read().bar1.read_u8(offset)
     }
 
     /// Reads back `TSAD0 + slot * 4` (`0x20..0x2C`) for classic TX slot `0..4`.
@@ -262,7 +262,7 @@ impl PciRtl8139Controller {
         if slot >= RTL8139_TX_SLOT_COUNT {
             return Err(KernReturn::InvalidArgument);
         }
-        self.state.lock().bar1.read_u32(RTL_REG_TSAD0 + slot * 4)
+        self.state.read().bar1.read_u32(RTL_REG_TSAD0 + slot * 4)
     }
 
     /// Reads back `TSD0 + slot * 4` (`0x10..0x1C`) for classic TX slot `0..4`.
@@ -270,7 +270,7 @@ impl PciRtl8139Controller {
         if slot >= RTL8139_TX_SLOT_COUNT {
             return Err(KernReturn::InvalidArgument);
         }
-        self.state.lock().bar1.read_u32(RTL_REG_TSD0 + slot * 4)
+        self.state.read().bar1.read_u32(RTL_REG_TSD0 + slot * 4)
     }
 
     /// Reads back the shadow `16B` `Rtl8139CpTxDescWire` descriptor staged for TX `slot` (`0..4`).
@@ -278,7 +278,7 @@ impl PciRtl8139Controller {
         if slot >= RTL8139_TX_SLOT_COUNT {
             return Err(KernReturn::InvalidArgument);
         }
-        Ok(self.state.lock().cp_tx_ring[slot])
+        Ok(self.state.read().cp_tx_ring[slot])
     }
 
     /// Copies bytes out of TX DMA slot `slot` (`0..4`, `<= 2048` bytes) for packet verification.
@@ -288,7 +288,7 @@ impl PciRtl8139Controller {
         }
         let page_idx = RTL8139_DMA_TX_BUF_PAGE0_IDX + (slot / 2);
         let page_off = (slot % 2) * RTL8139_TX_SLOT_STRIDE_BYTES;
-        self.state.lock().read_dma_page(page_idx, page_off, dst)
+        self.state.read().read_dma_page(page_idx, page_off, dst)
     }
 
     fn audit_vtd_clean(&self, st: &mut Rtl8139HwState) -> Result<(), KernReturn> {
@@ -312,7 +312,7 @@ impl PciRtl8139Controller {
         }
         let padded_len = frame_len.max(RTL8139_ETH_MIN_WIRE_BYTES);
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot = st.tx_slot;
         let page_idx = RTL8139_DMA_TX_BUF_PAGE0_IDX + (slot / 2);
         let page_off = (slot % 2) * RTL8139_TX_SLOT_STRIDE_BYTES;

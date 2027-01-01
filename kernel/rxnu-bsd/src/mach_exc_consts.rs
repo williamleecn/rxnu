@@ -23,6 +23,7 @@ pub const PT_THUPDATE: i32 = 13;
 pub const PT_ATTACHEXC: i32 = 14;
 pub const PT_FORCEQUOTA: i32 = 30;
 pub const PT_DENY_ATTACH: i32 = 31;
+pub const PT_FIRSTMACH: i32 = 32;
 
 /// Darwin `xnu/bsd/sys/proc.h` `p_flag` bits exposed via `kinfo_proc.kp_proc.p_flag` & `proc_bsdinfo`.
 pub const P_TRACED: u32 = 0x0000_0800;

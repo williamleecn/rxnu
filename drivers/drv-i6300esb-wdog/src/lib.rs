@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -95,7 +95,7 @@ pub struct I6300EsbWatchdogController {
     config_reg: u16,
     armed_atomic: AtomicBool,
     telemetry_seqlock: SeqLock<I6300EsbWdogTelemetry>,
-    state: IrqSpinLock<I6300EsbWdogHwState>,
+    state: IrqRwLock<I6300EsbWdogHwState>,
 }
 
 impl I6300EsbWatchdogController {
@@ -124,7 +124,7 @@ impl I6300EsbWatchdogController {
     /// countdown stage, updates the VT-d Domain `20` heartbeat page and `SeqLock`, and returns `preload`.
     pub fn set_timeout_secs(&self, secs: u32) -> Result<u32, KernReturn> {
         let preload = seconds_to_esb_preload(secs).ok_or(KernReturn::InvalidArgument)?;
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         {
             let mmio = st.bar0_mmio.try_access().ok_or(KernReturn::Failure)?;
             program_esb_preload_and_reload(&mmio, preload)?;
@@ -144,7 +144,7 @@ impl I6300EsbWatchdogController {
     /// audits Intel VT-d `FSTS_REG`, updates the VT-d Domain `20` heartbeat page and `SeqLock`,
     /// and returns `Ok(fsts)`.
     pub fn ping_keepalive(&self) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         {
             let mmio = st.bar0_mmio.try_access().ok_or(KernReturn::Failure)?;
             reload_esb_bar0(&mmio)?;
@@ -161,7 +161,7 @@ impl I6300EsbWatchdogController {
     /// Updates supervisor armed state (`armed`) and refreshes the BAR0 countdown reload stage
     /// without setting PCI config `0x68` `ESB_WDT_ENABLE` (preventing unintended VM hard-resets).
     pub fn set_armed(&self, armed: bool) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         {
             let mmio = st.bar0_mmio.try_access().ok_or(KernReturn::Failure)?;
             reload_esb_bar0(&mmio)?;
@@ -178,7 +178,7 @@ impl I6300EsbWatchdogController {
 
     /// Reads back `(ESB_TIMER1_REG, ESB_TIMER2_REG)` 20-bit preload latches from BAR0 MMIO.
     pub fn read_timer_preloads(&self) -> Result<(u32, u32), KernReturn> {
-        let st = self.state.lock();
+        let st = self.state.read();
         let mmio = st.bar0_mmio.try_access().ok_or(KernReturn::Failure)?;
         let t1 = kfail(mmio.read_u32(ESB_TIMER1_REG))? & ESB_TIMER_PRELOAD_MASK;
         let t2 = kfail(mmio.read_u32(ESB_TIMER2_REG))? & ESB_TIMER_PRELOAD_MASK;
@@ -187,7 +187,7 @@ impl I6300EsbWatchdogController {
 
     /// Reads `ESB_GINTSR_REG (0x08)` from BAR0 MMIO.
     pub fn read_gintsr(&self) -> Result<u32, KernReturn> {
-        let st = self.state.lock();
+        let st = self.state.read();
         let mmio = st.bar0_mmio.try_access().ok_or(KernReturn::Failure)?;
         kfail(mmio.read_u32(ESB_GINTSR_REG))
     }
@@ -357,7 +357,7 @@ impl Driver<PciBus> for I6300EsbWatchdogDriver {
             config_reg,
             armed_atomic: AtomicBool::new(snap_init.armed != 0),
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(hw_state),
+            state: IrqRwLock::new(hw_state),
         });
         {
             let mut guard = self.bound_wdog.write();

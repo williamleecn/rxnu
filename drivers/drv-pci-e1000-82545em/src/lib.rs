@@ -31,7 +31,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -50,7 +50,7 @@ pub struct PciE100082545emController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<Em82545Telemetry>,
-    state: IrqSpinLock<Em82545HwState>,
+    state: IrqRwLock<Em82545HwState>,
 }
 
 pub type Em82545Controller = PciE100082545emController;
@@ -78,7 +78,7 @@ impl PciE100082545emController {
         Ok(Arc::new(Self {
             pci_dev: None, vtd: None, bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: EM82545_BAR0_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -147,7 +147,7 @@ impl PciE100082545emController {
         let snap = hw.snap;
         Ok(Arc::new(Self {
             pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf, bar_index,
-            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -201,8 +201,8 @@ impl PciE100082545emController {
     #[inline] pub fn rx_packets(&self) -> u64 { self.telemetry_seqlock.read().rx_packets }
     #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
     #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
-    #[inline] pub fn page_bus_addrs(&self) -> [u64; EM82545_DMA_PAGES] { self.state.lock().page_bus_addrs }
+    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
+    #[inline] pub fn page_bus_addrs(&self) -> [u64; EM82545_DMA_PAGES] { self.state.read().page_bus_addrs }
     #[inline] pub fn telemetry_snapshot(&self) -> Em82545Telemetry { self.telemetry_seqlock.read() }
     #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
 
@@ -217,25 +217,25 @@ impl PciE100082545emController {
         kfail(self.pci_dev.as_ref().ok_or(KernReturn::NotSupported)?.read_cfg_u32(offset))
     }
 
-    pub fn read_csr_u32(&self, off: usize) -> Result<u32, KernReturn> { self.state.lock().mmio_read_u32(off) }
+    pub fn read_csr_u32(&self, off: usize) -> Result<u32, KernReturn> { self.state.write().mmio_read_u32(off) }
 
     pub fn read_tx_desc_dma(&self, slot: usize) -> Result<E1000TxDescWire, KernReturn> {
         if slot >= EM82545_RING_SLOTS { return Err(KernReturn::InvalidArgument); }
         let mut raw = [0u8; E1000TxDescWire::SIZE];
-        self.state.lock().read_dma_page(EM82545_DMA_TX_RING_PAGE_IDX, slot * E1000TxDescWire::SIZE, &mut raw)?;
+        self.state.read().read_dma_page(EM82545_DMA_TX_RING_PAGE_IDX, slot * E1000TxDescWire::SIZE, &mut raw)?;
         E1000TxDescWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_rx_desc_dma(&self, slot: usize) -> Result<E1000RxDescWire, KernReturn> {
         if slot >= EM82545_RING_SLOTS { return Err(KernReturn::InvalidArgument); }
         let mut raw = [0u8; E1000RxDescWire::SIZE];
-        self.state.lock().read_dma_page(EM82545_DMA_RX_RING_PAGE_IDX, slot * E1000RxDescWire::SIZE, &mut raw)?;
+        self.state.read().read_dma_page(EM82545_DMA_RX_RING_PAGE_IDX, slot * E1000RxDescWire::SIZE, &mut raw)?;
         E1000RxDescWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_last_tx_frame_dma(&self, dst: &mut [u8]) -> Result<usize, KernReturn> {
         if dst.is_empty() { return Ok(0); }
-        let st = self.state.lock();
+        let st = self.state.read();
         let take = dst.len().min(EM82545_FRAME_SLOT_BYTES);
         let buf_off = (st.last_tx_slot % EM82545_BUF_SLOTS_PER_PAGE) * EM82545_FRAME_SLOT_BYTES;
         st.read_dma_page(EM82545_DMA_TX_BUF_PAGE_IDX, buf_off, &mut dst[..take])?;
@@ -253,7 +253,7 @@ impl PciE100082545emController {
 
     /// Transmits a raw IEEE 802.3 Ethernet II frame (`14..=1518` bytes, padded to `60B` wire min).
     pub fn transmit_ethernet_frame(&self, frame: &[u8]) -> Result<usize, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let (_slot, _wire_len) = st.execute_tx_dma_frame(frame)?;
         self.audit_vtd_clean(&mut st)?;
         st.snap.dma_ops_completed = st.snap.dma_ops_completed.saturating_add(1);
@@ -265,7 +265,7 @@ impl PciE100082545emController {
 
     /// Polls the 16-slot Rx Descriptor Ring (`Page 1`, `0x5100_1000`) for a received Ethernet frame.
     pub fn poll_receive_frame(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let pkt = st.poll_rx_ring()?;
         st.snap.dma_ops_completed = st.snap.dma_ops_completed.saturating_add(1);
         st.snap.rx_packets = st.snap.rx_packets.saturating_add(1);
@@ -275,7 +275,7 @@ impl PciE100082545emController {
 
     /// Injects an incoming Ethernet frame into the simulated/RAM-backed `RxDesc` ring for host tests.
     pub fn inject_simulated_rx_frame(&self, frame: &[u8]) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let Em82545HwState { ref mut bar0, ref mut shadow_dma, ref mut passive_ram, ref page_bus_addrs, .. } = *st;
         let shadow = shadow_dma.as_mut().ok_or(KernReturn::NotSupported)?;
         if let Em82545Aperture::Simulated(ref mut sim) = bar0 {
@@ -295,7 +295,7 @@ impl PciE100082545emController {
         match op {
             EM82545_PROBE_OP_IDENTIFY_PHY_EEPROM => {
                 if (frame_len as usize) > EM82545_DMA_PAGE_BYTES { return Err(KernReturn::InvalidArgument); }
-                let mut st = self.state.lock();
+                let mut st = self.state.write();
                 let (mac, bmsr, phy_id1, phy_id2, csum_w63, status_reg) = st.probe_mac_and_phy()?;
                 self.audit_vtd_clean(&mut st)?;
                 if phy_id1 == 0 || phy_id1 == u16::MAX { return Err(KernReturn::Failure); }
@@ -318,7 +318,7 @@ impl PciE100082545emController {
                 let mut frame_buf = [0u8; EM82545_ETH_MAX_FRAME_BYTES];
                 let actual_len = build_em82545_probe_frame(self.mac_address(), frame_len as usize, probe_tag, &mut frame_buf)
                     .ok_or(KernReturn::InvalidArgument)?;
-                let mut st = self.state.lock();
+                let mut st = self.state.write();
                 let (slot, wire_len) = st.execute_tx_dma_frame(&frame_buf[..actual_len])?;
                 self.audit_vtd_clean(&mut st)?;
                 let buf_off = (slot % EM82545_BUF_SLOTS_PER_PAGE) * EM82545_FRAME_SLOT_BYTES;

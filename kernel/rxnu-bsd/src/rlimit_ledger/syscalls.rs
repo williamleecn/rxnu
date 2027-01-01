@@ -322,7 +322,14 @@ pub fn evaluate_sys_memorystatus_control(
                 .lock()
                 .read_user_bytes(buffer_va, SIZEOF_MEMORYSTATUS_PRIORITY_PROPERTIES)
                 .map_err(Errno::from_kern_return)?;
-            let prio = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let raw_prio = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let prio = if raw_prio == -1 {
+                JETSAM_PRIORITY_DEFAULT
+            } else if crate::vm_footprint_jetsam_consts::is_valid_jetsam_priority(raw_prio) {
+                raw_prio
+            } else {
+                return Err(Errno::Einval);
+            };
             let udata = u64::from_le_bytes(raw[8..16].try_into().unwrap());
             let mut g = proc.vfs.rlimit_ledger.shard_for(target_pid).write();
             let st = g.entry(target_pid).or_default();
@@ -339,7 +346,32 @@ pub fn evaluate_sys_memorystatus_control(
             g.entry(target_pid).or_default().jetsam_memlimit_mb = buffer_va as i32;
             Ok(0)
         }
-        8 => {
+        crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES => {
+            let target_pid = if pid <= 0 { proc.pid } else { pid as u32 };
+            if proc.euid.load(Ordering::Acquire) != 0 && target_pid != proc.pid {
+                return Err(Errno::Eperm);
+            }
+            if buffer_va == 0
+                || buffersize
+                    < crate::vm_footprint_jetsam_consts::SIZEOF_MEMORYSTATUS_MEMLIMIT_PROPERTIES
+            {
+                return Err(Errno::Einval);
+            }
+            let raw = proc
+                .task
+                .vm
+                .lock()
+                .read_user_bytes(
+                    buffer_va,
+                    crate::vm_footprint_jetsam_consts::SIZEOF_MEMORYSTATUS_MEMLIMIT_PROPERTIES,
+                )
+                .map_err(Errno::from_kern_return)?;
+            let lim_active = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+            let mut g = proc.vfs.rlimit_ledger.shard_for(target_pid).write();
+            g.entry(target_pid).or_default().jetsam_memlimit_mb = lim_active;
+            Ok(0)
+        }
+        crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES => {
             if buffer_va != 0 && buffersize >= 16 {
                 let target_pid = if pid <= 0 { proc.pid } else { pid as u32 };
                 let lim_mb = proc
@@ -358,6 +390,49 @@ pub fn evaluate_sys_memorystatus_control(
                     .lock()
                     .write_user_bytes(buffer_va, &lim)
                     .map_err(Errno::from_kern_return)?;
+            }
+            Ok(0)
+        }
+        crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_GET_MEMLIMIT_EXCESS => {
+            let target_pid = if pid <= 0 { proc.pid } else { pid as u32 };
+            Ok(proc
+                .vfs
+                .rlimit_ledger
+                .jetsam_memlimit_excess_bytes(target_pid) as i64)
+        }
+        crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_GET_PROCESS_IS_MANAGED
+        | crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_GET_PROCESS_IS_FREEZABLE
+        | crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_GET_AGGRESSIVE_JETSAM_LENIENT_MODE
+        | crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_GET_PROCESS_IS_FROZEN
+        | crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_GET_PROCESS_COALITION_IS_SWAPPABLE => {
+            Ok(0)
+        }
+        crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_INCREASE_JETSAM_TASK_LIMIT => {
+            let target_pid = if pid <= 0 { proc.pid } else { pid as u32 };
+            if proc.euid.load(Ordering::Acquire) != 0 && target_pid != proc.pid {
+                return Err(Errno::Eperm);
+            }
+            let inc_mb = _flags as i32;
+            if inc_mb > 0 {
+                let mut g = proc.vfs.rlimit_ledger.shard_for(target_pid).write();
+                let st = g.entry(target_pid).or_default();
+                let base = if st.jetsam_memlimit_mb <= 0 {
+                    RlimitLedgerSubsystem::default_jetsam_memlimit_mb()
+                } else {
+                    st.jetsam_memlimit_mb
+                };
+                st.jetsam_memlimit_mb = base.saturating_add(inc_mb);
+            }
+            Ok(0)
+        }
+        crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB => {
+            let converted = RlimitLedgerSubsystem::convert_memlimit_mb(_flags as i32)?;
+            Ok(converted as i64)
+        }
+        crate::vm_footprint_jetsam_consts::MEMORYSTATUS_CMD_REARM_MEMLIMIT => {
+            let target_pid = if pid <= 0 { proc.pid } else { pid as u32 };
+            if proc.euid.load(Ordering::Acquire) != 0 && target_pid != proc.pid {
+                return Err(Errno::Eperm);
             }
             Ok(0)
         }

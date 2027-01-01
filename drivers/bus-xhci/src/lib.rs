@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -91,7 +91,7 @@ pub struct XhciController {
     max_slots: u8,
     max_ports: u8,
     enumerated_devices: Vec<EnumeratedUsbDevice>,
-    rings: IrqSpinLock<XhciRingState>,
+    rings: IrqRwLock<XhciRingState>,
 }
 
 impl XhciController {
@@ -123,15 +123,15 @@ impl XhciController {
     }
 
     pub fn bulk_out(&self, slot_id: u8, data: &[u8]) -> Result<usize, KernReturn> {
-        self.rings.lock().bulk_out(slot_id, data)
+        self.rings.write().bulk_out(slot_id, data)
     }
 
     pub fn bulk_in(&self, slot_id: u8, dst: &mut [u8]) -> Result<usize, KernReturn> {
-        self.rings.lock().bulk_in(slot_id, dst)
+        self.rings.write().bulk_in(slot_id, dst)
     }
 
     pub fn reset_bulk_mass_storage(&self, slot_id: u8) -> Result<(), KernReturn> {
-        self.rings.lock().reset_bulk_mass_storage(slot_id)
+        self.rings.write().reset_bulk_mass_storage(slot_id)
     }
 }
 
@@ -372,7 +372,7 @@ impl Driver<PciBus> for XhciDriver {
             max_slots,
             max_ports,
             enumerated_devices,
-            rings: IrqSpinLock::new(rings),
+            rings: IrqRwLock::new(rings),
         });
         *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));
         self.bound_count.store(1, Ordering::Release);

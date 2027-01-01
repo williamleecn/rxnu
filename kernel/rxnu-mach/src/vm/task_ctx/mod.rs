@@ -4,6 +4,7 @@
 //! `MAP_JIT`-aware `mprotect`, `PTE_BORROWED_RO` range updates, and OOL helpers.
 
 use super::*;
+use rxnu_hal::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, fence};
 use rxnu_hal::sync::IrqRwLock;
 

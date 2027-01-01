@@ -25,7 +25,7 @@ use bus_pcie::{
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -42,7 +42,7 @@ pub struct VirtioScsiController {
     max_target: u16,
     max_lun: u32,
     telemetry_seqlock: SeqLock<VirtioScsiTelemetry>,
-    state: IrqSpinLock<VirtioScsiHwState>,
+    state: IrqRwLock<VirtioScsiHwState>,
 }
 
 impl VirtioScsiController {
@@ -98,7 +98,7 @@ impl VirtioScsiController {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if !data_out.is_empty() && max_data_in > 0 && !st.inout_supported {
             return Err(KernReturn::NotSupported);
         }
@@ -163,7 +163,7 @@ impl VirtioScsiController {
         vector: u8,
     ) -> Result<(usize, u8), KernReturn> {
         let (cap_off, bir) = kfail(self.pci_dev.enable_msix_entry(0, apic_id, vector))?;
-        let st = self.state.lock();
+        let st = self.state.write();
         let mmio = st
             .common_bar_mmio
             .try_access()
@@ -383,7 +383,7 @@ impl Driver<PciBus> for VirtioScsiDriver {
             max_target,
             max_lun,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(hw_state),
+            state: IrqRwLock::new(hw_state),
         });
         *self.bound_scsi.write() = Some(Arc::clone(&ctrl));
         self.bound_count.store(1, Ordering::Release);

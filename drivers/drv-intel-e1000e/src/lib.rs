@@ -23,7 +23,7 @@ use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::smp_tlb::{any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -92,7 +92,7 @@ pub struct E1000eController {
     link_speed_mbps: u32,
     tx_packets_atomic: AtomicU64,
     rx_packets_atomic: AtomicU64,
-    state: IrqSpinLock<E1000eHwState>,
+    state: IrqRwLock<E1000eHwState>,
 }
 
 impl E1000eController {
@@ -124,7 +124,7 @@ impl E1000eController {
         if frame.is_empty() || frame.len() > 2048 {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot = st.tx_tail;
         let buf_slot = slot % TX_BUF_SLOTS;
         let page_idx = buf_slot / 2;
@@ -182,7 +182,7 @@ impl E1000eController {
         let mut sent = 0usize;
         let max_batch = TX_BUF_SLOTS.saturating_sub(1).max(1);
         for chunk in frames.chunks(max_batch) {
-            let mut st = self.state.lock();
+            let mut st = self.state.write();
             let mut last_d_off: Option<usize> = None;
             let mut queued = 0usize;
             for frame in chunk {
@@ -234,7 +234,7 @@ impl E1000eController {
     }
 
     pub fn poll_receive_frame(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.try_lock()?;
+        let mut st = self.state.try_write()?;
         let slot = st.rx_cur;
         let d_off = slot * 16;
         let status = st.rx_ring_io.read_u8(d_off + 12).ok()?;
@@ -265,7 +265,7 @@ impl E1000eController {
         if max_frames == 0 {
             return out_frames;
         }
-        let Some(mut st) = self.state.try_lock() else {
+        let Some(mut st) = self.state.try_write() else {
             return out_frames;
         };
         let mut last_slot: Option<usize> = None;

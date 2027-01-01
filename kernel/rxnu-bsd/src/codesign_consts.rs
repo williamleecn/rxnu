@@ -69,19 +69,67 @@ pub const CS_OPS_DER_ENTITLEMENTS_BLOB: u32 = 16;
 pub const CS_OPS_VALIDATION_CATEGORY: u32 = 17;
 pub const CS_OPS_CDHASH_WITH_INFO: u32 = 18;
 
-// `csops` status flags (`xnu/bsd/sys/codesign.h`)
+pub const CS_MAX_TEAMID_LEN: usize = 64;
+
+// `csops` status flags (`xnu/osfmk/kern/cs_blobs.h` — Darwin 25 / `xnu-12377.121.6`)
 pub const CS_VALID: u32 = 0x0000_0001;
 pub const CS_ADHOC: u32 = 0x0000_0002;
 pub const CS_GET_TASK_ALLOW: u32 = 0x0000_0004;
+pub const CS_INSTALLER: u32 = 0x0000_0008;
+pub const CS_FORCED_LV: u32 = 0x0000_0010;
+pub const CS_INVALID_ALLOWED: u32 = 0x0000_0020;
 pub const CS_HARD: u32 = 0x0000_0100;
 pub const CS_KILL: u32 = 0x0000_0200;
+pub const CS_CHECK_EXPIRATION: u32 = 0x0000_0400;
 pub const CS_RESTRICT: u32 = 0x0000_0800;
 pub const CS_ENFORCEMENT: u32 = 0x0000_1000;
 pub const CS_REQUIRE_LV: u32 = 0x0000_2000;
+pub const CS_ENTITLEMENTS_VALIDATED: u32 = 0x0000_4000;
+pub const CS_NVRAM_UNRESTRICTED: u32 = 0x0000_8000;
 pub const CS_RUNTIME: u32 = 0x0001_0000;
 pub const CS_LINKER_SIGNED: u32 = 0x0002_0000;
+pub const CS_ALLOWED_MACHO: u32 = CS_ADHOC
+    | CS_HARD
+    | CS_KILL
+    | CS_CHECK_EXPIRATION
+    | CS_RESTRICT
+    | CS_ENFORCEMENT
+    | CS_REQUIRE_LV
+    | CS_RUNTIME
+    | CS_LINKER_SIGNED;
+pub const CS_EXEC_SET_HARD: u32 = 0x0010_0000;
+pub const CS_EXEC_SET_KILL: u32 = 0x0020_0000;
+pub const CS_EXEC_SET_ENFORCEMENT: u32 = 0x0040_0000;
+pub const CS_EXEC_INHERIT_SIP: u32 = 0x0080_0000;
+pub const CS_KILLED: u32 = 0x0100_0000;
+pub const CS_NO_UNTRUSTED_HELPERS: u32 = 0x0200_0000;
+pub const CS_DYLD_PLATFORM: u32 = CS_NO_UNTRUSTED_HELPERS;
 pub const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
+pub const CS_PLATFORM_PATH: u32 = 0x0800_0000;
+pub const CS_DEBUGGED: u32 = 0x1000_0000;
 pub const CS_SIGNED: u32 = 0x2000_0000;
+pub const CS_DEV_CODE: u32 = 0x4000_0000;
+pub const CS_DATAVAULT_CONTROLLER: u32 = 0x8000_0000;
+pub const CS_ENTITLEMENT_FLAGS: u32 =
+    CS_GET_TASK_ALLOW | CS_INSTALLER | CS_DATAVAULT_CONTROLLER | CS_NVRAM_UNRESTRICTED;
+
+// Executable segment flags (`xnu/osfmk/kern/cs_blobs.h`)
+pub const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
+pub const CS_EXECSEG_ALLOW_UNSIGNED: u64 = 0x10;
+pub const CS_EXECSEG_DEBUGGER: u64 = 0x20;
+pub const CS_EXECSEG_JIT: u64 = 0x40;
+pub const CS_EXECSEG_SKIP_LV: u64 = 0x80;
+pub const CS_EXECSEG_CAN_LOAD_CDHASH: u64 = 0x100;
+pub const CS_EXECSEG_CAN_EXEC_CDHASH: u64 = 0x200;
+
+// Signer type constants (`xnu/osfmk/kern/cs_blobs.h`)
+pub const CS_SIGNER_TYPE_UNKNOWN: u32 = 0;
+pub const CS_SIGNER_TYPE_LEGACYVPN: u32 = 5;
+pub const CS_SIGNER_TYPE_MAC_APP_STORE: u32 = 6;
+pub const CS_SUPPL_SIGNER_TYPE_UNKNOWN: u32 = 0;
+pub const CS_SUPPL_SIGNER_TYPE_TRUSTCACHE: u32 = 7;
+pub const CS_SUPPL_SIGNER_TYPE_LOCAL: u32 = 8;
+pub const CS_SIGNER_TYPE_OOPJIT: u32 = 9;
 
 // Darwin 25 `CS_OPS_VALIDATION_CATEGORY` (`17`) values (`xnu/bsd/sys/codesign.h`)
 pub const CS_VALIDATION_CATEGORY_INVALID: u32 = 0;

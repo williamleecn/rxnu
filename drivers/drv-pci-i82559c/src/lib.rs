@@ -30,7 +30,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -48,7 +48,7 @@ pub struct PciI82559cController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<I82559cTelemetry>,
-    state: IrqSpinLock<I82559cHwState>,
+    state: IrqRwLock<I82559cHwState>,
 }
 
 pub type I82559cPciController = PciI82559cController;
@@ -77,7 +77,7 @@ impl PciI82559cController {
         Ok(Arc::new(Self {
             pci_dev: None, vtd: None, bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: I82559C_BAR0_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -138,7 +138,7 @@ impl PciI82559cController {
         let snap = hw.snap;
         Ok(Arc::new(Self {
             pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf, bar_index,
-            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -190,8 +190,8 @@ impl PciI82559cController {
     #[inline] pub fn tx_bytes(&self) -> u64 { self.telemetry_seqlock.read().tx_bytes }
     #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
     #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
-    #[inline] pub fn page_bus_addrs(&self) -> [u64; I82559C_DMA_PAGES] { self.state.lock().page_bus_addrs }
+    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
+    #[inline] pub fn page_bus_addrs(&self) -> [u64; I82559C_DMA_PAGES] { self.state.read().page_bus_addrs }
     #[inline] pub fn telemetry_snapshot(&self) -> I82559cTelemetry { self.telemetry_seqlock.read() }
     #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
 
@@ -206,43 +206,43 @@ impl PciI82559cController {
         (t.pci_bus, t.mac_addr, t.link_speed_mbps, t.bar0_len_bytes, t.iova_base)
     }
 
-    pub fn read_csr_u8(&self, off: usize) -> Result<u8, KernReturn> { self.state.lock().bar0.read_u8(off) }
-    pub fn read_csr_u16(&self, off: usize) -> Result<u16, KernReturn> { self.state.lock().bar0.read_u16(off) }
-    pub fn read_csr_u32(&self, off: usize) -> Result<u32, KernReturn> { self.state.lock().bar0.read_u32(off) }
+    pub fn read_csr_u8(&self, off: usize) -> Result<u8, KernReturn> { self.state.read().bar0.read_u8(off) }
+    pub fn read_csr_u16(&self, off: usize) -> Result<u16, KernReturn> { self.state.read().bar0.read_u16(off) }
+    pub fn read_csr_u32(&self, off: usize) -> Result<u32, KernReturn> { self.state.read().bar0.read_u32(off) }
 
     pub fn read_selftest_dma(&self) -> Result<SelfTestWire, KernReturn> {
         let mut raw = [0u8; SelfTestWire::SIZE];
-        self.state.lock().read_dma_page(I82559C_DMA_SELFTEST_PAGE_IDX, SELFTEST_BLOCK_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(I82559C_DMA_SELFTEST_PAGE_IDX, SELFTEST_BLOCK_OFFSET, &mut raw)?;
         SelfTestWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_ia_setup_cb_dma(&self) -> Result<CmdIASetupWire, KernReturn> {
         let mut raw = [0u8; CmdIASetupWire::SIZE];
-        self.state.lock().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_IA_SETUP_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_IA_SETUP_OFFSET, &mut raw)?;
         CmdIASetupWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_configure_cb_dma(&self) -> Result<CmdConfigureWire, KernReturn> {
         let mut raw = [0u8; CmdConfigureWire::SIZE];
-        self.state.lock().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_CONFIGURE_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_CONFIGURE_OFFSET, &mut raw)?;
         CmdConfigureWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_dump_cb_dma(&self) -> Result<CmdDumpWire, KernReturn> {
         let mut raw = [0u8; CmdDumpWire::SIZE];
-        self.state.lock().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_DUMP_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_DUMP_OFFSET, &mut raw)?;
         CmdDumpWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_tx_cb_dma(&self) -> Result<TxCbWire, KernReturn> {
         let mut raw = [0u8; TxCbWire::SIZE];
-        self.state.lock().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_TXCB_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(I82559C_DMA_CBL_PAGE_IDX, CBL_TXCB_OFFSET, &mut raw)?;
         TxCbWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_rxfd_dma(&self) -> Result<RxFdWire, KernReturn> {
         let mut raw = [0u8; RxFdWire::SIZE];
-        self.state.lock().read_dma_page(I82559C_DMA_RFA_TX_PAGE_IDX, RFA_RXFD_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(I82559C_DMA_RFA_TX_PAGE_IDX, RFA_RXFD_OFFSET, &mut raw)?;
         RxFdWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
@@ -250,13 +250,13 @@ impl PciI82559cController {
         if (byte_offset & 3) != 0 || byte_offset + 4 > I82559C_DUMP_BUFFER_BYTES {
             return Err(KernReturn::InvalidArgument);
         }
-        self.state.lock().read_dma_u32(I82559C_DMA_DUMP_PAGE_IDX, byte_offset)
+        self.state.read().read_dma_u32(I82559C_DMA_DUMP_PAGE_IDX, byte_offset)
     }
 
     pub fn read_tx_payload_dma(&self, dst: &mut [u8]) -> Result<usize, KernReturn> {
         if dst.is_empty() { return Ok(0); }
         let take = dst.len().min(TX_PAYLOAD_BUF_MAX_BYTES);
-        self.state.lock().read_dma_page(I82559C_DMA_RFA_TX_PAGE_IDX, TX_PAYLOAD_BUF_OFFSET, &mut dst[..take])?;
+        self.state.read().read_dma_page(I82559C_DMA_RFA_TX_PAGE_IDX, TX_PAYLOAD_BUF_OFFSET, &mut dst[..take])?;
         Ok(take)
     }
 
@@ -271,7 +271,7 @@ impl PciI82559cController {
 
     /// Transmits a raw IEEE 802.3 Ethernet II frame (`14..=1518` bytes, padded to `60B` wire min).
     pub fn transmit_ethernet_frame(&self, frame_bytes: &[u8]) -> Result<usize, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let _wire_len = st.execute_tx_simplified(frame_bytes)?;
         self.audit_vtd_clean(&mut st)?;
         st.snap.cu_cmds_completed = st.snap.cu_cmds_completed.saturating_add(1);
@@ -286,7 +286,7 @@ impl PciI82559cController {
         match op {
             I82559C_PROBE_OP_SELFTEST_CU => {
                 if (payload_len as usize) > I82559C_DMA_PAGE_BYTES { return Err(KernReturn::InvalidArgument); }
-                let mut st = self.state.lock();
+                let mut st = self.state.write();
                 st.write_dma_page(I82559C_DMA_SELFTEST_PAGE_IDX, SELFTEST_COOKIE_SCRATCH_OFFSET, &probe_cookie.to_le_bytes())?;
                 let mac = st.snap.mac_addr;
                 let (selftest, cu_added) = st.execute_selftest_and_cu_setup(mac)?;
@@ -308,7 +308,7 @@ impl PciI82559cController {
                 let mut frame_buf = [0u8; I82559C_ETH_MAX_FRAME_BYTES];
                 let frame_len = build_i82559c_probe_frame(self.mac_addr(), payload_len as usize, probe_cookie, &mut frame_buf)
                     .ok_or(KernReturn::InvalidArgument)?;
-                let mut st = self.state.lock();
+                let mut st = self.state.write();
                 let wire_len = st.execute_tx_simplified(&frame_buf[..frame_len])?;
                 self.audit_vtd_clean(&mut st)?;
                 let mut readback = [0u8; I82559C_PROBE_COOKIE_OFFSET + 8];

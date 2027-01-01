@@ -26,7 +26,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -42,7 +42,7 @@ pub struct PciEduController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<EduTelemetry>,
-    state: IrqSpinLock<EduHwState>,
+    state: IrqRwLock<EduHwState>,
 }
 
 impl PciEduController {
@@ -55,7 +55,7 @@ impl PciEduController {
             bdf: PciBdf { bus: 0, device: 0, function: 0 },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(EduHwState {
+            state: IrqRwLock::new(EduHwState {
                 bar0,
                 _dma_page: None,
                 dma_io: None,
@@ -118,7 +118,7 @@ impl PciEduController {
             bdf: dev.bdf,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(EduHwState {
+            state: IrqRwLock::new(EduHwState {
                 bar0,
                 _dma_page: Some(dma_page),
                 dma_io: Some(dma_io),
@@ -155,7 +155,7 @@ impl PciEduController {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn hw_ident(&self) -> u32 {
@@ -179,7 +179,7 @@ impl PciEduController {
 
     /// Writes `probe` to BAR0 `EDU_REG_LIVENESS (0x04)` and returns the inverted `u32` readback.
     pub fn check_liveness(&self, probe: u32) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.bar0.write_u32(EDU_REG_LIVENESS, probe)?;
         st.bar0.read_u32(EDU_REG_LIVENESS)
     }
@@ -191,7 +191,7 @@ impl PciEduController {
             return Err(KernReturn::InvalidArgument);
         }
         let use_hw_delay = self.vtd.is_some();
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.bar0.write_u32(EDU_REG_FACTORIAL, n)?;
         let mut ready = false;
         for _ in 0..EDU_FACTORIAL_POLL_LIMIT {
@@ -221,7 +221,7 @@ impl PciEduController {
             return Ok(0);
         }
         let use_hw_delay = self.vtd.is_some();
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if let Some(ref dma_io) = st.dma_io {
             write_iomem_bytes(dma_io, 0, src)?;
         } else if let BarAperture::Simulated(ref mut sim) = st.bar0 {
@@ -253,7 +253,7 @@ impl PciEduController {
             return Ok(0);
         }
         let use_hw_delay = self.vtd.is_some();
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let bus_addr = st.dma_bus_addr;
         program_and_poll_dma(
             &mut st.bar0,
@@ -276,15 +276,15 @@ impl PciEduController {
     }
 
     pub fn read_intr_status(&self) -> Result<u32, KernReturn> {
-        self.state.lock().bar0.read_u32(EDU_REG_INTR_STATUS)
+        self.state.write().bar0.read_u32(EDU_REG_INTR_STATUS)
     }
 
     pub fn raise_intr(&self, mask: u32) -> Result<(), KernReturn> {
-        self.state.lock().bar0.write_u32(EDU_REG_INTR_RAISE, mask)
+        self.state.write().bar0.write_u32(EDU_REG_INTR_RAISE, mask)
     }
 
     pub fn ack_intr(&self, mask: u32) -> Result<(), KernReturn> {
-        self.state.lock().bar0.write_u32(EDU_REG_INTR_ACK, mask)
+        self.state.write().bar0.write_u32(EDU_REG_INTR_ACK, mask)
     }
 
     #[inline]

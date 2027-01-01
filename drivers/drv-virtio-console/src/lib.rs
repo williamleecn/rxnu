@@ -28,7 +28,7 @@ use bus_pcie::{
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -43,7 +43,7 @@ pub struct VirtioConsoleController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<VirtioConsoleTelemetry>,
-    state: IrqSpinLock<VirtioConsoleHwState>,
+    state: IrqRwLock<VirtioConsoleHwState>,
 }
 
 impl VirtioConsoleController {
@@ -89,7 +89,7 @@ impl VirtioConsoleController {
         vector: u8,
     ) -> Result<(usize, u8), KernReturn> {
         let (cap_off, bir) = kfail(self.pci_dev.enable_msix_entry(0, apic_id, vector))?;
-        let st = self.state.lock();
+        let st = self.state.write();
         let mmio = st.common_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
         let c_off = self.common_cfg_off;
         let active_qs: &[u16] = if st.ctrl_queues_active {
@@ -109,7 +109,7 @@ impl VirtioConsoleController {
 
     /// Writes an immediate byte to `virtio_console_config.emerg_wr` (`CFG_EMERG_WR_OFFSET = 8`) when supported.
     pub fn emergency_write_byte(&self, byte: u8) -> Result<(), KernReturn> {
-        let st = self.state.lock();
+        let st = self.state.read();
         if !st.emerg_write_supported || st.dev_cfg_len < CFG_EMERG_WR_OFFSET + 4 {
             return Err(KernReturn::NotSupported);
         }
@@ -127,7 +127,7 @@ impl VirtioConsoleController {
         if data.is_empty() {
             return Ok(0);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.drain_ctrl_rx() > 0 {
             self.telemetry_seqlock.write(st.snap);
         }
@@ -204,15 +204,15 @@ impl VirtioConsoleController {
         if payload.is_empty() { None } else { Some(payload) }
     }
 
-    /// Non-blocking poll of `VQ_CTRL_RX` (`2`) and Port 0 `receiveq0` (`VQ_PORT0_RX = 0`) using `try_lock`.
+    /// Non-blocking poll of `VQ_CTRL_RX` (`2`) and Port 0 `receiveq0` (`VQ_PORT0_RX = 0`) using `try_write`.
     pub fn try_poll_read_port0(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.try_lock()?;
+        let mut st = self.state.try_write()?;
         self.poll_read_port0_locked(&mut st)
     }
 
     /// Polls `VQ_CTRL_RX` (`2`) and Port 0 `receiveq0` (`VQ_PORT0_RX = 0`), reposting any consumed RX slot.
     pub fn poll_read_port0(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         self.poll_read_port0_locked(&mut st)
     }
 

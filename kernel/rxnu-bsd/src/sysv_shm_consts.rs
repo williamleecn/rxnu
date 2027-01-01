@@ -18,6 +18,8 @@ pub const IPC_SET: i32 = 1;
 pub const IPC_STAT: i32 = 2;
 
 /// `shmat` (`#262`) attachment flags & alignment (`bsd/sys/shm.h`).
+pub const SHM_R: u16 = IPC_R; // 0o00400
+pub const SHM_W: u16 = IPC_W; // 0o00200
 pub const SHM_RDONLY: i32 = 0o10000; // 0x1000
 pub const SHM_RND: i32 = 0o20000; // 0x2000
 pub const SHMLBA: u64 = 4096;

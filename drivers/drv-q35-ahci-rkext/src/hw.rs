@@ -8,7 +8,7 @@ use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::smp_tlb::{
     any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
 };
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_mach::KernReturn;
 
 pub(crate) struct AhciDmaRing {
@@ -28,8 +28,8 @@ pub(crate) struct AhciHwState {
     pub(crate) vs: u32,
     pub(crate) dma_iova: u64,
     pub(crate) data_page_iovas: Vec<u64>,
-    pub(crate) dma_ring: IrqSpinLock<AhciDmaRing>,
-    pub(crate) shared_telemetry_page: IrqSpinLock<DmaCoherent<[u64; 8]>>,
+    pub(crate) dma_ring: IrqRwLock<AhciDmaRing>,
+    pub(crate) shared_telemetry_page: IrqRwLock<DmaCoherent<[u64; 8]>>,
     pub(crate) shared_telemetry_phys: u64,
     pub(crate) sync_calls: AtomicU64,
     pub(crate) closed_sessions: AtomicU32,
@@ -38,7 +38,7 @@ pub(crate) struct AhciHwState {
 impl AhciHwState {
     pub(crate) fn sync_telemetry_page(&self) {
         let count = self.sync_calls.load(Ordering::Acquire);
-        self.shared_telemetry_page.lock().write([
+        self.shared_telemetry_page.write().write([
             AHCI_SHARED_MEM_MAGIC,
             self.vs as u64,
             self.cap as u64,
@@ -139,7 +139,7 @@ impl AhciHwState {
             return Err(KernReturn::IoBadArgument);
         }
         let abar_io = self.abar.try_access().ok_or(KernReturn::IoNoDevice)?;
-        let mut ring = self.dma_ring.lock();
+        let mut ring = self.dma_ring.write();
         self.ensure_port_rebased(&abar_io, &mut ring, port)?;
 
         let pbase = 0x100 + port * 0x80;

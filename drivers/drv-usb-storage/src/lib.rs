@@ -18,7 +18,7 @@ use bus_xhci::XhciController;
 use consts::*;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rio_kit::ServiceInstance;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
@@ -110,7 +110,7 @@ pub struct UsbMassStorageDevice<T: UsbBulkTransport> {
     total_sectors: u64,
     block_size: u32,
     next_tag: AtomicU32,
-    bot_lock: IrqSpinLock<()>,
+    bot_lock: IrqRwLock<()>,
     has_last_sense: AtomicBool,
     last_sense: IrqRwLock<Option<ScsiSenseInfo>>,
     io_reads: AtomicU64,
@@ -147,7 +147,7 @@ impl<T: UsbBulkTransport> UsbMassStorageDevice<T> {
             total_sectors: 0,
             block_size: SECTOR_SIZE as u32,
             next_tag: AtomicU32::new(0x5258_0001),
-            bot_lock: IrqSpinLock::new(()),
+            bot_lock: IrqRwLock::new(()),
             has_last_sense: AtomicBool::new(false),
             last_sense: IrqRwLock::new(None),
             io_reads: AtomicU64::new(0),
@@ -314,7 +314,7 @@ impl<T: UsbBulkTransport> UsbMassStorageDevice<T> {
     }
 
     fn exec_bot_no_data(&self, cdb: &[u8]) -> Result<(), StorageError> {
-        let _guard = self.bot_lock.lock();
+        let _guard = self.bot_lock.write();
         let tag = self.alloc_tag();
         let cbw = encode_bot_cbw(tag, 0, CBW_FLAG_DATA_OUT, self.lun, cdb)?;
         self.transport
@@ -325,7 +325,7 @@ impl<T: UsbBulkTransport> UsbMassStorageDevice<T> {
     }
 
     fn exec_bot_data_in(&self, cdb: &[u8], dst: &mut [u8]) -> Result<usize, StorageError> {
-        let _guard = self.bot_lock.lock();
+        let _guard = self.bot_lock.write();
         let tag = self.alloc_tag();
         let cbw = encode_bot_cbw(tag, dst.len() as u32, CBW_FLAG_DATA_IN, self.lun, cdb)?;
         self.transport
@@ -341,7 +341,7 @@ impl<T: UsbBulkTransport> UsbMassStorageDevice<T> {
     }
 
     fn exec_bot_data_out(&self, cdb: &[u8], src: &[u8]) -> Result<(), StorageError> {
-        let _guard = self.bot_lock.lock();
+        let _guard = self.bot_lock.write();
         let tag = self.alloc_tag();
         let cbw = encode_bot_cbw(tag, src.len() as u32, CBW_FLAG_DATA_OUT, self.lun, cdb)?;
         self.transport

@@ -19,7 +19,7 @@ use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::csprng::mix_external_hw_entropy;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -72,7 +72,7 @@ pub struct VirtioRngDevice {
     requests_completed: AtomicU64,
     entropy_bytes_harvested: AtomicU64,
     csprng_reseeds: AtomicU64,
-    hw: IrqSpinLock<VirtioRngHw>,
+    hw: IrqRwLock<VirtioRngHw>,
 }
 
 impl VirtioRngDevice {
@@ -116,12 +116,12 @@ impl VirtioRngDevice {
         if dst.is_empty() {
             return Some(Ok(0));
         }
-        let mut hw = self.hw.try_lock()?;
+        let mut hw = self.hw.try_write()?;
         Some(self.request_single_chunk_locked(&mut hw, dst))
     }
 
     fn request_single_chunk(&self, dst: &mut [u8]) -> Result<usize, KernReturn> {
-        let mut hw = self.hw.lock();
+        let mut hw = self.hw.write();
         self.request_single_chunk_locked(&mut hw, dst)
     }
 
@@ -396,7 +396,7 @@ impl Driver<PciBus> for VirtioRngDriver {
             requests_completed: AtomicU64::new(0),
             entropy_bytes_harvested: AtomicU64::new(0),
             csprng_reseeds: AtomicU64::new(0),
-            hw: IrqSpinLock::new(VirtioRngHw {
+            hw: IrqRwLock::new(VirtioRngHw {
                 notify_bar_mmio,
                 notify_off_bytes: notify_bytes,
                 _ring_dma: ring_dma,

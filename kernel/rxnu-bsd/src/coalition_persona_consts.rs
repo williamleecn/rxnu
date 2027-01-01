@@ -41,7 +41,9 @@ pub const PERSONA_DEFAULT: i32 = 5;
 pub const PERSONA_SYSTEM_PROXY: i32 = 6;
 pub const PERSONA_SYS_EXT: i32 = 7;
 pub const PERSONA_ENTERPRISE: i32 = 8;
+pub const PERSONA_TYPE_MAX: i32 = PERSONA_ENTERPRISE;
 
+pub const PERSONA_ID_NONE: u32 = u32::MAX;
 pub const PERSONA_SYSTEM_ID: u32 = 1000;
 pub const PERSONA_INFO_V1: u32 = 1;
 pub const PERSONA_INFO_V2: u32 = 2;
@@ -57,6 +59,8 @@ pub const PERSONA_OP_PIDINFO: u32 = 6;
 pub const PERSONA_OP_FIND: u32 = 7;
 pub const PERSONA_OP_GETPATH: u32 = 8;
 pub const PERSONA_OP_FIND_BY_TYPE: u32 = 9;
+
+pub const PERSONA_MGMT_ENTITLEMENT: &str = "com.apple.private.persona-mgmt";
 
 /// Number of 64B cache-line-aligned `IrqRwLock` shards backing `CoalitionPersonaSubsystem`.
 pub const COALITION_PERSONA_SHARDS: usize = 16;

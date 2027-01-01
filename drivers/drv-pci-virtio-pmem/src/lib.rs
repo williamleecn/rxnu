@@ -31,7 +31,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -49,7 +49,7 @@ pub struct PciVirtioPmemController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<VirtioPmemTelemetry>,
-    state: IrqSpinLock<VirtioPmemHwState>,
+    state: IrqRwLock<VirtioPmemHwState>,
 }
 
 pub type VirtioPmemPciController = PciVirtioPmemController;
@@ -81,7 +81,7 @@ impl PciVirtioPmemController {
         Ok(Arc::new(Self {
             pci_dev: None, vtd: None, bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: VIRTIO_PMEM_BAR4_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -142,7 +142,7 @@ impl PciVirtioPmemController {
         let snap = hw.snap;
         Ok(Arc::new(Self {
             pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf, bar_index,
-            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 

@@ -184,7 +184,7 @@ impl Driver<PciBus> for IgcDriver {
             link_speed_mbps,
             tx_packets_atomic: AtomicU64::new(0),
             rx_packets_atomic: AtomicU64::new(0),
-            state: IrqSpinLock::new(IgcHwState {
+            state: IrqRwLock::new(IgcHwState {
                 bar0,
                 _dma_pages: dma_pages,
                 rx_ring_io,

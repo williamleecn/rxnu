@@ -41,7 +41,7 @@ impl PciTulipController {
         }
         let padded_len = frame_len.max(TULIP_ETH_MIN_WIRE_BYTES);
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot = st.tx_slot;
         let next_slot = (slot + 1) % TULIP_TX_SLOT_COUNT;
         let buf_page_idx = TULIP_DMA_TX_BUF_PAGE0_IDX + (slot / 2);

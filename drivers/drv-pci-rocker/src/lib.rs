@@ -23,7 +23,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -41,7 +41,7 @@ pub struct PciRockerController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<RockerTelemetry>,
-    state: IrqSpinLock<RockerHwState>,
+    state: IrqRwLock<RockerHwState>,
 }
 
 impl PciRockerController {
@@ -80,7 +80,7 @@ impl PciRockerController {
             bar_index: ROCKER_BAR0_MMIO_INDEX,
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -186,7 +186,7 @@ impl PciRockerController {
             bar_index,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -223,12 +223,12 @@ impl PciRockerController {
 
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
 
     #[inline]
     pub fn active_cmd_slot(&self) -> usize {
-        self.state.lock().cmd_slot
+        self.state.read().cmd_slot
     }
 
     #[inline]
@@ -257,13 +257,13 @@ impl PciRockerController {
     }
 
     pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> {
-        self.state.lock().bar0.read_u32(reg_offset)
+        self.state.read().bar0.read_u32(reg_offset)
     }
 
     /// Writes `val` to `ROCKER_REG_TEST_REG` (`+0x0010`) and returns the readback word (`val * 2`
     /// on live QEMU `rocker` hardware and simulated `BAR0`).
     pub fn write_test_reg(&self, val: u32) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.bar0.write_u32(ROCKER_REG_TEST_REG, val)?;
         st.bar0.read_u32(ROCKER_REG_TEST_REG)
     }
@@ -275,7 +275,7 @@ impl PciRockerController {
         let mut raw = [0u8; RockerDescWire::SIZE];
         let off = slot * RockerDescWire::SIZE;
         self.state
-            .lock()
+            .read()
             .read_dma_page(ROCKER_DMA_CMD_PAGE_IDX, off, &mut raw)?;
         RockerDescWire::decode(&raw).ok_or(KernReturn::Failure)
     }
@@ -287,7 +287,7 @@ impl PciRockerController {
         let mut raw = [0u8; RockerTlvHdrWire::SIZE];
         let off = slot * ROCKER_TLV_SLOT_BYTES;
         self.state
-            .lock()
+            .read()
             .read_dma_page(ROCKER_DMA_TLV_PAGE_IDX, off, &mut raw)?;
         RockerTlvHdrWire::decode(&raw).ok_or(KernReturn::Failure)
     }
@@ -311,7 +311,7 @@ impl PciRockerController {
         if cmd_type == ROCKER_TLV_CMD_TYPE_NONE {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot = st.cmd_slot;
         let next_probes = st.snap.ofdpa_cmd_probes.saturating_add(1);
 

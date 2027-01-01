@@ -37,7 +37,7 @@ use rio_kit::{
 };
 use rxnu_hal::executor::YieldOnce;
 use rxnu_hal::io::DmaCoherent;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::{declare_rkext_module, kprintln};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -167,12 +167,12 @@ impl Driver<PciBus> for Q35AhciDriver {
             vs,
             dma_iova,
             data_page_iovas,
-            dma_ring: IrqSpinLock::new(AhciDmaRing {
+            dma_ring: IrqRwLock::new(AhciDmaRing {
                 cmd_fis_page,
                 data_pages,
                 initialized_ports_mask: 0,
             }),
-            shared_telemetry_page: IrqSpinLock::new(shm_page),
+            shared_telemetry_page: IrqRwLock::new(shm_page),
             shared_telemetry_phys: shm_phys,
             sync_calls: AtomicU64::new(0),
             closed_sessions: AtomicU32::new(0),

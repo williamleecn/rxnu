@@ -32,19 +32,29 @@ pub const IMMUTABLE_RO_HW_POOL_SHARDS: usize = 16;
 /// Single 64B-cache-aligned shard of retained immutable read-only physical frames
 /// backing `dyld_shared_cache` and prewarmed Darwin dylibs across processes.
 #[repr(align(64))]
-struct ImmutableRoHwPoolShard { inner: IrqSpinLock<Vec<PhysFrame>> }
+struct ImmutableRoHwPoolShard {
+    inner: IrqRwLock<Vec<PhysFrame>>,
+    count: AtomicUsize,
+}
 impl ImmutableRoHwPoolShard {
-    const fn new() -> Self { Self { inner: IrqSpinLock::new(Vec::new()) } }
+    const fn new() -> Self {
+        Self {
+            inner: IrqRwLock::new(Vec::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
 }
 
 pub(crate) struct ImmutableRoHwPoolGuard<'a> {
-    guard: rxnu_hal::sync::IrqSpinGuard<'a, Vec<PhysFrame>>,
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, Vec<PhysFrame>>,
+    shard_count: &'a AtomicUsize,
     retained_count: &'a AtomicUsize,
 }
 impl<'a> ImmutableRoHwPoolGuard<'a> {
     #[inline]
     pub(crate) fn push(&mut self, frame: PhysFrame) {
         self.guard.push(frame);
+        self.shard_count.fetch_add(1, Ordering::Release);
         self.retained_count.fetch_add(1, Ordering::Release);
     }
 }
@@ -65,22 +75,34 @@ impl ShardedImmutableRoHwPool {
     #[inline] fn shard_index_round_robin(&self) -> usize { self.next_shard.fetch_add(1, Ordering::Relaxed) & (IMMUTABLE_RO_HW_POOL_SHARDS - 1) }
     #[inline] pub(crate) fn lock(&self) -> ImmutableRoHwPoolGuard<'_> { self.lock_shard(self.shard_index_round_robin()) }
     #[inline] fn lock_shard(&self, idx: usize) -> ImmutableRoHwPoolGuard<'_> {
+        let shard = &self.shards[idx & (IMMUTABLE_RO_HW_POOL_SHARDS - 1)];
         ImmutableRoHwPoolGuard {
-            guard: self.shards[idx & (IMMUTABLE_RO_HW_POOL_SHARDS - 1)].inner.lock(),
+            guard: shard.inner.write(),
+            shard_count: &shard.count,
             retained_count: &self.retained_count,
         }
     }
     #[inline] fn count(&self) -> usize { self.retained_count.load(Ordering::Acquire) }
     fn shard_lens(&self) -> [usize; IMMUTABLE_RO_HW_POOL_SHARDS] {
         let mut lens = [0usize; IMMUTABLE_RO_HW_POOL_SHARDS];
-        for (slot, shard) in lens.iter_mut().zip(self.shards.iter()) { *slot = shard.inner.lock().len(); }
+        for (slot, shard) in lens.iter_mut().zip(self.shards.iter()) { *slot = shard.count.load(Ordering::Acquire); }
         lens
+    }
+    fn shard_peek_phys(&self, idx: usize) -> Option<u64> {
+        let shard = &self.shards[idx & (IMMUTABLE_RO_HW_POOL_SHARDS - 1)];
+        if shard.count.load(Ordering::Acquire) == 0 { return None; }
+        shard.inner.read().last().map(|f| f.phys_addr())
     }
     fn drain_all(&self) -> Vec<PhysFrame> {
         let mut drained = Vec::new();
         for shard in &self.shards {
-            let mut g = shard.inner.lock();
-            if !g.is_empty() { drained.append(&mut *g); }
+            if shard.count.load(Ordering::Acquire) == 0 { continue; }
+            let mut g = shard.inner.write();
+            if !g.is_empty() {
+                let n = g.len();
+                drained.append(&mut *g);
+                shard.count.fetch_sub(n, Ordering::AcqRel);
+            }
         }
         if !drained.is_empty() { self.retained_count.fetch_sub(drained.len(), Ordering::AcqRel); }
         drained
@@ -217,9 +239,14 @@ pub fn immutable_ro_hw_pool_count() -> usize {
     IMMUTABLE_RO_HW_POOL.count()
 }
 
-/// Returns per-shard frame counts by iterating all 16 [`IMMUTABLE_RO_HW_POOL`] shards in ascending order.
+/// Returns per-shard frame counts using 0-lock atomic shard mirrors in ascending order.
 pub fn immutable_ro_hw_pool_shard_lens() -> [usize; IMMUTABLE_RO_HW_POOL_SHARDS] {
     IMMUTABLE_RO_HW_POOL.shard_lens()
+}
+
+/// Peeks the top physical frame address in a shard via a 0-lock empty check and shared `IrqRwLock::read()`.
+pub fn immutable_ro_hw_pool_shard_peek_phys(shard_idx: usize) -> Option<u64> {
+    IMMUTABLE_RO_HW_POOL.shard_peek_phys(shard_idx)
 }
 
 /// Retains an immutable read-only physical frame in the next round-robin [`IMMUTABLE_RO_HW_POOL`] shard.
@@ -582,11 +609,11 @@ pub const ZERO_PAGE_POOL_DEFAULT_CAPACITY: usize = 256;
 
 #[repr(align(64))]
 struct ZeroPagePoolShard {
-    frames: IrqSpinLock<Vec<PhysFrame>>,
+    frames: IrqRwLock<Vec<PhysFrame>>,
     count: AtomicUsize,
 }
 impl ZeroPagePoolShard {
-    const fn new() -> Self { Self { frames: IrqSpinLock::new(Vec::new()), count: AtomicUsize::new(0) } }
+    const fn new() -> Self { Self { frames: IrqRwLock::new(Vec::new()), count: AtomicUsize::new(0) } }
 }
 
 /// 16-shard 64B-cache-line-aligned pool of pre-zeroed physical frames.
@@ -618,7 +645,7 @@ impl ZeroPagePool {
         for offset in 0..ZERO_PAGE_POOL_SHARDS {
             let shard = &self.shards[(start + offset) & (ZERO_PAGE_POOL_SHARDS - 1)];
             if shard.count.load(Ordering::Acquire) == 0 { continue; }
-            if let Some(mut g) = shard.frames.try_lock() {
+            if let Some(mut g) = shard.frames.try_write() {
                 if let Some(frame) = g.pop() {
                     shard.count.fetch_sub(1, Ordering::Release);
                     self.total_cached.fetch_sub(1, Ordering::Release);
@@ -629,7 +656,7 @@ impl ZeroPagePool {
         for offset in 0..ZERO_PAGE_POOL_SHARDS {
             let shard = &self.shards[(start + offset) & (ZERO_PAGE_POOL_SHARDS - 1)];
             if shard.count.load(Ordering::Acquire) == 0 { continue; }
-            let mut g = shard.frames.lock();
+            let mut g = shard.frames.write();
             if let Some(frame) = g.pop() {
                 shard.count.fetch_sub(1, Ordering::Release);
                 self.total_cached.fetch_sub(1, Ordering::Release);
@@ -644,7 +671,7 @@ impl ZeroPagePool {
         for offset in 0..ZERO_PAGE_POOL_SHARDS {
             let shard = &self.shards[(start + offset) & (ZERO_PAGE_POOL_SHARDS - 1)];
             if shard.count.load(Ordering::Acquire) >= self.per_shard_cap { continue; }
-            if let Some(mut g) = shard.frames.try_lock() {
+            if let Some(mut g) = shard.frames.try_write() {
                 if g.len() < self.per_shard_cap {
                     g.push(frame);
                     shard.count.fetch_add(1, Ordering::Release);
@@ -654,6 +681,11 @@ impl ZeroPagePool {
             }
         }
         false
+    }
+    pub fn peek_shard_phys(&self, shard_idx: usize) -> Option<u64> {
+        let shard = &self.shards[shard_idx & (ZERO_PAGE_POOL_SHARDS - 1)];
+        if shard.count.load(Ordering::Acquire) == 0 { return None; }
+        shard.frames.read().last().map(|f| f.phys_addr())
     }
     pub fn refill<F: FnMut() -> Option<PhysFrame>>(&self, target_total: usize, mut alloc_fn: F) -> usize {
         let goal = target_total.min(self.capacity());

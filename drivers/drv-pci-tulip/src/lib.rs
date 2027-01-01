@@ -22,7 +22,7 @@ use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
 use rio_kit::{BusManager, Driver};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 
 use crate::hw_p63::{kfail, SimulatedTulipBar1, TulipAperture, TulipHwState};
@@ -39,7 +39,7 @@ pub struct PciTulipController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<TulipTelemetry>,
-    state: IrqSpinLock<TulipHwState>,
+    state: IrqRwLock<TulipHwState>,
 }
 
 impl PciTulipController {
@@ -79,7 +79,7 @@ impl PciTulipController {
             },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -189,7 +189,7 @@ impl PciTulipController {
             bdf: dev.bdf,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -219,15 +219,15 @@ impl PciTulipController {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn active_tx_slot(&self) -> usize {
-        self.state.lock().tx_slot
+        self.state.read().tx_slot
     }
     #[inline]
     pub fn tx_poll_doorbells(&self) -> u64 {
-        self.state.lock().tx_doorbells
+        self.state.read().tx_doorbells
     }
     #[inline]
     pub fn mac_address(&self) -> [u8; 6] {
@@ -248,7 +248,7 @@ impl PciTulipController {
 
     /// Reads back a 32-bit BAR1 `CSR0..CSR15` MMIO register (`0x00..0x78`).
     pub fn read_csr_u32(&self, csr_offset: usize) -> Result<u32, KernReturn> {
-        self.state.lock().bar1.read_u32(csr_offset)
+        self.state.read().bar1.read_u32(csr_offset)
     }
 
     /// Reads back the staged `16B` `TulipTxDescWire` descriptor for TX `slot` (`0..4`).
@@ -256,7 +256,7 @@ impl PciTulipController {
         if slot >= TULIP_TX_SLOT_COUNT {
             return Err(KernReturn::InvalidArgument);
         }
-        Ok(self.state.lock().tx_ring[slot])
+        Ok(self.state.read().tx_ring[slot])
     }
 
     /// Reads back the staged `16B` `TulipRxDescWire` descriptor for RX `slot` (`0..4`).
@@ -264,13 +264,13 @@ impl PciTulipController {
         if slot >= TULIP_RX_SLOT_COUNT {
             return Err(KernReturn::InvalidArgument);
         }
-        Ok(self.state.lock().rx_ring[slot])
+        Ok(self.state.read().rx_ring[slot])
     }
 
     /// Reads back the `192B` Perfect-Filter Setup Frame staged in DMA Page `0` (`+0x200`).
     pub fn read_setup_frame_bytes(&self) -> Result<[u8; TULIP_SETUP_FRAME_BYTES], KernReturn> {
         let mut out = [0u8; TULIP_SETUP_FRAME_BYTES];
-        self.state.lock().read_dma_page(
+        self.state.read().read_dma_page(
             TULIP_DMA_RING_PAGE_IDX,
             TULIP_SETUP_FRAME_OFFSET,
             &mut out,
@@ -285,6 +285,6 @@ impl PciTulipController {
         }
         let page_idx = TULIP_DMA_TX_BUF_PAGE0_IDX + (slot / 2);
         let page_off = (slot % 2) * TULIP_TX_SLOT_STRIDE_BYTES;
-        self.state.lock().read_dma_page(page_idx, page_off, dst)
+        self.state.read().read_dma_page(page_idx, page_off, dst)
     }
 }

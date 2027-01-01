@@ -27,7 +27,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -45,7 +45,7 @@ pub struct PciCxlType3Controller {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<CxlType3Telemetry>,
-    state: IrqSpinLock<CxlType3HwState>,
+    state: IrqRwLock<CxlType3HwState>,
 }
 
 pub type CxlType3PciController = PciCxlType3Controller;
@@ -75,7 +75,7 @@ impl PciCxlType3Controller {
         Ok(Arc::new(Self {
             _pci_dev: None, vtd: None, bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: CXL_TYPE3_BAR2_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -137,7 +137,7 @@ impl PciCxlType3Controller {
         let snap = hw.snap;
         Ok(Arc::new(Self {
             _pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf, bar_index,
-            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -183,17 +183,17 @@ impl PciCxlType3Controller {
     #[inline] pub fn total_mem_mb(&self) -> u32 { self.telemetry_seqlock.read().total_mem_mb }
     #[inline] pub fn total_mem_bytes(&self) -> u64 { self.telemetry_seqlock.read().total_mem_bytes }
     #[inline] pub fn lsa_size_kb(&self) -> u32 { self.telemetry_seqlock.read().lsa_size_kb }
-    #[inline] pub fn lsa_size_bytes(&self) -> u64 { self.state.lock().last_identify.lsa_size }
+    #[inline] pub fn lsa_size_bytes(&self) -> u64 { self.state.read().last_identify.lsa_size }
     #[inline] pub fn serial_number(&self) -> u64 { self.telemetry_seqlock.read().serial_number }
     #[inline] pub fn dma_iova_base(&self) -> u64 { self.telemetry_seqlock.read().iova_base }
     #[inline] pub fn vtd_domain_id(&self) -> u16 { self.telemetry_seqlock.read().vtd_domain_id }
     #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
-    #[inline] pub fn bar2_len_bytes(&self) -> usize { self.state.lock().bar2.len().unwrap_or(0) }
+    #[inline] pub fn bar2_len_bytes(&self) -> usize { self.state.read().bar2.len().unwrap_or(0) }
     #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
-    #[inline] pub fn last_identify(&self) -> CxlIdentifyMemDevWire { self.state.lock().last_identify }
-    #[inline] pub fn last_cdat_summary(&self) -> CxlCdatSummaryWire { self.state.lock().last_cdat }
-    #[inline] pub fn page_bus_addrs(&self) -> [u64; CXL_TYPE3_DMA_PAGES] { self.state.lock().page_bus_addrs }
+    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
+    #[inline] pub fn last_identify(&self) -> CxlIdentifyMemDevWire { self.state.read().last_identify }
+    #[inline] pub fn last_cdat_summary(&self) -> CxlCdatSummaryWire { self.state.read().last_cdat }
+    #[inline] pub fn page_bus_addrs(&self) -> [u64; CXL_TYPE3_DMA_PAGES] { self.state.read().page_bus_addrs }
     #[inline] pub fn telemetry_snapshot(&self) -> CxlType3Telemetry { self.telemetry_seqlock.read() }
     #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
 
@@ -203,25 +203,25 @@ impl PciCxlType3Controller {
         (t.pci_bus, t.total_mem_mb, t.lsa_size_kb, t.serial_number, t.iova_base)
     }
 
-    pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> { self.state.lock().bar2.read_u32(reg_offset) }
-    pub fn read_reg_u64(&self, reg_offset: usize) -> Result<u64, KernReturn> { self.state.lock().bar2.read_u64(reg_offset) }
+    pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> { self.state.read().bar2.read_u32(reg_offset) }
+    pub fn read_reg_u64(&self, reg_offset: usize) -> Result<u64, KernReturn> { self.state.read().bar2.read_u64(reg_offset) }
 
     pub fn read_identify_dma_mirror(&self) -> Result<CxlIdentifyMemDevWire, KernReturn> {
         let mut raw = [0u8; CXL_IDENTIFY_MEMDEV_PAYLOAD_LEN];
-        self.state.lock().read_dma_page(CXL_TYPE3_DMA_IDENTIFY_PAGE_IDX, 0, &mut raw)?;
+        self.state.read().read_dma_page(CXL_TYPE3_DMA_IDENTIFY_PAGE_IDX, 0, &mut raw)?;
         CxlIdentifyMemDevWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_cdat_dma_mirror(&self) -> Result<CxlCdatSummaryWire, KernReturn> {
         let mut raw = [0u8; CxlCdatSummaryWire::SIZE];
-        self.state.lock().read_dma_page(CXL_TYPE3_DMA_IDENTIFY_PAGE_IDX, CXL_TYPE3_CDAT_SUMMARY_DMA_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(CXL_TYPE3_DMA_IDENTIFY_PAGE_IDX, CXL_TYPE3_CDAT_SUMMARY_DMA_OFFSET, &mut raw)?;
         CxlCdatSummaryWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_mbox_out_dma_mirror(&self, dst: &mut [u8]) -> Result<usize, KernReturn> {
         if dst.is_empty() { return Ok(0); }
         let take = dst.len().min(CXL_MB_PAYLOAD_BYTES);
-        self.state.lock().read_dma_page(CXL_TYPE3_DMA_MBOX_OUT_PAGE_IDX, 0, &mut dst[..take])?;
+        self.state.read().read_dma_page(CXL_TYPE3_DMA_MBOX_OUT_PAGE_IDX, 0, &mut dst[..take])?;
         Ok(take)
     }
 
@@ -240,7 +240,7 @@ impl PciCxlType3Controller {
         if opcode == 0 || payload_in.len() > CXL_MB_PAYLOAD_BYTES {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if payload_in.len() > st.mbox_payload_cap { return Err(KernReturn::InvalidArgument); }
         let (ret, out_len) = st.execute_mailbox_cmd(opcode, payload_in)?;
         if out_len > 0 && !payload_out.is_empty() {

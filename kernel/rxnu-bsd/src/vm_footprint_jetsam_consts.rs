@@ -381,3 +381,197 @@ impl JetsamWatermarkSweepWire {
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Darwin 25 (`xnu-12377.121.6`) `bsd/sys/kern_memorystatus.h` Complete Parity
+// ---------------------------------------------------------------------------
+
+/// Private entitlement required for privileged `memorystatus_control` operations.
+pub const MEMORYSTATUS_ENTITLEMENT: &str = "com.apple.private.memorystatus";
+
+/// Maximum buffer size accepted by `memorystatus_control` (`#440`).
+pub const MEMORYSTATUS_BUFFERSIZE_MAX: usize = 65_536;
+
+/// `memorystatus_properties_entry_v1` structure version (`1`).
+pub const MEMORYSTATUS_MPE_VERSION_1: i32 = 1;
+
+/// `JETSAM_PRIORITY_*` revision counter (`xnu-12377.121.6/bsd/sys/kern_memorystatus.h`).
+pub const JETSAM_PRIORITY_REVISION: i32 = 2;
+
+/// Full Darwin 25 `JETSAM_PRIORITY_*` bands (`bsd/sys/kern_memorystatus.h`).
+pub const JETSAM_PRIORITY_IDLE_HEAD: i32 = -2;
+pub const JETSAM_PRIORITY_IDLE: i32 = 0;
+pub const JETSAM_PRIORITY_ENTITLED_MAX: i32 = 9;
+pub const JETSAM_PRIORITY_IDLE_DEFERRED: i32 = 10;
+pub const JETSAM_PRIORITY_AGING_BAND1: i32 = JETSAM_PRIORITY_IDLE_DEFERRED;
+pub const JETSAM_PRIORITY_AGING_BAND1_STUCK: i32 = 15;
+pub const JETSAM_PRIORITY_BACKGROUND_OPPORTUNISTIC: i32 = 20;
+pub const JETSAM_PRIORITY_AGING_BAND2: i32 = JETSAM_PRIORITY_BACKGROUND_OPPORTUNISTIC;
+pub const JETSAM_PRIORITY_BACKGROUND: i32 = 30;
+pub const JETSAM_PRIORITY_MAIL: i32 = 40;
+pub const JETSAM_PRIORITY_ELEVATED_INACTIVE: i32 = JETSAM_PRIORITY_MAIL;
+pub const JETSAM_PRIORITY_PHONE: i32 = 50;
+pub const JETSAM_PRIORITY_FREEZER: i32 = 75;
+pub const JETSAM_PRIORITY_UI_SUPPORT: i32 = 80;
+pub const JETSAM_PRIORITY_FOREGROUND_SUPPORT: i32 = 90;
+pub const JETSAM_PRIORITY_FOREGROUND: i32 = 100;
+pub const JETSAM_PRIORITY_AUDIO_AND_ACCESSORY: i32 = 120;
+pub const JETSAM_PRIORITY_CONDUCTOR: i32 = 130;
+pub const JETSAM_PRIORITY_DRIVER_APPLE: i32 = 150;
+pub const JETSAM_PRIORITY_HOME: i32 = 160;
+pub const JETSAM_PRIORITY_EXECUTIVE: i32 = 170;
+pub const JETSAM_PRIORITY_IMPORTANT: i32 = 180;
+pub const JETSAM_PRIORITY_DEFAULT: i32 = 180;
+pub const DEFAULT_JETSAM_PRIORITY: i32 = 180;
+pub const JETSAM_PRIORITY_CRITICAL: i32 = 190;
+pub const JETSAM_PRIORITY_TELEPHONY: i32 = 190;
+pub const JETSAM_PRIORITY_MAX: i32 = 210;
+pub const JETSAM_PRIORITY_INTERNAL: i32 = 999;
+
+/// Kernel event subclass for memorystatus notifications (`KEV_MEMORYSTATUS_SUBCLASS`).
+pub const KEV_MEMORYSTATUS_SUBCLASS: u32 = 3;
+
+/// Memorystatus `kevent` / `EVFILT_MEMORYSTATUS` note codes (`bsd/sys/kern_memorystatus.h`).
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusLevelNote: u32 = 1;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusSnapshotNote: u32 = 2;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusFreezeNote: u32 = 3;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusPressureNote: u32 = 4;
+
+/// Memorystatus pressure level enum values (`bsd/sys/kern_memorystatus.h`).
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusLevelAny: i32 = -1;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusLevelNormal: i32 = 0;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusLevelWarning: i32 = 1;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusLevelUrgent: i32 = 2;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusLevelCritical: i32 = 3;
+
+/// Process memorystatus state bits (`memorystatus_proc_state_t`).
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusSuspended: u32 = 0x001;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusFrozen: u32 = 0x002;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusWasThawed: u32 = 0x004;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusTracked: u32 = 0x008;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusSupportsIdleExit: u32 = 0x010;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusDirty: u32 = 0x020;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusAssertion: u32 = 0x040;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusActive: u32 = 0x080;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusRelaunchLow: u32 = 0x100;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusRelaunchMed: u32 = 0x200;
+#[allow(non_upper_case_globals)]
+pub const kMemorystatusRelaunchHigh: u32 = 0x400;
+
+/// Jetsam exit reason codes (`bsd/sys/kern_memorystatus.h`).
+pub const JETSAM_REASON_INVALID: u64 = 0;
+pub const JETSAM_REASON_GENERIC: u64 = 1;
+pub const JETSAM_REASON_MEMORY_HIGHWATER: u64 = 2;
+pub const JETSAM_REASON_VNODE: u64 = 3;
+pub const JETSAM_REASON_MEMORY_VMPAGESHORTAGE: u64 = 4;
+pub const JETSAM_REASON_MEMORY_PROCTHRASHING: u64 = 5;
+pub const JETSAM_REASON_MEMORY_FCTHRASHING: u64 = 6;
+pub const JETSAM_REASON_MEMORY_PERPROCESSLIMIT: u64 = 7;
+pub const JETSAM_REASON_MEMORY_DISK_SPACE_SHORTAGE: u64 = 8;
+pub const JETSAM_REASON_MEMORY_IDLE_EXIT: u64 = 9;
+pub const JETSAM_REASON_ZONE_MAP_EXHAUSTION: u64 = 10;
+pub const JETSAM_REASON_MEMORY_VMCOMPRESSOR_THRASHING: u64 = 11;
+pub const JETSAM_REASON_MEMORY_VMCOMPRESSOR_SPACE_SHORTAGE: u64 = 12;
+pub const JETSAM_REASON_LOWSWAP: u64 = 13;
+pub const JETSAM_REASON_MEMORY_SUSTAINED_PRESSURE: u64 = 14;
+pub const JETSAM_REASON_MEMORY_VMPAGEOUT_STARVATION: u64 = 15;
+pub const JETSAM_REASON_MEMORY_CONCLAVELIMIT: u64 = 16;
+pub const JETSAM_REASON_MEMORY_LONGIDLE_EXIT: u64 = 17;
+pub const JETSAM_REASON_MEMORYSTATUS_MAX: u64 = JETSAM_REASON_MEMORY_LONGIDLE_EXIT;
+pub const JETSAM_REASON_CPULIMIT: u64 = 100;
+
+/// Full Darwin 25 `MEMORYSTATUS_CMD_*` command IDs (`#440 memorystatus_control`).
+pub const MEMORYSTATUS_CMD_GET_PRIORITY_LIST: u32 = 1;
+pub const MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES: u32 = 2;
+pub const MEMORYSTATUS_CMD_GET_JETSAM_SNAPSHOT: u32 = 3;
+pub const MEMORYSTATUS_CMD_GET_PRESSURE_STATUS: u32 = 4;
+pub const MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK: u32 = 5;
+pub const MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT: u32 = 6;
+pub const MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES: u32 = 7;
+pub const MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES: u32 = 8;
+pub const MEMORYSTATUS_CMD_PRIVILEGED_LISTENER_ENABLE: u32 = 9;
+pub const MEMORYSTATUS_CMD_PRIVILEGED_LISTENER_DISABLE: u32 = 10;
+pub const MEMORYSTATUS_CMD_AGGRESSIVE_JETSAM_LENIENT_MODE_ENABLE: u32 = 11;
+pub const MEMORYSTATUS_CMD_AGGRESSIVE_JETSAM_LENIENT_MODE_DISABLE: u32 = 12;
+pub const MEMORYSTATUS_CMD_GET_MEMLIMIT_EXCESS: u32 = 13;
+pub const MEMORYSTATUS_CMD_ELEVATED_INACTIVEJETSAMPRIORITY_ENABLE: u32 = 14;
+pub const MEMORYSTATUS_CMD_ELEVATED_INACTIVEJETSAMPRIORITY_DISABLE: u32 = 15;
+pub const MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED: u32 = 16;
+pub const MEMORYSTATUS_CMD_GET_PROCESS_IS_MANAGED: u32 = 17;
+pub const MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE: u32 = 18;
+pub const MEMORYSTATUS_CMD_GET_PROCESS_IS_FREEZABLE: u32 = 19;
+pub const MEMORYSTATUS_CMD_FREEZER_CONTROL: u32 = 20;
+pub const MEMORYSTATUS_CMD_GET_AGGRESSIVE_JETSAM_LENIENT_MODE: u32 = 21;
+pub const MEMORYSTATUS_CMD_INCREASE_JETSAM_TASK_LIMIT: u32 = 22;
+pub const MEMORYSTATUS_CMD_SET_TESTING_PID: u32 = 23;
+pub const MEMORYSTATUS_CMD_GET_PROCESS_IS_FROZEN: u32 = 24;
+pub const MEMORYSTATUS_CMD_MARK_PROCESS_COALITION_SWAPPABLE: u32 = 25;
+pub const MEMORYSTATUS_CMD_GET_PROCESS_COALITION_IS_SWAPPABLE: u32 = 26;
+pub const MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: u32 = 28;
+pub const MEMORYSTATUS_CMD_SET_DIAG_LIMIT: u32 = 30;
+pub const MEMORYSTATUS_CMD_GET_DIAG_LIMIT: u32 = 31;
+pub const MEMORYSTATUS_CMD_GET_JETSAM_ZPRINT_NAMES: u32 = 32;
+pub const MEMORYSTATUS_CMD_GET_JETSAM_ZPRINT_INFO: u32 = 33;
+pub const MEMORYSTATUS_CMD_GET_JETSAM_ZPRINT_MEMINFO: u32 = 34;
+pub const MEMORYSTATUS_CMD_GET_PRIORITY_LIST_V2: u32 = 35;
+pub const MEMORYSTATUS_CMD_REARM_MEMLIMIT: u32 = 36;
+pub const MEMORYSTATUS_CMD_GET_KILL_COUNTS: u32 = 37;
+pub const MEMORYSTATUS_CMD_GET_CONCLAVE_LIMIT: u32 = 38;
+pub const MEMORYSTATUS_CMD_GRP_SET_PROPERTIES: u32 = 100;
+pub const MEMORYSTATUS_CMD_TEST_JETSAM: u32 = 1000;
+pub const MEMORYSTATUS_CMD_TEST_JETSAM_SORT: u32 = 1001;
+
+/// Darwin 25 `MEMORYSTATUS_FLAGS_*` bitflags (`bsd/sys/kern_memorystatus.h`).
+pub const MEMORYSTATUS_FLAGS_SNAPSHOT_ON_DEMAND: u32 = 0x1;
+pub const MEMORYSTATUS_FLAGS_SNAPSHOT_AT_BOOT: u32 = 0x2;
+pub const MEMORYSTATUS_FLAGS_SNAPSHOT_COPY: u32 = 0x4;
+pub const MEMORYSTATUS_FLAGS_GRP_SET_PRIORITY: u32 = 0x8;
+pub const MEMORYSTATUS_FLAGS_GRP_SET_PROBABILITY: u32 = 0x10;
+pub const MEMORYSTATUS_FLAGS_SET_TESTING_PID: u32 = 0x20;
+pub const MEMORYSTATUS_FLAGS_UNSET_TESTING_PID: u32 = 0x40;
+pub const MEMORYSTATUS_FLAGS_SET_IMP_TESTING_PID: u32 = 0x80;
+pub const MEMORYSTATUS_FLAGS_SNAPSHOT_FREEZER: u32 = 0x80;
+pub const MEMORYSTATUS_FLAGS_GRP_SET_FREEZE_PRIORITY: u32 = 0x100;
+pub const MEMORYSTATUS_FLAGS_GRP_SET_DEMOTE_PRIORITY: u32 = 0x200;
+pub const MEMORYSTATUS_FLAGS_REARM_ACTIVE: u32 = 0x400;
+pub const MEMORYSTATUS_FLAGS_REARM_INACTIVE: u32 = 0x800;
+
+/// Legacy snapshot flag aliases.
+pub const MEMORYSTATUS_SNAPSHOT_ON_DEMAND: u32 = MEMORYSTATUS_FLAGS_SNAPSHOT_ON_DEMAND;
+pub const MEMORYSTATUS_SNAPSHOT_AT_BOOT: u32 = MEMORYSTATUS_FLAGS_SNAPSHOT_AT_BOOT;
+pub const MEMORYSTATUS_SNAPSHOT_COPY: u32 = MEMORYSTATUS_FLAGS_SNAPSHOT_COPY;
+
+/// Priority assertion and memlimit attribute flags.
+pub const MEMORYSTATUS_SET_PRIORITY_ASSERTION: u32 = 0x1;
+pub const MEMORYSTATUS_MEMLIMIT_ATTR_FATAL: u32 = 0x1;
+pub const MEMORYSTATUS_GET_KILL_COUNTS_CLEAR: i32 = 0x1;
+
+/// Wire sizes for `memorystatus_memlimit_properties` and `memorystatus_memlimit_properties2`.
+pub const SIZEOF_MEMORYSTATUS_MEMLIMIT_PROPERTIES: usize = 16;
+pub const SIZEOF_MEMORYSTATUS_MEMLIMIT_PROPERTIES2: usize = 24;
+
+/// Returns `true` iff `priority` lies within Darwin 25 `JETSAM_PRIORITY_IDLE_HEAD..=JETSAM_PRIORITY_MAX` (`-2..=210`).
+#[inline]
+pub const fn is_valid_jetsam_priority(priority: i32) -> bool {
+    priority >= JETSAM_PRIORITY_IDLE_HEAD && priority <= JETSAM_PRIORITY_MAX
+}
+

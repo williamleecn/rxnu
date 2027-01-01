@@ -321,8 +321,15 @@ pub fn evaluate_csops_syscall(
             if user_addr != 0 && user_size >= 4 {
                 let raw = caller.task.vm.lock().read_user_bytes(user_addr, 4).map_err(Errno::from_kern_return)?;
                 let add = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                target_sig.lock().status_flags |=
-                    add & (CS_HARD | CS_KILL | CS_RESTRICT | CS_ENFORCEMENT | CS_REQUIRE_LV);
+                target_sig.lock().status_flags |= add
+                    & (CS_HARD
+                        | CS_EXEC_SET_HARD
+                        | CS_KILL
+                        | CS_EXEC_SET_KILL
+                        | CS_RESTRICT
+                        | CS_ENFORCEMENT
+                        | CS_EXEC_SET_ENFORCEMENT
+                        | CS_REQUIRE_LV);
             }
             Ok(0)
         }
@@ -366,13 +373,28 @@ pub fn evaluate_csops_syscall(
             write_user(&0u64.to_le_bytes())?;
             Ok(0)
         }
-        CS_OPS_CLEARINSTALLER => { if !is_self_or_root { return Err(Errno::Eperm); } Ok(0) }
+        CS_OPS_CLEARINSTALLER => {
+            if !is_self_or_root {
+                return Err(Errno::Eperm);
+            }
+            target_sig.lock().status_flags &=
+                !(CS_INSTALLER | CS_DATAVAULT_CONTROLLER | CS_EXEC_INHERIT_SIP);
+            Ok(0)
+        }
         CS_OPS_CLEARPLATFORM => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags &= !CS_PLATFORM_BINARY; Ok(0) }
         CS_OPS_CLEAR_LV => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags &= !CS_REQUIRE_LV; Ok(0) }
         CS_OPS_VALIDATION_CATEGORY => {
             if user_size < 4 { return Err(Errno::Erange); }
             let st = target_sig.lock().status_flags;
-            let cat: u32 = if (st & CS_PLATFORM_BINARY) != 0 { CS_VALIDATION_CATEGORY_PLATFORM } else if (st & CS_ADHOC) != 0 { CS_VALIDATION_CATEGORY_NONE } else { CS_VALIDATION_CATEGORY_DEVELOPER_ID };
+            let cat: u32 = if (st & CS_PLATFORM_BINARY) != 0 {
+                CS_VALIDATION_CATEGORY_PLATFORM
+            } else if (st & CS_DEV_CODE) != 0 {
+                CS_VALIDATION_CATEGORY_DEVELOPMENT
+            } else if (st & CS_ADHOC) != 0 {
+                CS_VALIDATION_CATEGORY_NONE
+            } else {
+                CS_VALIDATION_CATEGORY_DEVELOPER_ID
+            };
             write_user(&cat.to_le_bytes())?;
             Ok(0)
         }

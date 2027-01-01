@@ -205,7 +205,7 @@ impl Driver<PciBus> for VirtioConsoleDriver {
             bdf: dev.bdf,
             vtd_iova_active: iova_active,
             telemetry_seqlock: SeqLock::new(final_snap),
-            state: IrqSpinLock::new(hw_state),
+            state: IrqRwLock::new(hw_state),
         });
         *self.bound_console.write() = Some(Arc::clone(&ctrl));
         self.bound_count.store(1, Ordering::Release);

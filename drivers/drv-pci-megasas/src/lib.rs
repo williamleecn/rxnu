@@ -25,7 +25,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -42,7 +42,7 @@ pub struct PciMegasasController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<MegasasTelemetry>,
-    state: IrqSpinLock<MegasasHwState>,
+    state: IrqRwLock<MegasasHwState>,
 }
 
 impl PciMegasasController {
@@ -81,7 +81,7 @@ impl PciMegasasController {
             bar_index: MEGASAS_BAR1_MMIO_INDEX,
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -177,7 +177,7 @@ impl PciMegasasController {
             bar_index,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -215,12 +215,12 @@ impl PciMegasasController {
 
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
 
     #[inline]
     pub fn active_cmd_slot(&self) -> usize {
-        self.state.lock().cmd_slot
+        self.state.read().cmd_slot
     }
 
     #[inline]
@@ -240,7 +240,7 @@ impl PciMegasasController {
 
     /// Reads a 32-bit MFI Gen2 MMIO register (`0x00..0x100`) from `BAR1`.
     pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> {
-        self.state.lock().bar1.read_u32(reg_offset)
+        self.state.read().bar1.read_u32(reg_offset)
     }
 
     /// Reads back and decodes the `64B` `MfiDcmdFrameWire` staged in DMA Page `0` for `slot` (`0..8`).
@@ -251,7 +251,7 @@ impl PciMegasasController {
         let mut raw = [0u8; MfiDcmdFrameWire::SIZE];
         let off = MEGASAS_CMD_RING_OFFSET + slot * MfiDcmdFrameWire::SIZE;
         self.state
-            .lock()
+            .read()
             .read_dma_page(MEGASAS_DMA_CMD_PAGE_IDX, off, &mut raw)?;
         MfiDcmdFrameWire::decode(&raw).ok_or(KernReturn::Failure)
     }
@@ -264,7 +264,7 @@ impl PciMegasasController {
         let mut raw = [0u8; MfiSge64Wire::SIZE];
         let off = MEGASAS_SGL_RING_OFFSET + slot * MfiSge64Wire::SIZE;
         self.state
-            .lock()
+            .read()
             .read_dma_page(MEGASAS_DMA_CMD_PAGE_IDX, off, &mut raw)?;
         MfiSge64Wire::decode(&raw).ok_or(KernReturn::Failure)
     }
@@ -287,7 +287,7 @@ impl PciMegasasController {
         if opcode == 0 {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot = st.cmd_slot;
         let next_sub = st.snap.dcmd_submissions.saturating_add(1);
         let context = (next_sub & 0xFFFF_FFFF) as u32;

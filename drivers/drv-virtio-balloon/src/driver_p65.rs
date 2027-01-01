@@ -192,7 +192,7 @@ impl Driver<PciBus> for VirtioBalloonDriver {
             must_tell_host,
             stats_vq_active,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(hw_state),
+            state: IrqRwLock::new(hw_state),
         });
         *self.bound_balloon.write() = Some(Arc::clone(&ctrl));
         self.bound_count.store(1, Ordering::Release);

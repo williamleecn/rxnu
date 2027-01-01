@@ -3,6 +3,7 @@
 //! `TaskVmSpace` Driver/Shared Physical Page Mapping, Lazy Demand-Zero, Hardware CoW, & `#PF` Handler.
 
 use super::*;
+use rxnu_hal::sync::IrqSpinLock;
 
 impl TaskVmSpace {
     pub fn map_driver_shared_pages(

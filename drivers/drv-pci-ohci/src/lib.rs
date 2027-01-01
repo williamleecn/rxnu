@@ -22,7 +22,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use sim_hw::{
@@ -42,7 +42,7 @@ pub struct PciOhciController {
     bdf: PciBdf,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<OhciTelemetry>,
-    state: IrqSpinLock<OhciHwState>,
+    state: IrqRwLock<OhciHwState>,
 }
 
 impl PciOhciController {
@@ -55,7 +55,7 @@ impl PciOhciController {
             bdf: PciBdf { bus: 0, device: 0, function: 0 },
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(OhciHwState {
+            state: IrqRwLock::new(OhciHwState {
                 bar0,
                 _dma_page: None,
                 dma_io: None,
@@ -124,7 +124,7 @@ impl PciOhciController {
             bdf: dev.bdf,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(OhciHwState {
+            state: IrqRwLock::new(OhciHwState {
                 bar0,
                 _dma_page: Some(dma_page),
                 dma_io: Some(dma_io),
@@ -165,7 +165,7 @@ impl PciOhciController {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn revision(&self) -> u8 {
@@ -194,7 +194,7 @@ impl PciOhciController {
     /// Reads BAR0 `HcFmNumber (0x3C)` (`& 0xFFFF`) and `HCCA` `hcca_frame_number (0x80)`,
     /// increments `hcca_frame_samples` in `SeqLock<OhciTelemetry>`, and returns the 16-bit frame.
     pub fn sample_frame_number(&self) -> Result<u16, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let reg_fm = (st.bar0.read_u32(OHCI_REG_FM_NUMBER)? & 0xFFFF) as u16;
         let mut hcca_fw = [0u8; 2];
         st.read_dma(OHCI_HCCA_FRAME_NUM_OFFSET, &mut hcca_fw)?;
@@ -207,7 +207,7 @@ impl PciOhciController {
 
     /// Reads Root Hub downstream port status register `0x54 + 4 * port_idx`.
     pub fn read_port_status(&self, port_idx: u8) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if port_idx >= st.snap.num_ports {
             return Err(KernReturn::InvalidArgument);
         }
@@ -223,7 +223,7 @@ impl PciOhciController {
         port_idx: u8,
     ) -> Result<[u8; USB_DEVICE_DESC_BYTES], KernReturn> {
         let use_hw_delay = self.vtd.is_some();
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if port_idx >= st.snap.num_ports {
             return Err(KernReturn::InvalidArgument);
         }

@@ -30,7 +30,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -48,7 +48,7 @@ pub struct PciMptsasController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<MptsasTelemetry>,
-    state: IrqSpinLock<MptsasHwState>,
+    state: IrqRwLock<MptsasHwState>,
 }
 
 pub type MptsasPciController = PciMptsasController;
@@ -77,7 +77,7 @@ impl PciMptsasController {
         Ok(Arc::new(Self {
             pci_dev: None, vtd: None, bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: MPTSAS_BAR1_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -138,7 +138,7 @@ impl PciMptsasController {
         let snap = hw.snap;
         Ok(Arc::new(Self {
             pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf, bar_index,
-            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -190,8 +190,8 @@ impl PciMptsasController {
     #[inline] pub fn doorbell_state(&self) -> u32 { self.telemetry_seqlock.read().doorbell_state }
     #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
     #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
-    #[inline] pub fn page_bus_addrs(&self) -> [u64; MPTSAS_DMA_PAGES] { self.state.lock().page_bus_addrs }
+    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
+    #[inline] pub fn page_bus_addrs(&self) -> [u64; MPTSAS_DMA_PAGES] { self.state.read().page_bus_addrs }
     #[inline] pub fn telemetry_snapshot(&self) -> MptsasTelemetry { self.telemetry_seqlock.read() }
     #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
 
@@ -207,40 +207,40 @@ impl PciMptsasController {
     }
 
     pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> {
-        self.state.lock().mmio_read_u32(reg_offset)
+        self.state.write().mmio_read_u32(reg_offset)
     }
 
     pub fn read_staged_ioc_init_dma(&self) -> Result<MpiIocInitReqWire, KernReturn> {
         let mut raw = [0u8; MpiIocInitReqWire::SIZE];
-        self.state.lock().read_dma_page(MPTSAS_DMA_REQ_PAGE_IDX, 0, &mut raw)?;
+        self.state.read().read_dma_page(MPTSAS_DMA_REQ_PAGE_IDX, 0, &mut raw)?;
         MpiIocInitReqWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_req_frame_dma(&self, slot: usize) -> Result<MpiScsiIoReqWire, KernReturn> {
         if slot >= MPTSAS_REQ_POOL_SLOTS { return Err(KernReturn::InvalidArgument); }
         let mut raw = [0u8; MpiScsiIoReqWire::SIZE];
-        self.state.lock().read_dma_page(MPTSAS_DMA_REQ_PAGE_IDX, slot * MPTSAS_REQ_FRAME_BYTES, &mut raw)?;
+        self.state.read().read_dma_page(MPTSAS_DMA_REQ_PAGE_IDX, slot * MPTSAS_REQ_FRAME_BYTES, &mut raw)?;
         MpiScsiIoReqWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_reply_frame_dma(&self, slot: usize) -> Result<MpiScsiIoReplyWire, KernReturn> {
         if slot >= MPTSAS_REPLY_POOL_SLOTS { return Err(KernReturn::InvalidArgument); }
         let mut raw = [0u8; MpiScsiIoReplyWire::SIZE];
-        self.state.lock().read_dma_page(MPTSAS_DMA_REPLY_PAGE_IDX, slot * MPTSAS_REPLY_FRAME_BYTES, &mut raw)?;
+        self.state.read().read_dma_page(MPTSAS_DMA_REPLY_PAGE_IDX, slot * MPTSAS_REPLY_FRAME_BYTES, &mut raw)?;
         MpiScsiIoReplyWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_sense_dma(&self, dst: &mut [u8]) -> Result<usize, KernReturn> {
         if dst.is_empty() { return Ok(0); }
         let take = dst.len().min(MPTSAS_SENSE_BUF_BYTES);
-        self.state.lock().read_dma_page(MPTSAS_DMA_SENSE_PAGE_IDX, 0, &mut dst[..take])?;
+        self.state.read().read_dma_page(MPTSAS_DMA_SENSE_PAGE_IDX, 0, &mut dst[..take])?;
         Ok(take)
     }
 
     pub fn read_data_dma(&self, dst: &mut [u8]) -> Result<usize, KernReturn> {
         if dst.is_empty() { return Ok(0); }
         let take = dst.len().min(MPTSAS_DMA_PAGE_BYTES);
-        self.state.lock().read_dma_page(MPTSAS_DMA_DATA_PAGE_IDX, 0, &mut dst[..take])?;
+        self.state.read().read_dma_page(MPTSAS_DMA_DATA_PAGE_IDX, 0, &mut dst[..take])?;
         Ok(take)
     }
 
@@ -260,7 +260,7 @@ impl PciMptsasController {
         if (op != MPTSAS_PROBE_OP_INQUIRY && op != MPTSAS_PROBE_OP_READ_CAPACITY10) || target_id >= MPTSAS_MAX_TARGETS {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.write_dma_page(MPTSAS_DMA_REQ_PAGE_IDX, MPTSAS_PROBE_TAG_SCRATCH_OFFSET, &probe_tag.to_le_bytes())?;
 
         let (ioc_status, product_or_blocks) = match op {

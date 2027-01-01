@@ -27,7 +27,7 @@ use bus_pcie::{
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -46,7 +46,7 @@ pub struct VirtioCryptoController {
     cipher_algo_l: u32,
     hash_algo: u32,
     telemetry_seqlock: SeqLock<VirtioCryptoTelemetry>,
-    state: IrqSpinLock<VirtioCryptoHwState>,
+    state: IrqRwLock<VirtioCryptoHwState>,
 }
 
 impl VirtioCryptoController {
@@ -102,7 +102,7 @@ impl VirtioCryptoController {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let hw_dir = match op_dir {
             0 => {
                 st.zero_based_op_dir = true;
@@ -135,7 +135,7 @@ impl VirtioCryptoController {
 
     /// Destroys an active cipher session via `VIRTIO_CRYPTO_CIPHER_DESTROY_SESSION` on `controlq`.
     pub fn destroy_session(&self, session_id: u64) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let companion = st
             .sessions
             .iter()
@@ -179,7 +179,7 @@ impl VirtioCryptoController {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let hw_algo = resolve_hw_cipher_algo(algo, self.cipher_algo_l);
         match st.submit_raw_cipher_data(opcode, hw_algo, session_id, iv, src, self.controlq_idx) {
             Ok(dst) => {
@@ -199,7 +199,7 @@ impl VirtioCryptoController {
     /// Programs PCIe MSI-X Entry 0 -> `(apic_id, vector)` and binds `dataq0` & `controlq`.
     pub fn enable_msix_interrupt_vector(&self, apic_id: u8, vector: u8) -> Result<(usize, u8), KernReturn> {
         let (cap_off, bir) = kfail(self.pci_dev.enable_msix_entry(0, apic_id, vector))?;
-        let st = self.state.lock();
+        let st = self.state.write();
         let mmio = st.common_bar_mmio.try_access().ok_or(KernReturn::Failure)?;
         let c_off = self.common_cfg_off;
         for q in [VQ_DATAQ0, self.controlq_idx] {
@@ -367,7 +367,7 @@ impl Driver<PciBus> for VirtioCryptoDriver {
             services_mask: caps.services_mask, max_dataqueues: caps.max_dataqueues,
             controlq_idx, cipher_algo_l: caps.cipher_algo_l, hash_algo: caps.hash_algo,
             telemetry_seqlock: SeqLock::new(snap_init),
-            state: IrqSpinLock::new(hw_state),
+            state: IrqRwLock::new(hw_state),
         });
         *self.bound_crypto.write() = Some(Arc::clone(&ctrl));
         self.bound_count.store(1, Ordering::Release);

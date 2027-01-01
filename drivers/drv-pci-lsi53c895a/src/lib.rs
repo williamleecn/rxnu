@@ -27,7 +27,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -45,7 +45,7 @@ pub struct PciLsi53c895aController {
     has_bar2_sram: bool,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<Lsi53cTelemetry>,
-    state: IrqSpinLock<Lsi53cHwState>,
+    state: IrqRwLock<Lsi53cHwState>,
 }
 
 impl PciLsi53c895aController {
@@ -84,7 +84,7 @@ impl PciLsi53c895aController {
             has_bar2_sram,
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -178,7 +178,7 @@ impl PciLsi53c895aController {
             has_bar2_sram,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(hw),
+            state: IrqRwLock::new(hw),
         }))
     }
 
@@ -240,15 +240,15 @@ impl PciLsi53c895aController {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn active_cmd_slot(&self) -> usize {
-        self.state.lock().cmd_slot
+        self.state.read().cmd_slot
     }
     #[inline]
     pub fn simulated_srst_pulses(&self) -> u32 {
-        self.state.lock().bar1.srst_pulses()
+        self.state.read().bar1.srst_pulses()
     }
     #[inline]
     pub fn initiator_id(&self) -> u8 {
@@ -272,11 +272,11 @@ impl PciLsi53c895aController {
     }
 
     pub fn read_reg_u8(&self, reg_offset: usize) -> Result<u8, KernReturn> {
-        self.state.lock().bar1.read_u8(reg_offset)
+        self.state.read().bar1.read_u8(reg_offset)
     }
 
     pub fn read_reg_u32(&self, reg_offset: usize) -> Result<u32, KernReturn> {
-        self.state.lock().bar1.read_u32(reg_offset)
+        self.state.read().bar1.read_u32(reg_offset)
     }
 
     pub fn read_staged_scripts_insn(&self, slot: usize) -> Result<LsiScriptsInsnWire, KernReturn> {
@@ -286,7 +286,7 @@ impl PciLsi53c895aController {
         let mut raw = [0u8; LsiScriptsInsnWire::SIZE];
         let off = LSI53C_SCRIPTS_RING_OFFSET + slot * LsiScriptsInsnWire::SIZE;
         self.state
-            .lock()
+            .read()
             .read_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, off, &mut raw)?;
         LsiScriptsInsnWire::decode(&raw).ok_or(KernReturn::Failure)
     }
@@ -298,7 +298,7 @@ impl PciLsi53c895aController {
         let mut raw = [0u8; LsiScsiCdbWire::SIZE];
         let off = LSI53C_CDB_RING_OFFSET + slot * LsiScsiCdbWire::SIZE;
         self.state
-            .lock()
+            .read()
             .read_dma_page(LSI53C_DMA_SCRIPTS_PAGE_IDX, off, &mut raw)?;
         LsiScsiCdbWire::decode(&raw).ok_or(KernReturn::Failure)
     }
@@ -309,7 +309,7 @@ impl PciLsi53c895aController {
         }
         let mut raw = [0u8; LsiScriptsInsnWire::SIZE];
         let off = LSI53C_SCRIPTS_RING_OFFSET + slot * LsiScriptsInsnWire::SIZE;
-        self.state.lock().bar2_sram.read_words(off, &mut raw)?;
+        self.state.read().bar2_sram.read_words(off, &mut raw)?;
         LsiScriptsInsnWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
@@ -319,7 +319,7 @@ impl PciLsi53c895aController {
         }
         let mut raw = [0u8; LsiScsiCdbWire::SIZE];
         let off = LSI53C_CDB_RING_OFFSET + slot * LsiScsiCdbWire::SIZE;
-        self.state.lock().bar2_sram.read_words(off, &mut raw)?;
+        self.state.read().bar2_sram.read_words(off, &mut raw)?;
         LsiScsiCdbWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
@@ -342,7 +342,7 @@ impl PciLsi53c895aController {
         if scsi_opcode == SCSI_OP_INVALID {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let slot = st.cmd_slot;
         let next_probes = st.snap.scripts_probes.saturating_add(1);
 

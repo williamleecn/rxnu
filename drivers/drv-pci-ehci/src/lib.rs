@@ -20,7 +20,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use sim_hw::{
@@ -41,7 +41,7 @@ pub struct PciEhciController {
     cap_len: u8,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<EhciTelemetry>,
-    state: IrqSpinLock<EhciHwState>,
+    state: IrqRwLock<EhciHwState>,
 }
 
 impl PciEhciController {
@@ -56,7 +56,7 @@ impl PciEhciController {
             cap_len: cap_len as u8,
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(EhciHwState {
+            state: IrqRwLock::new(EhciHwState {
                 bar0,
                 cap_len,
                 _dma_page: None,
@@ -125,7 +125,7 @@ impl PciEhciController {
             cap_len: cap_len as u8,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(EhciHwState {
+            state: IrqRwLock::new(EhciHwState {
                 bar0,
                 cap_len,
                 _dma_page: Some(dma_page),
@@ -171,7 +171,7 @@ impl PciEhciController {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn hci_version(&self) -> u16 {
@@ -199,7 +199,7 @@ impl PciEhciController {
 
     /// Samples Operational `FRINDEX & 0x3FFF` and increments `uframe_samples` in `SeqLock`.
     pub fn sample_microframe_index(&self) -> Result<u16, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let cap = st.cap_len;
         let uframe = (st.bar0.read_u32(cap + EHCI_OP_FRINDEX)? & EHCI_FRINDEX_MASK) as u16;
         self.audit_vtd_clean(&mut st)?;
@@ -210,7 +210,7 @@ impl PciEhciController {
 
     /// Reads Root Hub downstream port status register `BAR0 + cap_len + 0x44 + 4 * port_idx`.
     pub fn read_port_status(&self, port_idx: u8) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if port_idx >= st.snap.num_ports {
             return Err(KernReturn::InvalidArgument);
         }
@@ -225,7 +225,7 @@ impl PciEhciController {
         port_idx: u8,
     ) -> Result<[u8; USB_DEVICE_DESC_BYTES], KernReturn> {
         let use_hw_delay = self.vtd.is_some();
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if port_idx >= st.snap.num_ports {
             return Err(KernReturn::InvalidArgument);
         }

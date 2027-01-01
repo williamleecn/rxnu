@@ -5,6 +5,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 pub(super) const F_GETLK_DARWIN: i32 = 7;
 pub(super) const F_SETLK_DARWIN: i32 = 8;
@@ -48,12 +50,49 @@ type AdvisoryLockMap = BTreeMap<(usize, String), Vec<AdvisoryByteLock>>;
 
 const ADVISORY_LOCK_SHARDS: usize = 32;
 
+/// Global count of active advisory byte-range lock records across all 32 shards.
+/// Enables zero-lock O(1) empty fast-paths for `F_GETLK`/`F_OFD_GETLK` and unlock/sweep paths.
+static ACTIVE_ADVISORY_LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 #[repr(align(64))]
-struct AdvisoryLockShard(IrqSpinLock<AdvisoryLockMap>);
+struct AdvisoryLockShard {
+    locks: IrqRwLock<AdvisoryLockMap>,
+    count: AtomicUsize,
+}
+
+const _: () = assert!(core::mem::align_of::<AdvisoryLockShard>() == 64);
 
 impl AdvisoryLockShard {
     const fn new() -> Self {
-        Self(IrqSpinLock::new(BTreeMap::new()))
+        Self {
+            locks: IrqRwLock::new(BTreeMap::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[inline]
+fn saturating_sub_atomic(counter: &AtomicUsize, delta: usize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(delta);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[inline]
+fn update_lock_counts(shard: &AdvisoryLockShard, old_len: usize, new_len: usize) {
+    if new_len > old_len {
+        let delta = new_len - old_len;
+        shard.count.fetch_add(delta, Ordering::Release);
+        ACTIVE_ADVISORY_LOCK_COUNT.fetch_add(delta, Ordering::Release);
+    } else if old_len > new_len {
+        let delta = old_len - new_len;
+        saturating_sub_atomic(&shard.count, delta);
+        saturating_sub_atomic(&ACTIVE_ADVISORY_LOCK_COUNT, delta);
     }
 }
 
@@ -106,11 +145,11 @@ fn is_advisory_lock_live(vfs: &crate::vfs::RamFs, rec: &AdvisoryByteLock) -> boo
     if rec.owner_fds.strong_count() == 0 {
         return false;
     }
-    if vfs.exited_children.lock().contains_key(&rec.owner_pid) {
+    if vfs.exited_children.read().contains_key(&rec.owner_pid) {
         return false;
     }
     vfs.proc_signals
-        .lock()
+        .read()
         .get(&rec.owner_pid)
         .map(|m| m.sigs.strong_count() > 0)
         .unwrap_or(false)
@@ -293,13 +332,21 @@ pub(super) fn handle_fcntl_advisory_lock(
     let shard_idx = fnv1a_64_path_shard(&target_key);
     let map_key = (vfs_id, target_key);
 
+    let shard = &ADVISORY_BYTE_LOCKS[shard_idx];
+
     if is_getlk {
-        let conflict_opt = {
-            let mut table = ADVISORY_BYTE_LOCKS[shard_idx].0.lock();
+        let conflict_opt = if ACTIVE_ADVISORY_LOCK_COUNT.load(Ordering::Acquire) == 0
+            || shard.count.load(Ordering::Acquire) == 0
+        {
+            None
+        } else {
+            let table = shard.locks.read();
             let mut found = None;
-            if let Some(entries) = table.get_mut(&map_key) {
-                entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
+            if let Some(entries) = table.get(&map_key) {
                 for rec in entries.iter() {
+                    if !is_advisory_lock_live(&proc.vfs, rec) {
+                        continue;
+                    }
                     let owner_matches = if is_getlkpid && l_pid_in > 0 {
                         rec.owner_pid == l_pid_in as u32
                     } else {
@@ -317,9 +364,6 @@ pub(super) fn handle_fcntl_advisory_lock(
                         found = Some((rec.start, rec.end, rep_pid, rec.l_type));
                         break;
                     }
-                }
-                if entries.is_empty() {
-                    table.remove(&map_key);
                 }
             }
             found
@@ -349,15 +393,25 @@ pub(super) fn handle_fcntl_advisory_lock(
         return Ok(0);
     }
 
-    let mut table = ADVISORY_BYTE_LOCKS[shard_idx].0.lock();
+    if l_type == F_UNLCK_DARWIN
+        && (ACTIVE_ADVISORY_LOCK_COUNT.load(Ordering::Acquire) == 0
+            || shard.count.load(Ordering::Acquire) == 0)
+    {
+        return Ok(0);
+    }
+
+    let mut table = shard.locks.write();
     let mut entries = table.remove(&map_key).unwrap_or_default();
+    let old_len = entries.len();
     entries.retain(|r| is_advisory_lock_live(&proc.vfs, r));
 
     if l_type == F_UNLCK_DARWIN {
         let updated = subtract_owner_range(entries, owner, req_start, req_end);
+        let new_len = updated.len();
         if !updated.is_empty() {
             table.insert(map_key, updated);
         }
+        update_lock_counts(shard, old_len, new_len);
         return Ok(0);
     }
 
@@ -367,9 +421,11 @@ pub(super) fn handle_fcntl_advisory_lock(
             && locks_conflict(rec.l_type, l_type)
     });
     if has_conflict {
+        let new_len = entries.len();
         if !entries.is_empty() {
             table.insert(map_key, entries);
         }
+        update_lock_counts(shard, old_len, new_len);
         return Err(if is_timeout {
             Errno::Etimedout
         } else {
@@ -388,9 +444,11 @@ pub(super) fn handle_fcntl_advisory_lock(
         l_type,
     });
     let coalesced = coalesce_owner_locks(updated);
+    let new_len = coalesced.len();
     if !coalesced.is_empty() {
         table.insert(map_key, coalesced);
     }
+    update_lock_counts(shard, old_len, new_len);
     Ok(0)
 }
 

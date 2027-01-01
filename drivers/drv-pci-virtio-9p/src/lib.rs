@@ -32,7 +32,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -51,7 +51,7 @@ pub struct PciVirtio9pController {
     bar_index: usize,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<Virtio9pTelemetry>,
-    state: IrqSpinLock<Virtio9pHwState>,
+    state: IrqRwLock<Virtio9pHwState>,
 }
 
 pub type Virtio9pPciController = PciVirtio9pController;
@@ -83,7 +83,7 @@ impl PciVirtio9pController {
         Ok(Arc::new(Self {
             pci_dev: None, vtd: None, bdf: PciBdf { bus: effective_bus, device: 0, function: 0 },
             bar_index: VIRTIO_9P_BAR4_MMIO_INDEX, vtd_iova_active: false,
-            telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -146,7 +146,7 @@ impl PciVirtio9pController {
         let snap = hw.snap;
         Ok(Arc::new(Self {
             pci_dev: Some(Arc::clone(dev)), vtd: Some(Arc::clone(vtd)), bdf: dev.bdf, bar_index,
-            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqSpinLock::new(hw),
+            vtd_iova_active, telemetry_seqlock: SeqLock::new(snap), state: IrqRwLock::new(hw),
         }))
     }
 
@@ -206,11 +206,11 @@ impl PciVirtio9pController {
     #[inline] pub fn completed_rpcs(&self) -> u32 { self.telemetry_seqlock.read().completed_rpcs }
     #[inline] pub fn rpcs_completed(&self) -> u32 { self.completed_rpcs() }
     #[inline] pub fn mapped_bar_index(&self) -> usize { self.bar_index }
-    #[inline] pub fn is_compact_4k_mmio(&self) -> bool { self.state.lock().layout.compact_4k }
+    #[inline] pub fn is_compact_4k_mmio(&self) -> bool { self.state.read().layout.compact_4k }
     #[inline] pub fn is_vtd_iova_active(&self) -> bool { self.vtd_iova_active }
-    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.lock().last_vtd_fsts }
+    #[inline] pub fn last_vtd_fsts(&self) -> u32 { self.state.read().last_vtd_fsts }
     #[inline] pub fn last_root_qid(&self) -> P9QidWire { self.telemetry_seqlock.read().last_root_qid }
-    #[inline] pub fn page_bus_addrs(&self) -> [u64; VIRTIO_9P_DMA_PAGES] { self.state.lock().page_bus_addrs }
+    #[inline] pub fn page_bus_addrs(&self) -> [u64; VIRTIO_9P_DMA_PAGES] { self.state.read().page_bus_addrs }
     #[inline] pub fn telemetry_snapshot(&self) -> Virtio9pTelemetry { self.telemetry_seqlock.read() }
     #[inline] pub fn telemetry_sequence(&self) -> u64 { self.telemetry_seqlock.sequence() }
 
@@ -229,19 +229,19 @@ impl PciVirtio9pController {
 
     pub fn read_config_dma_mirror(&self) -> Result<Virtio9pConfigWire, KernReturn> {
         let mut raw = [0u8; Virtio9pConfigWire::SIZE];
-        self.state.lock().read_dma_page(VIRTIO_9P_DMA_PAYLOAD_PAGE_IDX, VIRTIO_9P_CFG_MIRROR_DMA_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(VIRTIO_9P_DMA_PAYLOAD_PAGE_IDX, VIRTIO_9P_CFG_MIRROR_DMA_OFFSET, &mut raw)?;
         Virtio9pConfigWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_last_req_header_dma(&self) -> Result<P9HeaderWire, KernReturn> {
         let mut raw = [0u8; P9HeaderWire::SIZE];
-        self.state.lock().read_dma_page(VIRTIO_9P_DMA_PAYLOAD_PAGE_IDX, VIRTIO_9P_REQ_DMA_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(VIRTIO_9P_DMA_PAYLOAD_PAGE_IDX, VIRTIO_9P_REQ_DMA_OFFSET, &mut raw)?;
         P9HeaderWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
     pub fn read_last_resp_header_dma(&self) -> Result<P9HeaderWire, KernReturn> {
         let mut raw = [0u8; P9HeaderWire::SIZE];
-        self.state.lock().read_dma_page(VIRTIO_9P_DMA_PAYLOAD_PAGE_IDX, VIRTIO_9P_RESP_DMA_OFFSET, &mut raw)?;
+        self.state.read().read_dma_page(VIRTIO_9P_DMA_PAYLOAD_PAGE_IDX, VIRTIO_9P_RESP_DMA_OFFSET, &mut raw)?;
         P9HeaderWire::decode(&raw).ok_or(KernReturn::Failure)
     }
 
@@ -264,7 +264,7 @@ impl PciVirtio9pController {
         let wire_msize = normalize_requested_msize(requested_msize).ok_or(KernReturn::InvalidArgument)?;
         match op {
             VIRTIO_9P_PROBE_OP_TVERSION => {
-                let mut st = self.state.lock();
+                let mut st = self.state.write();
                 let mut rver_buf = [0u8; VIRTIO_9P_RESP_MAX_BYTES];
                 let (rver, rver_len) = st.execute_tversion_vq0(wire_msize, &mut rver_buf)?;
                 self.audit_vtd_clean(&mut st)?;
@@ -280,7 +280,7 @@ impl PciVirtio9pController {
                 Ok((rver.msize, st.snap.completed_rpcs, digest))
             }
             VIRTIO_9P_PROBE_OP_ATTACH_CLUNK => {
-                let mut st = self.state.lock();
+                let mut st = self.state.write();
                 let mut rver_buf = [0u8; VIRTIO_9P_RESP_MAX_BYTES];
                 let (rver, rver_len) = st.execute_tversion_vq0(wire_msize, &mut rver_buf)?;
                 self.audit_vtd_clean(&mut st)?;
@@ -332,7 +332,7 @@ impl PciVirtio9pController {
     pub fn enable_msix_interrupt_vector(&self, apic_id: u8, vector: u8) -> Result<(usize, u8), KernReturn> {
         let dev = self.pci_dev.as_ref().ok_or(KernReturn::NotSupported)?;
         let (cap_off, bir) = kfail(dev.enable_msix_entry(0, apic_id, vector))?;
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let c_off = st.layout.common_off;
         st.bar4.write_u16(c_off + COMMON_CFG_Q_SELECT, VIRTIO_9P_VQ_REQUESTS)?;
         st.bar4.write_u16(c_off + COMMON_CFG_Q_MSIX, 0)?;

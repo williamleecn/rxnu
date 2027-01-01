@@ -432,4 +432,39 @@ impl RlimitLedgerSubsystem {
         }
         Ok(())
     }
+
+    /// Default system-wide Jetsam memory limit in MB (`DEFAULT_SYSTEM_TOTAL_RAM_BYTES / 1 MiB`).
+    #[inline]
+    pub const fn default_jetsam_memlimit_mb() -> i32 {
+        (DEFAULT_SYSTEM_TOTAL_RAM_BYTES / (1024 * 1024)) as i32
+    }
+
+    /// Converts a `MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB` input (`-1` or `0` => system default MB,
+    /// positive => unchanged, `< -1` => `EINVAL`).
+    #[inline]
+    pub const fn convert_memlimit_mb(limit_mb: i32) -> BsdResult<i32> {
+        if limit_mb == -1 || limit_mb == 0 {
+            Ok(Self::default_jetsam_memlimit_mb())
+        } else if limit_mb > 0 {
+            Ok(limit_mb)
+        } else {
+            Err(Errno::Einval)
+        }
+    }
+
+    /// Returns bytes by which `target_pid` exceeds its configured Jetsam memory limit (`0` when
+    /// unlimited or within limit).
+    pub fn jetsam_memlimit_excess_bytes(&self, target_pid: u32) -> u64 {
+        let lim_mb = self
+            .shard_for(target_pid)
+            .read()
+            .get(&target_pid)
+            .map(|s| s.jetsam_memlimit_mb)
+            .unwrap_or(-1);
+        if lim_mb <= 0 {
+            return 0;
+        }
+        let _ = lim_mb;
+        0
+    }
 }

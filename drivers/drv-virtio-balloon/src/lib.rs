@@ -27,7 +27,7 @@ use bus_pcie::{
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -44,7 +44,7 @@ pub struct VirtioBalloonController {
     must_tell_host: bool,
     stats_vq_active: bool,
     telemetry_seqlock: SeqLock<VirtioBalloonTelemetry>,
-    state: IrqSpinLock<VirtioBalloonHwState>,
+    state: IrqRwLock<VirtioBalloonHwState>,
 }
 
 impl VirtioBalloonController {
@@ -87,7 +87,7 @@ impl VirtioBalloonController {
 
     /// Reads `(num_pages, actual)` (`u32` LE requested target & actual 4 KiB pages) from `virtio_balloon_config`.
     pub fn read_target_actual_pages(&self) -> (u32, u32) {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if let Some((target, actual)) = st.read_cfg_pages() {
             if st.snap.target_pages != target || st.snap.actual_pages != actual {
                 st.snap.target_pages = target;
@@ -102,7 +102,7 @@ impl VirtioBalloonController {
 
     /// Writes `actual_pages` (`u32` LE) to `virtio_balloon_config.actual` (`CFG_ACTUAL_OFFSET = 4`).
     pub fn write_actual_pages(&self, actual_pages: u32) -> Result<(), KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         st.write_cfg_actual(actual_pages)?;
         if let Some((target, _)) = st.read_cfg_pages() {
             st.snap.target_pages = target;
@@ -117,7 +117,7 @@ impl VirtioBalloonController {
         if pfns.is_empty() {
             return Ok(0);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.inflate_vq.qsize == 0 {
             return Err(KernReturn::NotSupported);
         }
@@ -149,7 +149,7 @@ impl VirtioBalloonController {
         if pfns.is_empty() {
             return Ok(0);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.deflate_vq.qsize == 0 {
             return Err(KernReturn::NotSupported);
         }
@@ -181,7 +181,7 @@ impl VirtioBalloonController {
         if stats.is_empty() {
             return Ok(0);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if !st.stats_vq_active || st.stats_vq.qsize == 0 {
             return Err(KernReturn::NotSupported);
         }
@@ -208,7 +208,7 @@ impl VirtioBalloonController {
         vector: u8,
     ) -> Result<(usize, u8), KernReturn> {
         let (cap_off, bir) = kfail(self.pci_dev.enable_msix_entry(0, apic_id, vector))?;
-        let st = self.state.lock();
+        let st = self.state.write();
         let mmio = st
             .common_bar_mmio
             .try_access()

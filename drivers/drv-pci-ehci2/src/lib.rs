@@ -22,7 +22,7 @@ use rio_kit::{BusManager, Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable, SeqLock};
+use rxnu_hal::sync::{IrqRwLock, Revocable, SeqLock};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use sim_hw::{
@@ -44,7 +44,7 @@ pub struct PciEhci2Controller {
     cap_len: u8,
     vtd_iova_active: bool,
     telemetry_seqlock: SeqLock<Ehci2Telemetry>,
-    state: IrqSpinLock<Ehci2HwState>,
+    state: IrqRwLock<Ehci2HwState>,
 }
 
 impl PciEhci2Controller {
@@ -64,7 +64,7 @@ impl PciEhci2Controller {
             cap_len: cap_len as u8,
             vtd_iova_active: false,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(Ehci2HwState {
+            state: IrqRwLock::new(Ehci2HwState {
                 bar0,
                 cap_len,
                 _dma_pages: None,
@@ -160,7 +160,7 @@ impl PciEhci2Controller {
             cap_len: cap_len as u8,
             vtd_iova_active,
             telemetry_seqlock: SeqLock::new(snap),
-            state: IrqSpinLock::new(Ehci2HwState {
+            state: IrqRwLock::new(Ehci2HwState {
                 bar0,
                 cap_len,
                 _dma_pages: Some(dma_pages),
@@ -203,7 +203,7 @@ impl PciEhci2Controller {
     }
     #[inline]
     pub fn last_vtd_fsts(&self) -> u32 {
-        self.state.lock().last_vtd_fsts
+        self.state.read().last_vtd_fsts
     }
     #[inline]
     pub fn hci_version(&self) -> u16 {
@@ -231,7 +231,7 @@ impl PciEhci2Controller {
 
     /// Reads Root Hub downstream `PORTSC[port_idx]` (`BAR0 + cap_len + 0x44 + 4 * port_idx`).
     pub fn read_port_status(&self, port_idx: u8) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if port_idx >= st.snap.num_ports {
             return Err(KernReturn::InvalidArgument);
         }
@@ -244,7 +244,7 @@ impl PciEhci2Controller {
         if slot >= EHCI2_PERIODIC_FRAME_COUNT {
             return Err(KernReturn::InvalidArgument);
         }
-        let st = self.state.lock();
+        let st = self.state.read();
         let mut raw = [0u8; 4];
         st.read_dma_page(EHCI2_DMA_PAGE_PERIODIC_LIST, slot * 4, &mut raw)?;
         Ok(u32::from_le_bytes(raw))
@@ -252,7 +252,7 @@ impl PciEhci2Controller {
 
     /// Reads Operational `USBCMD`, `USBSTS`, `PERIODICLISTBASE`, `ASYNCLISTADDR`, `CONFIGFLAG`.
     pub fn read_operational_u32(&self, op_offset: usize) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let cap = st.cap_len;
         st.bar0.read_u32(cap + op_offset)
     }
@@ -260,7 +260,7 @@ impl PciEhci2Controller {
     /// Re-scans `FRINDEX` and `PORTSC[0..num_ports]`, updates `connected_mask`, increments
     /// `periodic_polls` in `SeqLock<Ehci2Telemetry>`, and returns `Ok(connected_mask)`.
     pub fn poll_periodic_schedule(&self) -> Result<u32, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         let cap = st.cap_len;
         let _frindex = st.bar0.read_u32(cap + EHCI2_OP_FRINDEX)? & EHCI2_FRINDEX_MASK;
         let mut connected_mask = 0u32;

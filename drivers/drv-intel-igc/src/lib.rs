@@ -19,7 +19,7 @@ use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -72,7 +72,7 @@ pub struct IgcController {
     link_speed_mbps: u32,
     tx_packets_atomic: AtomicU64,
     rx_packets_atomic: AtomicU64,
-    state: IrqSpinLock<IgcHwState>,
+    state: IrqRwLock<IgcHwState>,
 }
 
 impl IgcController {
@@ -104,7 +104,7 @@ impl IgcController {
         if frame.is_empty() || frame.len() > 2048 {
             return Err(KernReturn::InvalidArgument);
         }
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         for (i, &b) in frame.iter().enumerate() {
             st.tx_buf_io
                 .write_u8(i, b)
@@ -147,7 +147,7 @@ impl IgcController {
     }
 
     pub fn poll_receive_frame(&self) -> Option<Vec<u8>> {
-        let mut st = self.state.lock();
+        let mut st = self.state.try_write()?;
         let slot = st.rx_cur;
         let d_off = slot * 16;
         // Advanced RX Writeback: `[rss_info (64b), status_error (32b) | length (16b) | vlan (16b)]`
