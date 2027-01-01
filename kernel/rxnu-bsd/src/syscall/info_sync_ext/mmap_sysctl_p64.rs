@@ -61,7 +61,7 @@ impl XnuSyscallRouter {
                 if (flags & DARWIN_MAP_TPRO) != 0 && ((prot_raw & 0x04) != 0 || (prot_raw & 0x02) == 0) {
                     return Err(Errno::Eperm);
                 }
-                if is_anon && fd != -1 && (fd <= 0 || ((fd as u32) & !VM_FLAGS_MMAP_ANON_ALLOWED) != 0) {
+                if is_anon && fd != -1 && ((fd as u32) & !VM_FLAGS_MMAP_ANON_ALLOWED) != 0 {
                     return Err(Errno::Einval);
                 }
                 proc.vfs

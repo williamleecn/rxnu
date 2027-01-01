@@ -237,6 +237,39 @@ impl RamFs {
         String::from(norm)
     }
 
+    /// Returns `true` when `raw_path` is an active VFS mountpoint (XNU `VROOT || vnode_mountedhere`),
+    /// including `/` (`rootfs`), `/dev` (`devfs`), `/System/Volumes/Data`, FAT32, and dynamic HFS+/APFS mounts.
+    pub fn is_active_mountpoint(&self, raw_path: &str) -> bool {
+        let norm = normalize_vfs_path(raw_path).unwrap_or_else(|_| String::from(raw_path));
+        if norm == "/" || norm == "/dev" {
+            return true;
+        }
+        if self.has_data_volume_firmlinks() && norm == DATA_VOLUME_MOUNT_POINT {
+            return true;
+        }
+        let folded = self.fold_firmlink_path(&norm);
+        if self
+            .hfs_dynamic_mounts
+            .lock()
+            .iter()
+            .any(|(mp, _)| mp == &folded || mp == &norm)
+        {
+            return true;
+        }
+        if self
+            .apfs_dynamic_mounts
+            .lock()
+            .iter()
+            .any(|(mp, _)| mp == &folded || mp == &norm)
+        {
+            return true;
+        }
+        self.fat32_mounts
+            .lock()
+            .iter()
+            .any(|(mp, _)| mp == &folded || mp == &norm)
+    }
+
     pub fn fast_fsid0_for_path_ex(&self, raw_path: &str, follow_leaf: bool) -> i32 {
         let has_dyn =
             !self.apfs_dynamic_mounts.lock().is_empty() || self.has_dynamic_hfs_mounts();

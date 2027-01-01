@@ -183,7 +183,11 @@ impl RamFs {
                 b.push_u32(2, ATTR_DIR_ENTRYCOUNT, entry_cnt);
             }
             if (da & ATTR_DIR_MOUNTSTATUS) != 0 {
-                let mstat = u32::from(full_path == mnt.mnton);
+                // Per XNU `bsd/vfs/vfs_attrlist.c` (`(vp->v_flag & VROOT) || vnode_mountedhere(vp)`):
+                // report `DIR_MNTSTATUS_MNTPOINT` (`1`) even during `getattrlistbulk` (`NOCROSSMOUNT`)
+                // on mounted-on parent directories such as `/dev` in `/` or mounted volumes in `/Volumes`.
+                let mstat =
+                    u32::from(full_path == mnt.mnton || self.is_active_mountpoint(full_path));
                 b.push_u32(2, ATTR_DIR_MOUNTSTATUS, mstat);
             }
             if (da & ATTR_DIR_ALLOCSIZE) != 0 {

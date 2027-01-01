@@ -27,12 +27,19 @@ impl RamFs {
         } else {
             None
         };
-        let raw_path =
-            if objid == 2 && fsid0 == Some(0x0100_0010) && self.has_data_volume_firmlinks() {
-                String::from(crate::vfs::xattr_firmlink::DATA_VOLUME_MOUNT_POINT)
+        let raw_path = if objid == 2 {
+            if let Some(f) = fsid0 {
+                if let Some(ent) = self.active_mount_entries().into_iter().find(|e| e.fsid0 == f) {
+                    ent.mnton
+                } else {
+                    self.resolve_fsgetpath(objid)?
+                }
             } else {
                 self.resolve_fsgetpath(objid)?
-            };
+            }
+        } else {
+            self.resolve_fsgetpath(objid)?
+        };
         let path = if (options & FSOPT_NOFIRMLINKPATH) != 0 {
             self.getpath_nofirmlink(&raw_path)
         } else {

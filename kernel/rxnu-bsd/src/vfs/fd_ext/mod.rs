@@ -91,7 +91,15 @@ impl RamFs {
             .resolve_path_with_symlinks(raw_path, follow_leaf)
             .unwrap_or_else(|_| String::from(raw_path));
         let folded = self.fold_firmlink_path(&resolved);
-        self.bsd_flags.read().get(&folded).copied().unwrap_or(0)
+        if let Some(&flags) = self.bsd_flags.read().get(&folded) {
+            return flags;
+        }
+        // Per XNU `bsd/miscfs/devfs/devfs_vnops.c` (`devfs_getattr`): hide `/dev` root so Finder
+        // doesn't display `devfs` (`MNT_DONTBROWSE`) as a regular directory in `/`.
+        if folded == "/dev" {
+            return crate::vfs::consts::UF_HIDDEN_DARWIN;
+        }
+        0
     }
 
     pub fn set_path_owner(

@@ -446,3 +446,123 @@ fn test_dynamic_apfs_container_user_client_reports_real_space_and_volumes() {
     assert!(xml.contains("<key>disk9s1</key>"));
     assert!(xml.contains("11111111-2222-3333-4444-555555555555"));
 }
+
+#[test]
+fn test_mmap_anon_accepts_high_bit_darwin_vm_make_tag_and_rejects_extra_bits() {
+    use rxnu_bsd::syscall::{MAP_ANON, MAP_PRIVATE, SYS_MMAP};
+
+    let vfs = RamFs::new(false);
+    let proc = BsdProcess::spawn_new(42009, 501, Arc::clone(&vfs), false);
+    let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));
+    let router = XnuSyscallRouter::new(mig);
+    let mut stats = SyscallStats::default();
+
+    // `VM_MAKE_TAG(240)` (`0xF000_0000`, negative as signed `i32` — used by `MDPlistBytes` in Finder),
+    // `fd = 0`, and `fd = -1` MUST all succeed per XNU `bsd/kern/kern_mman.c`.
+    for tag_fd in [(-1i32) as u64, 0u64, (0xF000_0000u32 as i32) as u64, (0x8000_0002u32 as i32) as u64] {
+        let mut f = bsd_frame(SYS_MMAP, 0, 4096, 3, (MAP_PRIVATE | MAP_ANON) as u64);
+        f.arg4_r8 = tag_fd;
+        f.arg5_r9 = 0;
+        let res = router.dispatch(&proc, &f, &mut stats);
+        assert!(
+            matches!(res, SyscallAction::ReturnToUser(addr) if addr >= 0x1000),
+            "expected valid mmap addr for MAP_ANON fd=0x{:x}, got {res:?}",
+            tag_fd as u32
+        );
+    }
+
+    // Extra disallowed flag bits (e.g., `fd = 1` or `fd = -2`) MUST still return `EINVAL`.
+    for bad_fd in [1u64, (-2i32) as u64, 0x0000_0100u64] {
+        let mut f = bsd_frame(SYS_MMAP, 0, 4096, 3, (MAP_PRIVATE | MAP_ANON) as u64);
+        f.arg4_r8 = bad_fd;
+        f.arg5_r9 = 0;
+        let res = router.dispatch(&proc, &f, &mut stats);
+        assert!(
+            matches!(res, SyscallAction::ReturnBsdError(code) if code == Errno::Einval.code()),
+            "expected EINVAL for disallowed MAP_ANON fd=0x{:x}, got {res:?}",
+            bad_fd as u32
+        );
+    }
+}
+
+#[test]
+fn test_devfs_mountstatus_uf_hidden_and_fsgetpath() {
+    use rxnu_bsd::vfs::attrlist::AttrListReq;
+    use rxnu_bsd::vfs::attrlist_consts::{
+        ATTR_CMN_FLAGS, ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS, ATTR_DIR_MOUNTSTATUS,
+    };
+    use rxnu_bsd::vfs::consts::UF_HIDDEN_DARWIN;
+
+    let vfs = RamFs::new(false);
+    assert!(vfs.is_active_mountpoint("/"));
+    assert!(vfs.is_active_mountpoint("/dev"));
+    assert!(!vfs.is_active_mountpoint("/tmp"));
+    assert_eq!(vfs.get_path_bsd_flags("/dev", false), UF_HIDDEN_DARWIN);
+
+    // `getattrlistbulk("/")` MUST report `DIR_MNTSTATUS_MNTPOINT = 1` and `UF_HIDDEN` for `dev`,
+    // matching XNU `vfs_attrlist.c` (`vnode_mountedhere`) and `devfs_vnops.c` (`devfs_getattr`).
+    let proc = BsdProcess::spawn_new(42010, 501, Arc::clone(&vfs), false);
+    let root_fd = proc.fds.lock().open("/", O_RDONLY).unwrap();
+    let alp = AttrListReq {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_FLAGS,
+        volattr: 0,
+        dirattr: ATTR_DIR_MOUNTSTATUS,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut found_dev = false;
+    loop {
+        let (buf, cnt) = proc
+            .fds
+            .lock()
+            .read_getattrlistbulk(root_fd, &alp, 8192, 0)
+            .unwrap();
+        if cnt == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        for _ in 0..cnt {
+            let rec_len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let ret_dir = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap());
+            let name_rel = i32::from_le_bytes(buf[off + 24..off + 28].try_into().unwrap());
+            let name_len = u32::from_le_bytes(buf[off + 28..off + 32].try_into().unwrap()) as usize;
+            let name_start = ((off + 24) as isize + name_rel as isize) as usize;
+            let name_bytes = &buf[name_start..name_start + name_len];
+            let name_end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_len);
+            let name = core::str::from_utf8(&name_bytes[..name_end]).unwrap();
+            let flags = u32::from_le_bytes(buf[off + 32..off + 36].try_into().unwrap());
+            if name == "dev" {
+                assert_ne!(ret_dir & ATTR_DIR_MOUNTSTATUS, 0);
+                let mstat = u32::from_le_bytes(buf[off + 36..off + 40].try_into().unwrap());
+                assert_eq!(mstat, 1, "dev must report DIR_MNTSTATUS_MNTPOINT = 1");
+                assert_ne!(flags & UF_HIDDEN_DARWIN, 0, "dev must report UF_HIDDEN");
+                found_dev = true;
+            }
+            off += rec_len;
+        }
+    }
+    assert!(found_dev, "expected 'dev' entry in getattrlistbulk(\"/\")");
+
+    // `fsgetpath(fsid=devfs, objid=2)` MUST resolve to `"/dev"`.
+    let va = proc
+        .task
+        .vm
+        .lock()
+        .map_mach_vm_anonymous_lazy(0x4F20_0000, false, true, 4096, 0, VmProt::RW)
+        .unwrap();
+    let fsid_va = va;
+    let out_va = va + 0x40;
+    {
+        let mut fsid_bytes = [0u8; 8];
+        fsid_bytes[0..4].copy_from_slice(&0x0200_0001i32.to_le_bytes());
+        fsid_bytes[4..8].copy_from_slice(&0x13u32.to_le_bytes());
+        proc.task.vm.lock().write_user_bytes(fsid_va, &fsid_bytes).unwrap();
+    }
+    let n = vfs
+        .handle_sys_fsgetpath(&proc, out_va, 256, fsid_va, 2, 0)
+        .unwrap() as usize;
+    let raw = proc.task.vm.lock().read_user_bytes(out_va, n).unwrap();
+    assert_eq!(&raw, b"/dev\0");
+}
