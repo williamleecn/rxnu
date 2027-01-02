@@ -54,7 +54,7 @@ impl XnuSyscallRouter {
             if workq_live && requesting_events {
                 let bound_kq = proc
                     .workloop_kqueues
-                    .lock()
+                    .read()
                     .get(&wl_id)
                     .filter(|kq| cur_tid.is_some_and(|t| t != 0 && kq.bound_servicer_tid() == t))
                     .cloned();

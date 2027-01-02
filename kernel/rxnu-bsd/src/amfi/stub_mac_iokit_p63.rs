@@ -160,7 +160,7 @@ impl UserClient for AppleMobileFileIntegrityUserClient {
                 }
                 let mut cdh = [0u8; CS_CDHASH_LEN];
                 cdh.copy_from_slice(args.struct_in);
-                let trusted = self.inner.trusted_cdhashes.lock().contains(&cdh);
+                let trusted = self.inner.trusted_cdhashes.read().contains(&cdh);
                 args.scalars_out.push(u64::from(trusted));
                 Ok(())
             }

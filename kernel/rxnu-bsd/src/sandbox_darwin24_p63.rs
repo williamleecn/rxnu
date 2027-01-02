@@ -200,7 +200,7 @@ pub(super) fn evaluate_darwin24_container_selector(
             let canon = canonicalize_seatbelt_path(&vpath);
             let is_prot = global_sandbox()
                 .protected_app_containers
-                .lock()
+                .read()
                 .contains(&canon);
             if out_ptr >= 0x1000 {
                 let flags: u64 = if is_prot { 1 } else { 0 };

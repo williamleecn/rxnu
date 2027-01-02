@@ -27,6 +27,7 @@ pub mod vm_compressor_wkdm_lz4_darwin25;
 pub mod pmap_cs_swap_pager_darwin25;
 pub mod voucher;
 pub mod voucher_consts;
+pub mod voucher_taskident_traptelem_mementry_darwin25;
 pub mod wire;
 pub mod ipc_rights;
 mod ipc_space_p63;

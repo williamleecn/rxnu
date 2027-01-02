@@ -156,7 +156,7 @@ impl PthreadCwdCancelSubsystem {
         if gs != 0 {
             if let Some(t) = proc
                 .threads
-                .lock()
+                .read()
                 .iter()
                 .find(|t| t.active && t.user_gs_base == gs)
             {

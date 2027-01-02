@@ -296,6 +296,11 @@ impl<K: Ord> TrackedRwSet<K> {
     }
 
     #[inline]
+    pub(crate) fn read(&self) -> &Self {
+        self
+    }
+
+    #[inline]
     pub(crate) fn lock(&self) -> TrackedRwSetProxy<'_, K> {
         TrackedRwSetProxy { set: self }
     }
@@ -306,6 +311,7 @@ pub(crate) struct TrackedRwSetProxy<'a, K: Ord> {
 }
 
 impl<K: Ord> TrackedRwSetProxy<'_, K> {
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn contains(&self, key: &K) -> bool {
         self.set.contains(key)

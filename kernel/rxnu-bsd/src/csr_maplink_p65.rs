@@ -18,7 +18,7 @@ impl CsrMaplinkSubsystem {
         proc: &BsdProcess,
         frame: &SyscallFrame,
     ) -> BsdResult<i64> {
-        if proc.shared_region.lock().disallow_map_with_linking {
+        if proc.shared_region.read().disallow_map_with_linking {
             return Err(Errno::Einval);
         }
         let regions_va = frame.arg0_rdi;

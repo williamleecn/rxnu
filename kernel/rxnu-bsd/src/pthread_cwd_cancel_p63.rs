@@ -103,7 +103,7 @@ impl PthreadCwdCancelSubsystem {
         let self_port_key = proc.thread_self_port.raw() as u64;
         let matches_other_tid = proc
             .threads
-            .lock()
+            .read()
             .iter()
             .any(|t| t.active && t.tid == target_key && t.tid != active_tid);
         let is_self_alias = (!matches_other_tid

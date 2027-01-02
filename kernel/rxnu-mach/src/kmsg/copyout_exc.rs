@@ -232,7 +232,7 @@ pub fn copyout_mach_message_with_trailer(
     let msg_seqno = if max_trailer_len >= 12 && local_member_port != PortName::NULL {
         receiver
             .ipc
-            .lock()
+            .read()
             .lookup_receive_only(local_member_port)
             .map(|p| p.seqno().saturating_sub(1))
             .unwrap_or(0)

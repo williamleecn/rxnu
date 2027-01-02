@@ -60,7 +60,7 @@ impl SmpPreemptBalancer {
                         | ClutchProcRole::LanguageChooser
                         | ClutchProcRole::ForegroundAquaUtility
                         | ClutchProcRole::IdleDaemon
-                ) && t.proc.ctty_dev.lock().as_deref().is_some_and(is_interactive_tty_path));
+                ) && t.proc.ctty_dev.read().as_deref().is_some_and(is_interactive_tty_path));
             if has_ctty {
                 ctty_pids.insert(pid);
                 if sid > 1 {

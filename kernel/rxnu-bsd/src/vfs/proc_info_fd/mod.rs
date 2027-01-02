@@ -98,7 +98,7 @@ impl RamFs {
         match flavor {
             PROC_PIDLISTFDS => {
                 let items: Vec<(i32, u32)> = if let Some(fds_arc) = meta.fds.upgrade() {
-                    fds_arc.lock().table.iter().map(|(&fd, ent)| (fd, fdtype_for_entry(&ent.file.entry))).collect()
+                    fds_arc.read().table.iter().map(|(&fd, ent)| (fd, fdtype_for_entry(&ent.file.entry))).collect()
                 } else {
                     Vec::new()
                 };

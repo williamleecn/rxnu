@@ -77,7 +77,7 @@ pub(in crate::vfs::proc_info_fd) fn query_proc_pidfd_guard_or_channel_info(
     buffersize: usize,
 ) -> BsdResult<(Vec<u8>, i64)> {
     let fds_arc = meta.fds.upgrade().ok_or(Errno::Ebadf)?;
-    let ent = fds_arc.lock().clone_fd_entry(fd)?;
+    let ent = fds_arc.read().clone_fd_entry(fd)?;
 
     match flavor {
         PROC_PIDFDGUARDINFO => {

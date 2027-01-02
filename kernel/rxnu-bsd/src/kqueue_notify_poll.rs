@@ -571,7 +571,7 @@ impl KqueueInstance {
             if !self.has_in_flight_oneshots()
                 || !self
                     .in_flight_oneshots
-                    .lock()
+                    .read()
                     .iter()
                     .any(|&(_, f, id, ud, _)| f == EVFILT_MACHPORT && id == ident && ud == udata)
             {

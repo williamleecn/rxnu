@@ -179,7 +179,7 @@ impl XnuSyscallRouter {
                                 if proc.may_have_deliverable_signal_lockfree()
                                     && proc
                                         .signals
-                                        .lock()
+                                        .read()
                                         .has_deliverable_for_thread(proc.pid, active_tid)
                                 {
                                     return Err(Errno::Eintr);

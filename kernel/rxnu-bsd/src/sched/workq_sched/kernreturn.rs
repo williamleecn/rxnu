@@ -102,7 +102,7 @@ impl SchedulerInner {
                         let woke = t
                             .proc
                             .workloop_kqueues
-                            .lock()
+                            .read()
                             .get(&wl_id)
                             .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
                         if woke {
@@ -142,7 +142,7 @@ impl SchedulerInner {
                 let woke = t
                     .proc
                     .workloop_kqueues
-                    .lock()
+                    .read()
                     .get(&wl_id)
                     .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
                 if woke {
@@ -376,7 +376,7 @@ impl SchedulerInner {
                     if !changes.is_empty() {
                         let target_kq = match prev_owner {
                             WorkqOwner::Workloop(kqid) => {
-                                proc.workloop_kqueues.lock().get(&kqid).cloned()
+                                proc.workloop_kqueues.read().get(&kqid).cloned()
                             }
                             _ => Some(Arc::clone(&proc.workq_kqueue.read())),
                         };
@@ -570,7 +570,7 @@ impl SchedulerInner {
                                     let woke = t
                                         .proc
                                         .workloop_kqueues
-                                        .lock()
+                                        .read()
                                         .get(&wl_id)
                                         .map_or(true, |kq| {
                                             kq.try_consume_workloop_sync_wake(waiter_ident)

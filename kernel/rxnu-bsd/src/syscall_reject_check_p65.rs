@@ -37,7 +37,7 @@ impl SyscallRejectSubsystem {
 
         let tid = proc
             .threads
-            .lock()
+            .read()
             .first()
             .map(|t| t.tid)
             .unwrap_or(proc.pid as u64);

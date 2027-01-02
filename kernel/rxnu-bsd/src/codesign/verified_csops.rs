@@ -308,7 +308,7 @@ pub fn evaluate_csops_syscall(
             if user_size < 4 {
                 return Err(Errno::Erange);
             }
-            let st = target_sig.lock().status_flags;
+            let st = target_sig.read().status_flags;
             write_user(&st.to_le_bytes())?;
             Ok(0)
         }
@@ -337,7 +337,7 @@ pub fn evaluate_csops_syscall(
             if user_size < CS_CDHASH_LEN {
                 return Err(Errno::Erange);
             }
-            let cdh = target_sig.lock().cdhash;
+            let cdh = target_sig.read().cdhash;
             write_user(&cdh)?;
             Ok(0)
         }
@@ -356,16 +356,16 @@ pub fn evaluate_csops_syscall(
             blob.push(0);
             copy_cs_blob(&blob)
         }
-        CS_OPS_ENTITLEMENTS_BLOB => match target_sig.lock().xml_entitlements_blob.clone() {
+        CS_OPS_ENTITLEMENTS_BLOB => match target_sig.read().xml_entitlements_blob.clone() {
             Some(b) => copy_cs_blob(&b),
             None => Err(Errno::Einval),
         },
-        CS_OPS_DER_ENTITLEMENTS_BLOB => match target_sig.lock().der_entitlements_blob.as_ref().map(Arc::clone) {
+        CS_OPS_DER_ENTITLEMENTS_BLOB => match target_sig.read().der_entitlements_blob.as_ref().map(Arc::clone) {
             Some(b) => copy_cs_blob(&b),
             None => Err(Errno::Einval),
         },
         CS_OPS_BLOB => {
-            let b = Arc::clone(&target_sig.lock().raw_superblob);
+            let b = Arc::clone(&target_sig.read().raw_superblob);
             if b.is_empty() { Err(Errno::Einval) } else { copy_cs_blob(&b) }
         }
         CS_OPS_PIDOFFSET => {
@@ -385,7 +385,7 @@ pub fn evaluate_csops_syscall(
         CS_OPS_CLEAR_LV => { if !is_self_or_root { return Err(Errno::Eperm); } target_sig.lock().status_flags &= !CS_REQUIRE_LV; Ok(0) }
         CS_OPS_VALIDATION_CATEGORY => {
             if user_size < 4 { return Err(Errno::Erange); }
-            let st = target_sig.lock().status_flags;
+            let st = target_sig.read().status_flags;
             let cat: u32 = if (st & CS_PLATFORM_BINARY) != 0 {
                 CS_VALIDATION_CATEGORY_PLATFORM
             } else if (st & CS_DEV_CODE) != 0 {
@@ -401,7 +401,7 @@ pub fn evaluate_csops_syscall(
         CS_OPS_CDHASH_WITH_INFO => {
             if user_size < CS_CDHASH_LEN + 4 { return Err(Errno::Erange); }
             let mut out = [0u8; CS_CDHASH_LEN + 4];
-            out[..CS_CDHASH_LEN].copy_from_slice(&target_sig.lock().cdhash);
+            out[..CS_CDHASH_LEN].copy_from_slice(&target_sig.read().cdhash);
             out[CS_CDHASH_LEN..].copy_from_slice(&(CS_HASHTYPE_SHA256 as u32).to_le_bytes());
             write_user(&out)?;
             Ok(0)

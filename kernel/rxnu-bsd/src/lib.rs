@@ -376,3 +376,4 @@ pub mod eventhandler_fileport_imageboot_darwin25;
 pub mod coalition_fcntl_triage_sfi_darwin25;
 pub mod memmaint_uuidpol_txm_darwin25;
 pub mod ucred_priv_unpcb_uxexc_darwin25;
+pub mod sockfilter_mcache_sbuf_lockf_darwin25;

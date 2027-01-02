@@ -152,7 +152,7 @@ impl RamFs {
         };
 
         {
-            let dyn_g = self.hfs_dynamic_mounts.lock();
+            let dyn_g = self.hfs_dynamic_mounts.read();
             if dyn_g
                 .iter()
                 .any(|(mp, m)| mp == &mount_key || m.bsd_dev == bsd_name)

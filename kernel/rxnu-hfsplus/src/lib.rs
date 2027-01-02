@@ -30,6 +30,7 @@ pub mod unicode;
 pub mod unicode_decomp_keycmp_spec;
 mod volume_io;
 pub mod xattr_decmpfs;
+pub mod decmpfs_hfs_transparent_spec;
 pub use self::cache::{
     shard_idx_pair_u32, shard_idx_parent_name, shard_idx_str, shard_idx_u64,
     HfsPlusCacheShardLayout, HFSPLUS_CACHE_SHARDS,

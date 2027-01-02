@@ -45,7 +45,7 @@ impl ProcFdInfoExtSubsystem {
             let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
             (meta.fds.upgrade().ok_or(Errno::Ebadf)?, meta.task.upgrade())
         };
-        let ent = fds_arc.lock().clone_fd_entry(fd)?;
+        let ent = fds_arc.read().clone_fd_entry(fd)?;
         Ok((ent, task_opt))
     }
 
@@ -173,7 +173,7 @@ impl ProcFdInfoExtSubsystem {
                             meta.fds.upgrade()
                         };
                         match fds_arc {
-                            Some(fa) => Self::encode_fdtable_fds_raw(&fa.lock()),
+                            Some(fa) => Self::encode_fdtable_fds_raw(&fa.read()),
                             None => Vec::new(),
                         }
                     };

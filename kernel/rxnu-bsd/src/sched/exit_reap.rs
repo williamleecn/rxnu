@@ -54,7 +54,7 @@ pub(crate) fn notify_proc_all_kqueues_exit(
     target.fds.read().notify_kqueues_proc_exit(exited_pid, enc_status);
     target.workq_kqueue.read().notify_proc_exit(exited_pid, enc_status);
     let workloops: Vec<Arc<crate::kqueue::KqueueInstance>> =
-        target.workloop_kqueues.lock().values().cloned().collect();
+        target.workloop_kqueues.read().values().cloned().collect();
     for kq in workloops {
         kq.notify_proc_exit(exited_pid, enc_status);
     }

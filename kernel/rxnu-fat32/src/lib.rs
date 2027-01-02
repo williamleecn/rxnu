@@ -20,6 +20,7 @@ pub mod gpt_hybrid_mbr_sync_spec;
 pub mod lfn;
 pub mod udf_ecma167_spec;
 pub mod vfat_lfn_ucs2_shortname_spec;
+pub mod disktab_dkstat_appleraid_spec;
 
 mod cluster_dir;
 

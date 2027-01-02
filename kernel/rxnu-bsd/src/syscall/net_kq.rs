@@ -274,7 +274,7 @@ impl XnuSyscallRouter {
                     let fd = frame.arg0_rdi as i32;
                     let v6_sid = proc
                         .fds
-                        .lock()
+                        .read()
                         .get_socket_id(fd)
                         .ok()
                         .filter(|&sid| proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid));
@@ -293,7 +293,7 @@ impl XnuSyscallRouter {
                     let fd = frame.arg0_rdi as i32;
                     let v6_sid = proc
                         .fds
-                        .lock()
+                        .read()
                         .get_socket_id(fd)
                         .ok()
                         .filter(|&sid| proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid));

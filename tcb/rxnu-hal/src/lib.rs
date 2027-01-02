@@ -29,6 +29,7 @@ pub mod x86_lbr_ucode_iopb_mp_events_darwin25;
 pub mod x86_mtrr_pcid_mca_vmx_darwin25;
 pub mod x86_seg_fpu_msr_darwin25;
 pub mod x86_topology_caps_hibernate_ldt_darwin25;
+pub mod x86_affinity_entropy_vidconsole_darwin25;
 
 pub use rxnu_boot_proto as boot_proto;
 

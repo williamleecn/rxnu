@@ -155,7 +155,6 @@ impl SyncedInFlightOneshots {
         }
     }
 
-    #[allow(dead_code)]
     #[inline]
     fn read(&self) -> IrqRwReadGuard<'_, Vec<(u64, i16, u64, u64, bool)>> {
         self.inner.read()

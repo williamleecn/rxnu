@@ -159,7 +159,7 @@ pub fn handle_fcntl_sparse_block_op(
             }
             let (_, path, buf, _, _) = proc
                 .fds
-                .lock()
+                .read()
                 .get_regular_file_backing(fd)
                 .ok_or(Errno::Einval)?;
             let bytes_alloc = align_up_4k(raw_len);
@@ -201,7 +201,7 @@ pub fn handle_fcntl_sparse_block_op(
             }
             let (_, path, buf, cache_id, mode) = proc
                 .fds
-                .lock()
+                .read()
                 .get_regular_file_backing(fd)
                 .ok_or(Errno::Einval)?;
             let zeroed = {
@@ -238,7 +238,7 @@ pub fn handle_fcntl_sparse_block_op(
             }
             let _ = proc
                 .fds
-                .lock()
+                .read()
                 .get_regular_file_backing(fd)
                 .ok_or(Errno::Einval)?;
             proc.vfs.volfs_sparse.record_trim(fta.fta_length as u64);
