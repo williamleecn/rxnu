@@ -28,6 +28,7 @@ pub mod ipv6_pfsystem;
 pub mod nd6_mld6_igmp_darwin25;
 pub mod pf;
 pub mod pf_consts;
+pub mod tcp_fsm_icmp_dlil_darwin25;
 pub mod wire_proto;
 
 pub use consts::*;

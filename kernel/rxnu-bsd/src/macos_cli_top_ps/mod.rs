@@ -213,7 +213,7 @@ pub fn snapshot_single_live_proc(vfs: &RamFs, pid: u32) -> BsdResult<LiveProcInt
     if let Some(m) = live_meta {
         return Ok(snapshot_live_proc_row(vfs, pid, &m));
     }
-    let z = vfs.exited_children.lock().get(&pid).copied().ok_or(Errno::Esrch)?;
+    let z = vfs.exited_children.get_copied(pid).ok_or(Errno::Esrch)?;
     let (_, gid, raw_comm) = vfs
         .exited_dirty
         .lock()

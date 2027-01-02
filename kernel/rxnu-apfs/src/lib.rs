@@ -45,6 +45,7 @@ pub mod native_spaceman;
 pub mod native_volume;
 mod native_volume_cache;
 mod native_volume_read;
+pub mod spaceman_bitmap_spec;
 mod streaming_builder;
 
 mod btree_walk_p65;

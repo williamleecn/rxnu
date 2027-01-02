@@ -10,6 +10,8 @@ pub use boot_splash::*;
 pub mod acpi_tables;
 pub use self::acpi_tables::*;
 
+pub mod apple_nvram_efi_guid_spec;
+
 /// `"RXNUBOOT"` in big-endian ASCII (`0x5258_4E55_424F_4F54`).
 pub const RXNU_BOOT_MAGIC: u64 = 0x5258_4E55_424F_4F54;
 pub const RXNU_BOOT_PROTO_VERSION: u32 = 1;

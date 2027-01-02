@@ -60,6 +60,7 @@ pub mod exc_mig;
 mod host_pset_mig;
 mod iosurface_connect_mig;
 mod launchd_mach_mig;
+pub mod mach_defs_remaining_darwin25;
 mod mach_port_space_mig;
 mod nvram_mig;
 mod registry_mig;

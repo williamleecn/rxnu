@@ -55,6 +55,7 @@ pub mod pf_dev; pub mod fsevents; pub mod fsevents_consts; pub mod fsctl_apfs_vo
 pub mod pathconf_vfsnspace_p65; pub mod oslog; pub mod oslog_consts; pub mod proc_info_fd;
 mod proc_meta_sig;
 mod proc_wait;
+mod synced_exited_children;
 pub mod posix_shm;
 pub mod tty_sshd;
 pub mod attrlist;
@@ -425,7 +426,7 @@ pub struct RamFs {
     pub net_stack: Arc<NetStack>,
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
-    pub(crate) exited_children: RwLockCompat<BTreeMap<u32, ExitedChildInfo>>,
+    pub(crate) exited_children: synced_exited_children::SyncedExitedChildren,
     #[allow(clippy::type_complexity)]
     pub(crate) exited_dirty: RwLockCompat<BTreeMap<u32, (u32, u32, String)>>,
     pub(crate) proc_signals: RwLockCompat<BTreeMap<u32, RegisteredProcMeta>>,
@@ -597,7 +598,7 @@ impl RamFs {
             net_stack,
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
-            exited_children: RwLockCompat::new(BTreeMap::new()),
+            exited_children: synced_exited_children::SyncedExitedChildren::new(),
             #[allow(clippy::type_complexity)]
             exited_dirty: RwLockCompat::new(BTreeMap::new()),
             proc_signals: RwLockCompat::new(BTreeMap::new()),

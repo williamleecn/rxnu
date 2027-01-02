@@ -145,7 +145,7 @@ fn is_advisory_lock_live(vfs: &crate::vfs::RamFs, rec: &AdvisoryByteLock) -> boo
     if rec.owner_fds.strong_count() == 0 {
         return false;
     }
-    if vfs.exited_children.read().contains_key(&rec.owner_pid) {
+    if vfs.exited_children.contains_pid(rec.owner_pid) {
         return false;
     }
     vfs.proc_signals

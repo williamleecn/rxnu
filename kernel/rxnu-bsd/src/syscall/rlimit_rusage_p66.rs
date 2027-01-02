@@ -256,13 +256,16 @@ pub fn encode_darwin_rusage64(proc: &BsdProcess, who: i32) -> BsdResult<[u8; DAR
         write_i64_le(&mut ru, RU_OFF_NVCSW, nvcsw as i64);
         write_i64_le(&mut ru, RU_OFF_NIVCSW, nivcsw as i64);
     } else {
-        let child_count = proc
-            .vfs
-            .exited_children
-            .lock()
-            .values()
-            .filter(|c| c.ppid == proc.pid)
-            .count() as i64;
+        let child_count = if proc.vfs.exited_children.is_empty_lockfree() {
+            0
+        } else {
+            proc.vfs
+                .exited_children
+                .read()
+                .values()
+                .filter(|c| c.ppid == proc.pid)
+                .count() as i64
+        };
         if child_count > 0 {
             let user_us = child_count.saturating_mul(1_000);
             let sys_us = child_count.saturating_mul(500);

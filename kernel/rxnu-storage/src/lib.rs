@@ -13,6 +13,8 @@ pub use self::gpt_p63::*;
 pub mod block_proto_consts;
 pub use self::block_proto_consts::*;
 
+pub mod apm_hybrid_dmg_spec;
+
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;

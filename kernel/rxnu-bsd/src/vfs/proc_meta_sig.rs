@@ -81,12 +81,12 @@ impl RamFs {
         match callnum {
             2 => {
                 let g = self.proc_signals.read();
-                if matches!(flavor, 24 | 25) && self.exited_children.read().contains_key(&(pid as u32)) {
+                if matches!(flavor, 24 | 25) && self.exited_children.contains_pid(pid as u32) {
                     return Err(Errno::Enoent);
                 }
                 let Some(m) = g.get(&(pid as u32)).filter(|m| m.sigs.strong_count() > 0) else {
                     drop(g);
-                    if self.exited_children.read().contains_key(&(pid as u32))
+                    if self.exited_children.contains_pid(pid as u32)
                         && matches!(flavor, 24 | 25)
                     {
                         return Err(Errno::Enoent);

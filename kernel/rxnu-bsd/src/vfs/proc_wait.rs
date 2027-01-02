@@ -10,6 +10,9 @@ impl RamFs {
         req_pid: i32,
         peek_only: bool,
     ) -> Option<ExitedChildInfo> {
+        if self.exited_children.is_empty_lockfree() {
+            return None;
+        }
         if peek_only {
             let g = self.exited_children.read();
             return g
@@ -74,7 +77,7 @@ impl RamFs {
     }
 
     pub fn peek_exited_or_missing_proc_wstatus(&self, pid: u32) -> Option<i32> {
-        if let Some(info) = self.exited_children.read().get(&pid) {
+        if let Some(info) = self.exited_children.get_copied(pid) {
             return Some(info.wstatus);
         }
         (!self.proc_signals.read().contains_key(&pid)).then_some(0)
