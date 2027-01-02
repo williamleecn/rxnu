@@ -16,6 +16,7 @@ pub mod iommu;
 pub mod kmod;
 pub mod mm;
 pub mod smp_tlb;
+pub mod smr_epoch_pqueue_remotetime_darwin25;
 pub mod sparse_mm;
 pub mod sync;
 pub mod sync_consts;

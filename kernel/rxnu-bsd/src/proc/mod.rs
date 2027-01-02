@@ -104,6 +104,7 @@ pub struct FastPlainReq {
 /// `WQOPS_QUEUE_REQTHREADS` / `WQOPS_THREAD_RETURN` from `GLOBAL_PREEMPT_SCHED`.
 pub mod synced_workq_fast;
 pub use synced_workq_fast::SyncedWorkqFast;
+pub mod pthread_workq_priority_darwin25;
 
 #[derive(Debug, Default)]
 pub struct ProcFastWorkq {

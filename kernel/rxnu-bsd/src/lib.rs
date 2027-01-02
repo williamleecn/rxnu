@@ -370,3 +370,4 @@ pub mod vfs_conditioner_exclave_darwin25;
 pub mod exec_imgp_soflow_buf_darwin25;
 pub mod cprotect_lockdown_tombstone_darwin25;
 pub mod fsevents_preoslog_msgbuf_overrides_darwin25;
+pub mod openbsm_oncrpc_nfsv3_darwin25;
