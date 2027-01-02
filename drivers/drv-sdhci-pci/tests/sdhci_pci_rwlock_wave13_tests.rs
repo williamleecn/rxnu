@@ -9,7 +9,7 @@ use drv_sdhci_pci::{
     SdhciPciController, SdhciPciDriver, SDHCI_PCI_MATCH_RULES,
 };
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 use std::thread;
@@ -46,15 +46,15 @@ fn sdhci_pci_rwlock_eight_thread_barrier_and_try_lock_nonblocking() {
         .expect("simulated sdhci controller");
     let bound_count = Arc::new(AtomicUsize::new(1));
     let registry = Arc::new(IrqRwLock::new(Some(Arc::clone(&ctrl))));
-    let op_lock = Arc::new(IrqSpinLock::new(0u64));
+    let op_lock = Arc::new(IrqRwLock::new(0u64));
     let barrier = Arc::new(Barrier::new(8));
     let mut handles = Vec::new();
 
     {
-        let held = op_lock.lock();
-        assert!(op_lock.try_lock().is_none());
+        let held = op_lock.write();
+        assert!(op_lock.try_write().is_none());
         drop(held);
-        assert!(op_lock.try_lock().is_some());
+        assert!(op_lock.try_write().is_some());
     }
 
     for tid in 0..6u64 {
@@ -72,7 +72,7 @@ fn sdhci_pci_rwlock_eight_thread_barrier_and_try_lock_nonblocking() {
                 assert!(c.is_card_ready());
                 assert_eq!(SDHCI_PCI_MATCH_RULES.len(), 1);
                 let _snap = c.telemetry_snapshot();
-                if let Some(mut og) = op.try_lock() {
+                if let Some(mut og) = op.try_write() {
                     *og = og.wrapping_add(1 + tid);
                 }
             }
@@ -99,5 +99,5 @@ fn sdhci_pci_rwlock_eight_thread_barrier_and_try_lock_nonblocking() {
     for h in handles {
         h.join().expect("sdhci barrier stress thread must succeed");
     }
-    assert!(*op_lock.lock() > 0);
+    assert!(*op_lock.read() > 0);
 }

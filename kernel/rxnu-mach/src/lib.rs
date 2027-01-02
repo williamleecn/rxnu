@@ -17,6 +17,7 @@ pub mod zalloc_kalloc_recount_darwin25;
 pub mod vm_reclaim_dyld_purgeable_darwin25;
 pub mod ipc_importance_service_eventlink_darwin25;
 pub mod bank_atm_arcade_darwin25;
+pub mod exclaves_kpc_iotrace_darwin25;
 pub mod types;
 pub mod vm;
 pub mod vm_compressor_wkdm_lz4_darwin25;

@@ -16,6 +16,7 @@ pub mod iso9660_eltorito_spec;
 pub mod iso9660_joliet_rockridge_spec;
 pub mod lfn;
 pub mod udf_ecma167_spec;
+pub mod vfat_lfn_ucs2_shortname_spec;
 
 mod cluster_dir;
 

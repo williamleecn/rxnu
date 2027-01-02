@@ -20,6 +20,7 @@ pub mod mh_fileset_kc_darwin25;
 pub mod codesig_superblob_der_darwin25;
 pub mod mach_loader_nlist_reloc_darwin25;
 pub mod dyld_exports_trie_funcstarts;
+pub mod macho_lcnote_linkeropt_atom;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

@@ -24,6 +24,7 @@ pub mod p256_ecdsa_verify;
 pub mod pbkdf2_hkdf_cmac;
 pub mod rsa_pss_pkcs1_verify;
 pub mod sha1_uuid;
+pub mod sha3_shake_kmac_fips202;
 pub mod siphash_img4_compression;
 
 pub use aea_coretrust_crc32c::*;

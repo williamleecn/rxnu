@@ -9,6 +9,7 @@ pub mod apic;
 pub mod arch;
 pub mod console;
 pub mod csprng;
+pub mod ecc_counter_lockstat_memtag_darwin25;
 pub mod executor;
 pub mod heap;
 pub mod hv_pexpert_hypercall_darwin25;

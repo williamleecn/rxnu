@@ -9,7 +9,7 @@ use drv_virtio_rng::{
     validate_entropy_sample, VirtioRngDriver, VIRTIO_RNG_CHUNK_BYTES, VIRTIO_RNG_PCI_MATCH_RULES,
 };
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 use std::thread;
@@ -44,16 +44,16 @@ fn virtio_rng_driver_unbound_controller_fast_path_is_zero_lock() {
 fn virtio_rng_rwlock_eight_thread_barrier_and_try_lock_nonblocking() {
     let bound_count = Arc::new(AtomicUsize::new(1));
     let registry = Arc::new(IrqRwLock::new(Some([0x12u8; VIRTIO_RNG_CHUNK_BYTES])));
-    let vq_lock = Arc::new(IrqSpinLock::new(0u64));
+    let vq_lock = Arc::new(IrqRwLock::new(0u64));
     let barrier = Arc::new(Barrier::new(8));
     let mut handles = Vec::new();
 
     // Non-blocking try_lock contention check
     {
-        let held = vq_lock.lock();
-        assert!(vq_lock.try_lock().is_none());
+        let held = vq_lock.write();
+        assert!(vq_lock.try_write().is_none());
         drop(held);
-        assert!(vq_lock.try_lock().is_some());
+        assert!(vq_lock.try_write().is_some());
     }
 
     for tid in 0..6u8 {
@@ -72,7 +72,7 @@ fn virtio_rng_rwlock_eight_thread_barrier_and_try_lock_nonblocking() {
                 let mut sample = *buf;
                 sample[0] = sample[0].wrapping_add(tid.wrapping_add(1));
                 assert!(validate_entropy_sample(&sample));
-                if let Some(mut qg) = vq.try_lock() {
+                if let Some(mut qg) = vq.try_write() {
                     *qg = qg.wrapping_add(1);
                 }
             }
@@ -96,5 +96,5 @@ fn virtio_rng_rwlock_eight_thread_barrier_and_try_lock_nonblocking() {
     for h in handles {
         h.join().expect("barrier stress thread must succeed");
     }
-    assert!(*vq_lock.lock() > 0);
+    assert!(*vq_lock.read() > 0);
 }
