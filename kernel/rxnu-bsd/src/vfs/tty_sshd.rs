@@ -218,7 +218,7 @@ impl RamFs {
             let mut fg = self.console_pty.foreground_pgid();
             if fg <= 1 || !self.is_pgid_alive(fg) {
                 // Fallback for non-job-control console child processes: find highest active non-PID-1 pgid
-                let g = self.proc_signals.lock();
+                let g = self.proc_signals.read();
                 if let Some(best_pg) = g
                     .iter()
                     .filter(|(&pid, m)| pid > 1 && m.sigs.strong_count() > 0)

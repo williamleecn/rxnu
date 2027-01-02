@@ -39,7 +39,7 @@ impl RamFs {
         if pid == 0 {
             return None;
         }
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let meta = g.get(&pid).filter(|m| m.sigs.strong_count() > 0)?;
         let euid = meta.uid.load(Ordering::Acquire);
         let egid = meta.effective_gid();

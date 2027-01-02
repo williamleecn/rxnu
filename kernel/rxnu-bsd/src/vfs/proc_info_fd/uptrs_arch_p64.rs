@@ -218,7 +218,7 @@ impl RamFs {
         workq_kq: &Arc<KqueueInstance>,
     ) {
         let key_opt = {
-            let g = self.proc_signals.lock();
+            let g = self.proc_signals.read();
             g.get(&pid).map(|m| m.proc_instance_key())
         };
         if let Some(key) = key_opt {
@@ -233,7 +233,7 @@ impl RamFs {
 
     pub fn bind_proc_workloop_kqueue(&self, pid: u32, wl_id: u64, kq: &Arc<KqueueInstance>) {
         let key_opt = {
-            let g = self.proc_signals.lock();
+            let g = self.proc_signals.read();
             g.get(&pid).map(|m| m.proc_instance_key())
         };
         if let Some(key) = key_opt {

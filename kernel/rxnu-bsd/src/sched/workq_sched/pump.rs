@@ -347,6 +347,7 @@ impl SchedulerInner {
                 if let Some(ipc_guard) = proc.task.ipc.try_read() {
                     for (&id, kq) in wl_guard.iter() {
                         if !owners.has_workloop(proc.pid, id)
+                            && kq.bound_servicer_tid() == 0
                             && kq.may_have_ready_events(&ipc_guard, now_ns)
                         {
                             workloops.push((id, Arc::clone(kq)));
@@ -364,16 +365,35 @@ impl SchedulerInner {
                     .ipc
                     .try_read()
                     .is_some_and(|ipc| kq.may_have_ready_events(&ipc, now_ns));
-            if owners.has_workloop(proc.pid, kqid) || !wl_ready_now {
+            if owners.has_workloop(proc.pid, kqid) || kq.bound_servicer_tid() != 0 || !wl_ready_now {
                 continue;
             }
-            let sync_owned = {
-                let vm_read_cb = |uaddr: u64| -> Option<u64> {
-                    proc.task.vm.try_lock()?.read_user_u64(uaddr).ok()
+            let wl_va = kq.effective_workloop_state_va();
+            let wl_dq_snap: Option<u64> = if wl_va >= 0x1000 {
+                // Fail closed when `proc.task.vm` is contended on another CPU so we NEVER bypass
+                // the `DISPATCH_QUEUE_DRAIN_OWNER_MASK` check while a `dispatch_sync` owner holds
+                // `*wl_va` and buffers `dsl_deleted_head` in TLS (`_dispatch_kq_unote_update`).
+                let Some(mut vm_guard) = proc.task.vm.try_lock() else {
+                    continue;
                 };
-                kq.has_active_workloop_sync_owner(kqid, Some(&vm_read_cb))
+                vm_guard.read_user_u64(wl_va).ok()
+            } else {
+                None
             };
-            if sync_owned {
+            if wl_dq_snap.is_some_and(|dq| {
+                (dq >> 32) != 0
+                    && (dq & crate::psynch_consts::DISPATCH_QUEUE_DRAIN_OWNER_MASK) != 0
+            }) {
+                continue;
+            }
+            let vm_snap_cb = |uaddr: u64| -> Option<u64> {
+                if uaddr == wl_va {
+                    wl_dq_snap
+                } else {
+                    proc.task.vm.try_lock()?.read_user_u64(uaddr).ok()
+                }
+            };
+            if kq.has_active_workloop_sync_owner(kqid, Some(&vm_snap_cb)) {
                 continue;
             }
             if !self.can_acquire_or_spawn_workq_slot(proc) {
@@ -384,14 +404,11 @@ impl SchedulerInner {
             {
                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                 let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
-                let vm_read_cb = |uaddr: u64| -> Option<u64> {
-                    proc.task.vm.try_lock()?.read_user_u64(uaddr).ok()
-                };
                 kq.process_workloop_qos_for_workq_with_sock(
                     &ipc_guard,
                     Some(&poll_cb),
                     Some(&sock_cb),
-                    Some(&vm_read_cb),
+                    Some(&vm_snap_cb),
                     WQ_KEVENT_LIST_LEN,
                 )
             } else {

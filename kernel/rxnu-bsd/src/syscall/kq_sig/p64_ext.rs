@@ -236,6 +236,11 @@ impl XnuSyscallRouter {
                                         data_cursor = data_cursor.saturating_add(adv as u64);
                                         data_avail_rem = data_avail_rem.saturating_sub(adv);
                                     }
+                                } else {
+                                    if (ev.flags & (crate::kqueue::EV_ONESHOT | crate::kqueue::EV_DELETE)) != 0 {
+                                        kq.restore_or_retire_undelivered_oneshot(cur_tid.unwrap_or(0), ev, false);
+                                    }
+                                    ev.filter = 0;
                                 }
                             }
                             Err((unconsumed_qmsg, needed_len)) => {
@@ -258,7 +263,9 @@ impl XnuSyscallRouter {
                         }
                         }
                         Ok(None) => {
-                            if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
+                            if (ev.flags & (crate::kqueue::EV_ONESHOT | crate::kqueue::EV_DELETE)) != 0 {
+                                kq.restore_or_retire_undelivered_oneshot(cur_tid.unwrap_or(0), ev, true);
+                            } else if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
                                 kq.set_knote_enabled_for_udata(
                                     crate::kqueue::EVFILT_MACHPORT,
                                     ev.ident,
@@ -267,44 +274,25 @@ impl XnuSyscallRouter {
                                     true,
                                 );
                             }
-                            if let Some(tid) = cur_tid {
-                                kq.discard_in_flight_oneshot(
-                                    tid,
-                                    crate::kqueue::EVFILT_MACHPORT,
-                                    ev.ident,
-                                    ev.udata,
-                                );
-                            }
                             ev.filter = 0;
                         }
                         Err(()) => {
-                            if let Some(tid) = cur_tid {
-                                kq.discard_in_flight_oneshot(
-                                    tid,
-                                    crate::kqueue::EVFILT_MACHPORT,
-                                    ev.ident,
-                                    ev.udata,
-                                );
+                            if (ev.flags & (crate::kqueue::EV_ONESHOT | crate::kqueue::EV_DELETE)) != 0 {
+                                kq.restore_or_retire_undelivered_oneshot(cur_tid.unwrap_or(0), ev, false);
                             }
                             ev.filter = 0;
                         }
                     }
                 } else {
-                    if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
+                    if (ev.flags & (crate::kqueue::EV_ONESHOT | crate::kqueue::EV_DELETE)) != 0 {
+                        kq.restore_or_retire_undelivered_oneshot(cur_tid.unwrap_or(0), ev, true);
+                    } else if (ev.flags & crate::kqueue::EV_DISPATCH) != 0 {
                         kq.set_knote_enabled_for_udata(
                             crate::kqueue::EVFILT_MACHPORT,
                             ev.ident,
                             ev.udata,
                             (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0,
                             true,
-                        );
-                    }
-                    if let Some(tid) = cur_tid {
-                        kq.discard_in_flight_oneshot(
-                            tid,
-                            crate::kqueue::EVFILT_MACHPORT,
-                            ev.ident,
-                            ev.udata,
                         );
                     }
                     ev.filter = 0;

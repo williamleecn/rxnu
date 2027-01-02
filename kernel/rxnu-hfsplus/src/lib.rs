@@ -15,6 +15,7 @@ pub mod btree;
 mod cache;
 pub mod consts;
 pub mod deflate_lzvn;
+pub mod extents_overflow_spec;
 mod path_io;
 pub mod unicode;
 mod volume_io;

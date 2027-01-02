@@ -253,7 +253,7 @@ impl ProcFdInfoExtSubsystem {
             let alive = proc
                 .vfs
                 .proc_signals
-                .lock()
+                .read()
                 .get(&target_pid)
                 .map_or(false, |m| m.sigs.strong_count() > 0);
             if !alive {
@@ -275,7 +275,7 @@ impl ProcFdInfoExtSubsystem {
             } else {
                 proc.vfs
                     .proc_signals
-                    .lock()
+                    .read()
                     .get(&target_pid)
                     .and_then(|m| m.task.upgrade())
                     .map(|t| t.current_audit_token().vals[7])

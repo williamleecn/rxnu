@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod consts;
 pub mod domain_bootstrap_spec;
+pub mod job_plist_schema;
 pub mod plist;
 pub mod xpc_wire;
 

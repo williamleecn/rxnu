@@ -268,7 +268,7 @@ pub fn evaluate_sys_memorystatus_control(
             let mut pids: Vec<u32> = if pid > 0 {
                 vec![pid as u32]
             } else {
-                let pg = proc.vfs.proc_signals.lock();
+                let pg = proc.vfs.proc_signals.read();
                 pg.iter()
                     .filter(|(_, m)| m.sigs.strong_count() > 0)
                     .map(|(&p, _)| p)

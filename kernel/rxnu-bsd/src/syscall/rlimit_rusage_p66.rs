@@ -309,7 +309,7 @@ fn validate_priority_target(proc: &BsdProcess, which: i32, who: i32) -> BsdResul
         let exists = proc
             .vfs
             .proc_signals
-            .lock()
+            .read()
             .get(&target_pid)
             .map(|m| m.sigs.strong_count() > 0)
             .unwrap_or(false);

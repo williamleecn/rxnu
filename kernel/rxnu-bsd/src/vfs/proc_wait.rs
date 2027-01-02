@@ -45,7 +45,7 @@ impl RamFs {
             .map(|rec| rec.pid)?;
         let res = g.remove(&matched_pid);
         drop(g);
-        self.exited_dirty.write().remove(&matched_pid);
+        self.exited_dirty.remove_if_nonempty(matched_pid);
         self.rlimit_ledger.cleanup_on_exit(matched_pid);
         res
     }
@@ -80,6 +80,6 @@ impl RamFs {
         if let Some(info) = self.exited_children.get_copied(pid) {
             return Some(info.wstatus);
         }
-        (!self.proc_signals.read().contains_key(&pid)).then_some(0)
+        (!self.proc_signals.contains_pid(pid)).then_some(0)
     }
 }

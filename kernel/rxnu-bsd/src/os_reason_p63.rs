@@ -182,7 +182,7 @@ impl OsReasonSubsystem {
         }
 
         let target_uid = {
-            let g = proc.vfs.proc_signals.lock();
+            let g = proc.vfs.proc_signals.read();
             let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
             if meta.sigs.strong_count() == 0 {
                 return Err(Errno::Esrch);

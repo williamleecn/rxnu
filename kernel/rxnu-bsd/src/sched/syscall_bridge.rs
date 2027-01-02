@@ -242,10 +242,6 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
             };
             proc.signals.lock().remove_thread_mask(cur_tid);
             wait_sig::clear_sigsuspend_temp_mask(proc.pid, cur_tid);
-            proc.workq_kqueue.read().clear_in_flight_oneshots_for_tid(cur_tid);
-            for kq in proc.workloop_kqueues.lock().values() {
-                kq.clear_in_flight_oneshots_for_tid(cur_tid);
-            }
             crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.on_thread_exit(proc.pid, cur_tid);
             if proc.task.is_single_user_null_bootstrap() {
                 let freeaddr = frame.arg0_rdi;

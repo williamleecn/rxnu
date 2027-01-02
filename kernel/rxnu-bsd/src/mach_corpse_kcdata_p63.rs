@@ -24,7 +24,7 @@ fn resolve_proc_name_for_corpse(proc: &BsdProcess, target_pid: u32) -> String {
         let remote_comm = proc
             .vfs
             .proc_signals
-            .lock()
+            .read()
             .get(&target_pid)
             .map(|meta| Arc::clone(&meta.comm));
         if let Some(comm_arc) = remote_comm {

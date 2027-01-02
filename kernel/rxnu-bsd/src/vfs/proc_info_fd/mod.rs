@@ -299,7 +299,7 @@ impl RamFs {
         let target_pid = u32::from_le_bytes([raw_tok[20], raw_tok[21], raw_tok[22], raw_tok[23]]);
         if target_pid == 0 { return Err(Errno::Esrch); }
         let tok_idver = u32::from_le_bytes([raw_tok[28], raw_tok[29], raw_tok[30], raw_tok[31]]);
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
         if meta.sigs.strong_count() == 0 { return Err(Errno::Esrch); }
         if tok_idver != 0 {
@@ -312,7 +312,7 @@ impl RamFs {
     }
 
     pub(super) fn check_cansignal_target(&self, caller: &crate::proc::BsdProcess, target_pid: u32) -> BsdResult<u32> {
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
         if meta.sigs.strong_count() == 0 { return Err(Errno::Esrch); }
         let target_uid = meta.uid.load(Ordering::Acquire);
@@ -330,7 +330,7 @@ impl RamFs {
         let dirty = self.check_cansignal_target(caller, target_pid)?;
         // XNU `memorystatus_on_terminate`: mark `P_DIRTY_TERMINATED` before signaling so a
         // currently-dirty daemon is immediately `SIGKILL`ed as soon as it transitions to clean.
-        if let Some(meta) = self.proc_signals.lock().get(&target_pid) {
+        if let Some(meta) = self.proc_signals.read().get(&target_pid) {
             meta.dirty_state
                 .fetch_or(uptrs_dirty_p65::P_DIRTY_TERMINATED_BIT, Ordering::AcqRel);
         }

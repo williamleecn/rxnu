@@ -381,21 +381,31 @@ impl SchedulerInner {
                             _ => Some(Arc::clone(&proc.workq_kqueue.read())),
                         };
                         if let Some(kq) = target_kq {
+                            let wl_addrs = kq.collect_workloop_addrs(&changes);
+                            let wl_vals: Vec<(u64, u64)> = if wl_addrs.is_empty() {
+                                Vec::new()
+                            } else {
+                                let mut vm = proc.task.vm.lock();
+                                wl_addrs
+                                    .into_iter()
+                                    .filter_map(|va| vm.read_user_u64(va).ok().map(|v| (va, v)))
+                                    .collect()
+                            };
+                            let vm_snap_cb = |uaddr: u64| -> Option<u64> {
+                                wl_vals.iter().find(|&&(a, _)| a == uaddr).map(|&(_, v)| v)
+                            };
                             let err_ready = {
                                 let fds_guard = proc.fds.read();
                                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                                 let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
                                 let vpath_cb =
                                     |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
-                                let vm_read_cb = |uaddr: u64| -> Option<u64> {
-                                    proc.task.vm.lock().read_user_u64(uaddr).ok()
-                                };
                                 kq.process_qos_with_vnode_sock(
                                     &proc.task.ipc.read(),
                                     Some(&poll_cb),
                                     Some(&sock_cb),
                                     Some(&vpath_cb),
-                                    Some(&vm_read_cb),
+                                    Some(&vm_snap_cb),
                                     &changes,
                                     WQ_KEVENT_LIST_LEN,
                                     true,
@@ -459,19 +469,10 @@ impl SchedulerInner {
                     }
                 }
 
-                match prev_owner {
-                    WorkqOwner::Workloop(kqid) => {
-                        if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
-                            kq.clear_bound_servicer_tid(cur_tid);
-                            kq.retire_uncontested_in_flight_oneshots_for_tid(cur_tid);
-                        }
+                if let WorkqOwner::Workloop(kqid) = prev_owner {
+                    if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                        kq.clear_bound_servicer_tid(cur_tid);
                     }
-                    WorkqOwner::EventManager | WorkqOwner::WorkqKevent => {
-                        proc.workq_kqueue
-                            .read()
-                            .retire_uncontested_in_flight_oneshots_for_tid(cur_tid);
-                    }
-                    _ => {}
                 }
 
                 let is_fast_plain = proc.workq_fast_active.load(Ordering::Acquire)

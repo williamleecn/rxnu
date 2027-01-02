@@ -10,6 +10,7 @@ pub mod bootstrap;
 pub mod kmsg;
 pub mod pset_notify;
 pub mod special_ports_ikot_waitq_darwin25;
+pub mod sched_ast_threadcall_darwin25;
 pub mod types;
 pub mod vm;
 pub mod voucher;

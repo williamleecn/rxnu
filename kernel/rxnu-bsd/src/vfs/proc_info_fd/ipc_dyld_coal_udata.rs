@@ -106,7 +106,7 @@ impl RamFs {
         }
 
         let live_procs: Vec<(u32, u32)> = {
-            let g = self.proc_signals.lock();
+            let g = self.proc_signals.read();
             g.iter()
                 .filter(|(_, m)| m.sigs.strong_count() > 0)
                 .map(|(&lpid, m)| (lpid, m.ppid.load(Ordering::Acquire)))
@@ -171,7 +171,7 @@ impl RamFs {
             return Err(Errno::Efault);
         }
         let is_live = {
-            let g = self.proc_signals.lock();
+            let g = self.proc_signals.read();
             g.get(&(raw_pid as u32))
                 .is_some_and(|m| m.sigs.strong_count() > 0)
         };
@@ -210,7 +210,7 @@ impl RamFs {
             return Err(Errno::Eperm);
         }
         let meta = {
-            let g = self.proc_signals.lock();
+            let g = self.proc_signals.read();
             g.get(&target_pid)
                 .filter(|m| m.sigs.strong_count() > 0)
                 .map(|m| m.clone_snapshot())
@@ -252,7 +252,7 @@ impl RamFs {
             PROC_INFO_CALL_PIDORIGINATORINFO => Some((|| {
                 if buf_va == 0 && raw_r9 != 0 { return Err(Errno::Efault); }
                 let tpid = if raw_pid == 0 { proc.pid } else if raw_pid > 0 { raw_pid as u32 } else { return Err(Errno::Einval); };
-                let meta = self.proc_signals.lock().get(&tpid).filter(|m| m.sigs.strong_count() > 0).map(|m| m.clone_snapshot()).ok_or(Errno::Esrch)?;
+                let meta = self.proc_signals.read().get(&tpid).filter(|m| m.sigs.strong_count() > 0).map(|m| m.clone_snapshot()).ok_or(Errno::Esrch)?;
                 let uuid = self.resolve_proc_executable_uuid(tpid, &meta);
                 let (bytes, want): (Vec<u8>, usize) = match flavor {
                     PROC_PIDORIGINATOR_UUID => (uuid.to_vec(), 16),

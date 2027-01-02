@@ -24,7 +24,7 @@ impl RlimitLedgerSubsystem {
         target_pid: u32,
     ) -> BsdResult<(u64, u64, u64, u64, u64, u64, u64)> {
         let task_opt = {
-            let pg = vfs.proc_signals.lock();
+            let pg = vfs.proc_signals.read();
             if let Some(m) = pg.get(&target_pid) {
                 if m.sigs.strong_count() == 0 && target_pid > 1 {
                     return Err(Errno::Esrch);

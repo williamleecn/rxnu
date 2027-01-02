@@ -237,12 +237,22 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
         } else {
             (0, 0, false)
         };
-        if dest_va == 0 {
-            if (ev.flags & EV_DISPATCH) != 0 {
-                kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
+        let rollback_machport_ev = |ev: &mut KeventQosWire, port_live: bool| {
+            if (ev.flags & (crate::kqueue::EV_ONESHOT | crate::kqueue::EV_DELETE)) != 0 {
+                kq.restore_or_retire_undelivered_oneshot(0, ev, port_live);
+            } else if port_live && (ev.flags & EV_DISPATCH) != 0 {
+                kq.set_knote_enabled_for_udata(
+                    EVFILT_MACHPORT,
+                    ev.ident,
+                    ev.udata,
+                    (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0,
+                    true,
+                );
             }
-            kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
             ev.filter = 0;
+        };
+        if dest_va == 0 {
+            rollback_machport_ev(ev, true);
             continue;
         }
         let popped_res = {
@@ -256,46 +266,39 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
         };
         match popped_res {
             Ok(Some((qmsg, member_port, member_ctx))) => {
-            let rcv_opts = ev.fflags as u64;
-            let req_tr = rxnu_mach::kmsg::rcv_trailer_len_for_options(rcv_opts);
-            match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
-                &proc.task, qmsg, member_port, member_ctx, cap, req_tr, req_tr,
-            ) {
-                Ok(wire) => {
-                    if proc.task.vm.lock().write_user_bytes(dest_va, &wire).is_ok() {
-                        ev.ext = [dest_va, wire.len() as u64, 0, 0];
+                let rcv_opts = ev.fflags as u64;
+                let req_tr = rxnu_mach::kmsg::rcv_trailer_len_for_options(rcv_opts);
+                match rxnu_mach::kmsg::copyout_mach_message_with_trailer(
+                    &proc.task, qmsg, member_port, member_ctx, cap, req_tr, req_tr,
+                ) {
+                    Ok(wire) => {
+                        if proc.task.vm.lock().write_user_bytes(dest_va, &wire).is_ok() {
+                            ev.ext = [dest_va, wire.len() as u64, 0, 0];
+                            ev.data = member_port.raw() as i64;
+                            ev.fflags = 0;
+                            if from_stack {
+                                let adv = (wire.len() + 15) & !15;
+                                cursor = cursor.saturating_add(adv as u64);
+                                rem = rem.saturating_sub(adv);
+                            }
+                        } else {
+                            rollback_machport_ev(ev, false);
+                        }
+                    }
+                    Err((unconsumed_qmsg, needed_len)) => {
+                        if (rcv_opts & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
+                            if let Ok(port) = proc.task.ipc.read().lookup_receive_or_send(member_port) {
+                                port.requeue_kmsg_front(unconsumed_qmsg);
+                            }
+                        }
+                        ev.ext = [0, needed_len as u64, 0, 0];
                         ev.data = member_port.raw() as i64;
-                        ev.fflags = 0;
-                        if from_stack {
-                            let adv = (wire.len() + 15) & !15;
-                            cursor = cursor.saturating_add(adv as u64);
-                            rem = rem.saturating_sub(adv);
-                        }
+                        ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
                     }
                 }
-                Err((unconsumed_qmsg, needed_len)) => {
-                    if (rcv_opts & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
-                        if let Ok(port) = proc.task.ipc.read().lookup_receive_or_send(member_port) {
-                            port.requeue_kmsg_front(unconsumed_qmsg);
-                        }
-                    }
-                    ev.ext = [0, needed_len as u64, 0, 0];
-                    ev.data = member_port.raw() as i64;
-                    ev.fflags = rxnu_mach::kmsg::MACH_RCV_TOO_LARGE;
-                }
             }
-            }
-            Ok(None) => {
-                if (ev.flags & EV_DISPATCH) != 0 {
-                    kq.set_knote_enabled_for_udata(EVFILT_MACHPORT, ev.ident, ev.udata, (ev.flags & crate::kqueue::EV_UDATA_SPECIFIC) != 0, true);
-                }
-                kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
-                ev.filter = 0;
-            }
-            Err(()) => {
-                kq.discard_in_flight_oneshot(0, EVFILT_MACHPORT, ev.ident, ev.udata);
-                ev.filter = 0;
-            }
+            Ok(None) => rollback_machport_ev(ev, true),
+            Err(()) => rollback_machport_ev(ev, false),
         }
     }
     ready.retain(|ev| ev.filter != 0);

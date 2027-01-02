@@ -423,14 +423,25 @@ pub fn handle_fcntl_dataprotect_or_attrtag(
 
 impl RamFs {
     pub fn format_proc_table(&self) -> Vec<u8> {
-        let mut g = self.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
+        let g = self.proc_signals.read();
         let mut out = String::from("PID\tPGID\tUID\tCMD\n");
-        for (&pid, m) in g.iter() {
-            let pgid = m.pgid.load(Ordering::Acquire);
-            let uid = m.uid.load(Ordering::Acquire);
-            let name = m.comm.read().clone();
-            out.push_str(&format!("{}\t{}\t{}\t{}\n", pid, pgid, uid, name));
+        if g.values().any(|m| m.sigs.strong_count() == 0) {
+            drop(g);
+            let mut gw = self.proc_signals.write();
+            gw.retain(|_, m| m.sigs.strong_count() > 0);
+            for (&pid, m) in gw.iter() {
+                let pgid = m.pgid.load(Ordering::Acquire);
+                let uid = m.uid.load(Ordering::Acquire);
+                let name = m.comm.read().clone();
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", pid, pgid, uid, name));
+            }
+        } else {
+            for (&pid, m) in g.iter() {
+                let pgid = m.pgid.load(Ordering::Acquire);
+                let uid = m.uid.load(Ordering::Acquire);
+                let name = m.comm.read().clone();
+                out.push_str(&format!("{}\t{}\t{}\t{}\n", pid, pgid, uid, name));
+            }
         }
         out.into_bytes()
     }

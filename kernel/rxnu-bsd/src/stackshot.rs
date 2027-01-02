@@ -82,7 +82,7 @@ fn collect_sampled_tasks(
 
     let mut remote_procs = Vec::new();
     {
-        let proc_map = proc.vfs.proc_signals.lock();
+        let proc_map = proc.vfs.proc_signals.read();
         for (&pid, meta) in proc_map.iter() {
             if pid == proc.pid {
                 continue;

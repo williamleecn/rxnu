@@ -276,7 +276,7 @@ pub fn format_rxnu_sched_exit_summary_for_proc(
         } else {
             drop(g);
             if let Some(caller) = proc_opt {
-                let ps = caller.vfs.proc_signals.lock();
+                let ps = caller.vfs.proc_signals.read();
                 ps.iter()
                     .filter(|(_, m)| m.sigs.strong_count() > 0)
                     .map(|(&pid, m)| (pid, Arc::clone(&m.comm)))

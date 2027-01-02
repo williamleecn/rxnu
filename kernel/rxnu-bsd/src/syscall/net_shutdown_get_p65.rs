@@ -16,7 +16,7 @@ fn build_peer_audit_token(
         let task_opt = proc
             .vfs
             .proc_signals
-            .lock()
+            .read()
             .get(&peer_pid)
             .and_then(|m| m.task.upgrade());
         if let Some(t) = task_opt {
@@ -73,7 +73,7 @@ pub(crate) fn handle_sys_getsockopt(
                 let (p_uid, p_gid) = proc
                     .vfs
                     .proc_signals
-                    .lock()
+                    .read()
                     .get(&peer_pid)
                     .map(|m| (m.uid.load(core::sync::atomic::Ordering::Acquire), m.gid.load(core::sync::atomic::Ordering::Acquire)))
                     .unwrap_or((0, 0));

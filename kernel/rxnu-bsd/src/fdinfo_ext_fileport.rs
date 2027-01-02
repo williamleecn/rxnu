@@ -47,7 +47,7 @@ fn target_uid_gid(proc: &BsdProcess, target_pid: u32) -> (u32, u32) {
             proc.egid.load(Ordering::Acquire),
         );
     }
-    let g = proc.vfs.proc_signals.lock();
+    let g = proc.vfs.proc_signals.read();
     if let Some(meta) = g.get(&target_pid) {
         (
             meta.uid.load(Ordering::Acquire),

@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod consts;
 pub mod exfat_appledouble_darwin25;
+pub mod iso9660_eltorito_spec;
 pub mod lfn;
 
 mod cluster_dir;

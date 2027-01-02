@@ -177,7 +177,7 @@ impl SchedulerInner {
             if let WorkqOwner::Workloop(kqid) = b.owner {
                 if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
                     kq.clear_bound_servicer_tid(tid);
-                    kq.clear_in_flight_oneshots_for_tid(tid);
+                    kq.retire_uncontested_in_flight_oneshots_for_tid(tid);
                 }
             }
         }

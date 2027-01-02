@@ -97,7 +97,7 @@ pub fn handle_kern_kdebug_sysctl(
                     g.owning_pid,
                 )
             };
-            let nthreads = proc.vfs.proc_signals.lock().len().max(1) as i32;
+            let nthreads = proc.vfs.proc_signals.len_lockfree().max(1) as i32;
             let mut info = [0u8; KBUFINFO_SIZE];
             info[0..4].copy_from_slice(&nkdbufs.to_le_bytes());
             info[4..8].copy_from_slice(&nolog.to_le_bytes());
@@ -161,7 +161,7 @@ pub fn handle_kern_kdebug_sysctl(
             let procs: Vec<(u32, String)> = proc
                 .vfs
                 .proc_signals
-                .lock()
+                .read()
                 .iter()
                 .map(|(&pid, m)| (pid, m.comm.read().clone()))
                 .collect();

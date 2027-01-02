@@ -381,8 +381,8 @@ impl KqueueInstance {
             }
 
             if kn.filter == EVFILT_WORKLOOP
-                && (kn.watch_fflags & NOTE_WL_THREAD_REQUEST) != 0
-                && !self.allow_workloop_thread_request_emit(kn, vm_read_u64)
+                && ((kn.watch_fflags & NOTE_WL_THREAD_REQUEST) == 0
+                    || !self.allow_workloop_thread_request_emit(kn, vm_read_u64))
             {
                 continue;
             }
@@ -478,12 +478,16 @@ impl KqueueInstance {
             let mut infl = None;
             for ev in &ready {
                 if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
-                    && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
+                    && (ev.flags & EV_ONESHOT) != 0
+                    && (ev.flags & EV_DELETE) == 0
                 {
                     let list = infl.get_or_insert_with(|| self.in_flight_oneshots.lock());
                     if !list.iter().any(|e| {
                         e.0 == owner_tid && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
                     }) {
+                        if list.len() >= 4096 {
+                            list.remove(0);
+                        }
                         list.push((owner_tid, ev.filter, ev.ident, ev.udata, false));
                     }
                 }
@@ -582,6 +586,139 @@ impl KqueueInstance {
         match ipc.try_recv_kmsg_from_port_or_pset(target) {
             Ok(popped) => Ok(popped),
             Err(_) => Err(()),
+        }
+    }
+
+    /// Rolls back an undelivered `EV_ONESHOT` (or `EV_DELETE` ack) kevent that was removed from
+    /// `self.notes` during `poll_ready_knotes` before Ring-3 delivery completed:
+    /// - If `EV_DELETE` was already set on `ev` (`0x192` ack), re-inserts the `defer_delete` knote.
+    /// - If a concurrent thread already cancelled via `EV_DELETE | EV_ENABLE`, leaves it retired.
+    /// - If a concurrent thread hit `EINPROGRESS` (`entry.4 == true`), converts it into an armed
+    ///   `defer_delete: true` knote so `0x192` (`EV_ONESHOT | EV_DELETE`) is delivered cleanly.
+    /// - Otherwise, if `source_still_live`, re-inserts the armed `EV_ONESHOT` knote.
+    pub fn restore_or_retire_undelivered_oneshot(
+        &self,
+        owner_tid: u64,
+        ev: &KeventQosWire,
+        source_still_live: bool,
+    ) {
+        const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+        let mut g = self.notes.lock();
+        let key_udata = if (ev.flags & EV_UDATA_SPECIFIC) != 0 {
+            ev.udata
+        } else {
+            0
+        };
+        let key = (ev.filter, ev.ident, key_udata);
+
+        if (ev.flags & EV_DELETE) != 0 {
+            if !g.contains_key(&key) && (ev.flags & EV_DISPATCH2) == EV_DISPATCH2 {
+                g.insert(
+                    key,
+                    Knote {
+                        ident: ev.ident,
+                        filter: ev.filter,
+                        flags: EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT,
+                        qos: ev.qos,
+                        udata: ev.udata,
+                        watch_fflags: 0,
+                        pending_fflags: 0,
+                        data: 0,
+                        ext: [0; 4],
+                        vnode_path: None,
+                        timer_period_ns: 0,
+                        timer_deadline_ns: 0,
+                        sock_delivered_level: 0,
+                        sock_eof: false,
+                        pty_eof: false,
+                        triggered: true,
+                        enabled: true,
+                        defer_delete: true,
+                    },
+                );
+                self.refresh_summary(&mut g);
+            }
+            return;
+        }
+
+        let mut contested_delete = false;
+        if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2 {
+            if !self.has_in_flight_oneshots() {
+                return;
+            }
+            let mut infl = self.in_flight_oneshots.lock();
+            let pos = infl
+                .iter()
+                .position(|e| {
+                    e.0 == owner_tid && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
+                })
+                .or_else(|| {
+                    (owner_tid != 0).then(|| {
+                        infl.iter().position(|e| {
+                            e.0 == 0 && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
+                        })
+                    })?
+                });
+            let Some(idx) = pos else {
+                // Concurrent `EV_DELETE | EV_ENABLE` already cancelled and freed `du`.
+                return;
+            };
+            contested_delete = infl.swap_remove(idx).4;
+        }
+
+        if g.contains_key(&key) {
+            return;
+        }
+        if contested_delete {
+            g.insert(
+                key,
+                Knote {
+                    ident: ev.ident,
+                    filter: ev.filter,
+                    flags: EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT,
+                    qos: ev.qos,
+                    udata: ev.udata,
+                    watch_fflags: 0,
+                    pending_fflags: 0,
+                    data: 0,
+                    ext: [0; 4],
+                    vnode_path: None,
+                    timer_period_ns: 0,
+                    timer_deadline_ns: 0,
+                    sock_delivered_level: 0,
+                    sock_eof: false,
+                    pty_eof: false,
+                    triggered: true,
+                    enabled: true,
+                    defer_delete: true,
+                },
+            );
+            self.refresh_summary(&mut g);
+        } else if source_still_live {
+            g.insert(
+                key,
+                Knote {
+                    ident: ev.ident,
+                    filter: ev.filter,
+                    flags: (ev.flags | EV_ADD | EV_ENABLE) & !(EV_DISABLE | EV_DELETE),
+                    qos: ev.qos,
+                    udata: ev.udata,
+                    watch_fflags: ev.fflags,
+                    pending_fflags: if ev.filter == EVFILT_MACHPORT { 0 } else { ev.fflags },
+                    data: ev.data,
+                    ext: ev.ext,
+                    vnode_path: None,
+                    timer_period_ns: 0,
+                    timer_deadline_ns: 0,
+                    sock_delivered_level: 0,
+                    sock_eof: false,
+                    pty_eof: false,
+                    triggered: ev.filter != EVFILT_MACHPORT,
+                    enabled: true,
+                    defer_delete: false,
+                },
+            );
+            self.refresh_summary(&mut g);
         }
     }
 }

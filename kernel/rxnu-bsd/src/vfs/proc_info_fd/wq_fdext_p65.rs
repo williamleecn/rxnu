@@ -117,7 +117,7 @@ pub(in crate::vfs::proc_info_fd) fn query_proc_pidfd_guard_or_channel_info(
 /// Drops `vfs.proc_signals` before inspecting per-process thread tables to avoid lock nesting.
 pub fn count_live_tasks_and_threads(vfs: &RamFs) -> (i32, i32) {
     let snapshot: Vec<(u32, RegisteredProcMeta)> = {
-        let g = vfs.proc_signals.lock();
+        let g = vfs.proc_signals.read();
         g.iter()
             .filter(|(_, m)| m.sigs.strong_count() > 0)
             .map(|(&pid, m)| (pid, m.clone_snapshot()))

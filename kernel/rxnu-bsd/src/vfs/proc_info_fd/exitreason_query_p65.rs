@@ -10,7 +10,7 @@ impl RamFs {
     ) -> BsdResult<i64> {
         if pid <= 0 { return Err(Errno::Esrch); }
         let target_pid = pid as u32;
-        let is_live = self.proc_signals.lock().get(&target_pid).is_some_and(|m| m.sigs.strong_count() > 0);
+        let is_live = self.proc_signals.read().get(&target_pid).is_some_and(|m| m.sigs.strong_count() > 0);
         let is_zombie = !is_live && self.exited_children.contains_pid(target_pid);
         if !is_live && !is_zombie { return Err(Errno::Esrch); }
         let want_sz = if flavor == PROC_PIDEXITREASONINFO {

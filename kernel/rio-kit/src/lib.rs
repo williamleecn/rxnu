@@ -22,6 +22,7 @@ pub mod consts;
 pub mod diskimages2;
 pub mod hdix_controller;
 pub mod iokit_families_darwin25;
+pub mod iosurface_rtc_efi_darwin25;
 pub mod iopm_root_domain;
 pub mod matching;
 #[path = "registry_p64.rs"]

@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod acpi_hpet_mcfg_ioapic_spec;
 pub mod apic;
 pub mod arch;
 pub mod console;

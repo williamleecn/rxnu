@@ -83,7 +83,7 @@ fn copyin_thread_name_bytes(proc: &BsdProcess, buf_va: u64, raw_bufsize: usize) 
 impl RamFs {
     pub(crate) fn clone_live_meta(&self, pid: u32) -> BsdResult<RegisteredProcMeta> {
         self.proc_signals
-            .lock()
+            .read()
             .get(&pid)
             .filter(|m| m.sigs.strong_count() > 0)
             .map(|m| m.clone_snapshot())

@@ -23,11 +23,11 @@ impl RamFs {
             return Err(Errno::Einval);
         }
         let target_pid = pid as u32;
-        let g = self.proc_signals.lock();
+        let g = self.proc_signals.read();
         let Some(meta) = g.get(&target_pid) else {
             drop(g);
             if flavor == PROC_DIRTYCONTROL_GET {
-                let exited_opt = self.exited_dirty.lock().get(&target_pid).cloned();
+                let exited_opt = self.exited_dirty.get_cloned(target_pid);
                 if let Some((d, _, _)) = exited_opt {
                     return Ok((d & P_DIRTY_PUBLIC_MASK) as i64);
                 }

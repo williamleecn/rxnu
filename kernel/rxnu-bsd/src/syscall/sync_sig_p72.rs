@@ -151,7 +151,7 @@ pub fn handle_sys_kill_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult
         let all_pids: alloc::vec::Vec<u32> = proc
             .vfs
             .proc_signals
-            .lock()
+            .read()
             .keys()
             .copied()
             .filter(|&p| p > 1 && p != proc.pid)

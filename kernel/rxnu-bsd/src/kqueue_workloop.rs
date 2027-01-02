@@ -82,6 +82,27 @@ pub(super) fn postprocess_workloop_change(
 }
 
 impl KqueueInstance {
+    /// Returns the cached or registered `EVFILT_WORKLOOP` user-space `dq_state` address (`>= 0x1000`),
+    /// or `0` if none is registered on this kqueue.
+    pub fn effective_workloop_state_va(&self) -> u64 {
+        let cached = self.wl_state_va.load(Ordering::Acquire);
+        if cached >= 0x1000 {
+            return cached;
+        }
+        let g = self.notes.read();
+        for (&(filt, _, _), kn) in g.iter() {
+            let va = kn.ext[EV_EXTIDX_WL_ADDR];
+            if filt == EVFILT_WORKLOOP
+                && (kn.watch_fflags & NOTE_WL_THREAD_REQUEST) != 0
+                && va >= 0x1000
+            {
+                self.wl_state_va.store(va, Ordering::Release);
+                return va;
+            }
+        }
+        0
+    }
+
     pub fn has_active_workloop_sync_owner(
         &self,
         wlh_id: u64,
@@ -92,7 +113,10 @@ impl KqueueInstance {
             let mut wl_addr = self.wl_state_va.load(Ordering::Acquire);
             if wl_addr < 0x1000 {
                 for (&(filt, _, _), kn) in g.iter() {
-                    if filt == EVFILT_WORKLOOP && kn.ext[EV_EXTIDX_WL_ADDR] >= 0x1000 {
+                    if filt == EVFILT_WORKLOOP
+                        && (kn.watch_fflags & NOTE_WL_THREAD_REQUEST) != 0
+                        && kn.ext[EV_EXTIDX_WL_ADDR] >= 0x1000
+                    {
                         wl_addr = kn.ext[EV_EXTIDX_WL_ADDR];
                         break;
                     }
@@ -171,8 +195,13 @@ impl KqueueInstance {
 
         let mut wl_state_verified_unchanged = false;
         if ch.ext[EV_EXTIDX_WL_ADDR] >= 0x1000 {
-            self.wl_state_va
-                .store(ch.ext[EV_EXTIDX_WL_ADDR], Ordering::Release);
+            // CRITICAL: Only `NOTE_WL_THREAD_REQUEST` carries `&wl->dq_state` in `EV_EXTIDX_WL_ADDR`!
+            // `NOTE_WL_DISCOVER_OWNER` / `NOTE_WL_SYNC_WAIT` carry transient `&os_unfair_lock` /
+            // `&dispatch_once_t` addresses and MUST NEVER overwrite `self.wl_state_va`!
+            if (ch.fflags & NOTE_WL_THREAD_REQUEST) != 0 {
+                self.wl_state_va
+                    .store(ch.ext[EV_EXTIDX_WL_ADDR], Ordering::Release);
+            }
             if let Some(actual) = vm_read_u64.and_then(|read_u64| read_u64(ch.ext[EV_EXTIDX_WL_ADDR])) {
                 if is_waiter_discover_owner {
                     if let Some(waiter_id) = batch_sync_wait_ident {

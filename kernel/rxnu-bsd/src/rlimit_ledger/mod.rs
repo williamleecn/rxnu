@@ -418,7 +418,7 @@ impl RlimitLedgerSubsystem {
             return Ok(());
         }
         let live_for_uid = {
-            let pg = vfs.proc_signals.lock();
+            let pg = vfs.proc_signals.read();
             pg.values()
                 .filter(|m| {
                     m.sigs.strong_count() > 0 && m.uid.load(Ordering::Acquire) == caller_euid

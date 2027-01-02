@@ -465,16 +465,13 @@ impl KqueueInstance {
         }
         let mut g = self.in_flight_oneshots.lock();
         for ev in events {
-            if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
-                && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
-            {
-                if let Some(slot) = g.iter_mut().find(|e| {
-                    e.0 == 0 && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
-                }) {
+            if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2 && (ev.flags & EV_ONESHOT) != 0 && (ev.flags & EV_DELETE) == 0 {
+                if let Some(slot) = g.iter_mut().find(|e| e.0 == 0 && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata) {
                     slot.0 = tid;
                     continue;
                 }
                 if !g.iter().any(|e| e.0 == tid && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata) {
+                    if g.len() >= 4096 { g.remove(0); }
                     g.push((tid, ev.filter, ev.ident, ev.udata, false));
                 }
             }
@@ -527,20 +524,15 @@ impl KqueueInstance {
             return;
         }
         let has_oneshot_dispatch2 = events.iter().any(|ev| {
-            (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
-                && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
+            (ev.flags & EV_DISPATCH2) == EV_DISPATCH2 && (ev.flags & EV_ONESHOT) != 0 && (ev.flags & EV_DELETE) == 0
         });
         if !has_oneshot_dispatch2 {
             return;
         }
         let mut g = self.in_flight_oneshots.lock();
         events.retain(|ev| {
-            if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
-                && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
-            {
-                if let Some(slot) = g.iter_mut().find(|e| {
-                    e.0 == 0 && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
-                }) {
+            if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2 && (ev.flags & EV_ONESHOT) != 0 && (ev.flags & EV_DELETE) == 0 {
+                if let Some(slot) = g.iter_mut().find(|e| e.0 == 0 && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata) {
                     slot.0 = tid;
                     true
                 } else {
@@ -556,15 +548,12 @@ impl KqueueInstance {
         if events.is_empty() {
             return;
         }
-        self.discard_in_flight_oneshots_for_tid(owner_tid, events);
         for ev in events {
-            if (ev.flags & EV_DISPATCH) != 0 && (ev.flags & (EV_ONESHOT | EV_DELETE)) == 0 {
+            if (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0 {
+                self.restore_or_retire_undelivered_oneshot(owner_tid, ev, true);
+            } else if (ev.flags & EV_DISPATCH) != 0 {
                 self.set_knote_enabled_for_udata(
-                    ev.filter,
-                    ev.ident,
-                    ev.udata,
-                    (ev.flags & EV_UDATA_SPECIFIC) != 0,
-                    true,
+                    ev.filter, ev.ident, ev.udata, (ev.flags & EV_UDATA_SPECIFIC) != 0, true,
                 );
             }
         }

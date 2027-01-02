@@ -73,7 +73,7 @@ fn inspect_proc_fds(meta: &RegisteredProcMeta, pgid: u32) -> (u32, u32, u32, boo
     let Some(fds_arc) = meta.fds.upgrade() else {
         return (3, DARWIN_NODEV, 0, false);
     };
-    let fg = fds_arc.lock();
+    let fg = fds_arc.read();
     let mut open_cnt = (0..64i32).filter(|&fd| fg.get_fd_flags(fd).is_ok()).count() as u32;
     if fg.get_fd_flags(255).is_ok() {
         open_cnt += 1;
@@ -191,9 +191,16 @@ pub fn snapshot_live_proc_row(
 /// Snapshots all live non-reaped processes in PID order from `RamFs`.
 pub fn snapshot_all_live_procs(vfs: &RamFs) -> Vec<LiveProcIntrospectionRow> {
     let snaps: Vec<(u32, RegisteredProcMeta)> = {
-        let mut g = vfs.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
-        g.iter().map(|(&pid, m)| (pid, m.clone_snapshot())).collect()
+        let g = vfs.proc_signals.read();
+        let has_dead = g.values().any(|m| m.sigs.strong_count() == 0);
+        if !has_dead {
+            g.iter().map(|(&pid, m)| (pid, m.clone_snapshot())).collect()
+        } else {
+            drop(g);
+            let mut gw = vfs.proc_signals.write();
+            gw.retain(|_, m| m.sigs.strong_count() > 0);
+            gw.iter().map(|(&pid, m)| (pid, m.clone_snapshot())).collect()
+        }
     };
     snaps
         .iter()
@@ -206,9 +213,16 @@ pub(super) const P_ZOMBIE_ROW_FLAG: u32 = 1 << 31;
 /// Snapshots a single live process `pid` from `RamFs` (`Err(Errno::Esrch)` if absent).
 pub fn snapshot_single_live_proc(vfs: &RamFs, pid: u32) -> BsdResult<LiveProcIntrospectionRow> {
     let live_meta = {
-        let mut g = vfs.proc_signals.lock();
-        g.retain(|_, m| m.sigs.strong_count() > 0);
-        g.get(&pid).map(|m| m.clone_snapshot())
+        let g = vfs.proc_signals.read();
+        let has_dead = g.values().any(|m| m.sigs.strong_count() == 0);
+        if !has_dead {
+            g.get(&pid).map(|m| m.clone_snapshot())
+        } else {
+            drop(g);
+            let mut gw = vfs.proc_signals.write();
+            gw.retain(|_, m| m.sigs.strong_count() > 0);
+            gw.get(&pid).map(|m| m.clone_snapshot())
+        }
     };
     if let Some(m) = live_meta {
         return Ok(snapshot_live_proc_row(vfs, pid, &m));
@@ -216,9 +230,7 @@ pub fn snapshot_single_live_proc(vfs: &RamFs, pid: u32) -> BsdResult<LiveProcInt
     let z = vfs.exited_children.get_copied(pid).ok_or(Errno::Esrch)?;
     let (_, gid, raw_comm) = vfs
         .exited_dirty
-        .lock()
-        .get(&pid)
-        .cloned()
+        .get_cloned(pid)
         .unwrap_or((0, 0, String::from("zombie")));
     let short_s = raw_comm.rsplit('/').next().unwrap_or(raw_comm.as_str());
     let comm_short = if short_s.is_empty() { String::from("zombie") } else { String::from(short_s) };

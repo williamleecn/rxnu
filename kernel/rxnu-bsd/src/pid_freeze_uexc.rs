@@ -347,7 +347,7 @@ impl PidFreezeUexcSubsystem {
         let caller_euid = proc.euid.load(Ordering::Acquire);
         let target_pid = frame.arg0_rdi as i32;
         let _ = self.pid_suspend_raw(caller_euid, target_pid)?;
-        if let Some(meta) = proc.vfs.proc_signals.lock().get(&(target_pid as u32)) {
+        if let Some(meta) = proc.vfs.proc_signals.read().get(&(target_pid as u32)) {
             if let Some(task) = meta.task.upgrade() {
                 task.set_suspended(true);
             }
@@ -365,7 +365,7 @@ impl PidFreezeUexcSubsystem {
         let target_pid = frame.arg0_rdi as i32;
         let remaining = self.pid_resume_raw(caller_euid, target_pid)?;
         if remaining == 0 {
-            if let Some(meta) = proc.vfs.proc_signals.lock().get(&(target_pid as u32)) {
+            if let Some(meta) = proc.vfs.proc_signals.read().get(&(target_pid as u32)) {
                 if let Some(task) = meta.task.upgrade() {
                     task.set_suspended(false);
                 }

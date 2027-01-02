@@ -118,7 +118,7 @@ impl ThreadCredUgidSubsystem {
                 proc.egid.load(Ordering::Acquire),
             ))
         } else {
-            let reg = proc.vfs.proc_signals.lock();
+            let reg = proc.vfs.proc_signals.read();
             if let Some(meta) = reg.get(&target_pid) {
                 if meta.sigs.strong_count() > 0 {
                     Some((

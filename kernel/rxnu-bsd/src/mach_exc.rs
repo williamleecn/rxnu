@@ -349,7 +349,7 @@ impl MachExceptionPtraceSubsystem {
         };
         let (tpid, wstatus) = matched?;
         let (pgid, uid) = {
-            let pg = vfs.proc_signals.lock();
+            let pg = vfs.proc_signals.read();
             pg.get(&tpid)
                 .map(|m| (m.pgid.load(Ordering::Acquire), m.uid.load(Ordering::Acquire)))
                 .unwrap_or((tpid, 0))
@@ -379,7 +379,7 @@ impl MachExceptionPtraceSubsystem {
         if tracees.is_empty() {
             return false;
         }
-        let pg = vfs.proc_signals.lock();
+        let pg = vfs.proc_signals.read();
         tracees
             .into_iter()
             .any(|tpid| pg.get(&tpid).map(|m| m.sigs.strong_count() > 0).unwrap_or(false))

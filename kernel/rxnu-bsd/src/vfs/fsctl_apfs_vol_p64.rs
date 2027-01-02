@@ -334,7 +334,7 @@ impl RamFs {
         let boot_epoch = rxnu_hal::time::boot_unix_epoch_sec() as i64;
         let start_sec = boot_epoch + ((now_ns / 1_000_000_000) as i64);
         let start_usec = ((now_ns % 1_000_000_000) / 1_000) as i32;
-        let old = self.proc_signals.lock().insert(
+        let old = self.proc_signals.write().insert(
             pid,
             RegisteredProcMeta {
                 instance_id: crate::vfs::types::alloc_proc_instance_id(),
@@ -367,14 +367,14 @@ impl RamFs {
         fds: &Arc<crate::proc::ProcRwField<FdTable>>,
         cwd: &Arc<crate::proc::ProcRwField<String>>,
     ) {
-        if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
+        if let Some(m) = self.proc_signals.write().get_mut(&pid) {
             m.fds = Arc::downgrade(fds);
             m.cwd = Arc::downgrade(cwd);
         }
     }
 
     pub fn set_registered_task(&self, pid: u32, task: &Arc<rxnu_mach::vm::MachTaskContext>) {
-        if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
+        if let Some(m) = self.proc_signals.write().get_mut(&pid) {
             m.task = Arc::downgrade(task);
         }
     }

@@ -24,6 +24,7 @@ pub mod consts;
 pub mod consts_if_pktap;
 pub mod consts_route;
 pub mod icmp_route;
+pub mod if_media_dl_arp_vlan_darwin25;
 pub mod ipv6_pfsystem;
 pub mod nd6_mld6_igmp_darwin25;
 pub mod pf;

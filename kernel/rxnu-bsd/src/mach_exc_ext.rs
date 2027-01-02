@@ -20,7 +20,7 @@ impl MachExceptionPtraceSubsystem {
         vfs: &RamFs,
         target_pid: u32,
     ) -> BsdResult<(Arc<MachTaskContext>, u32)> {
-        let g = vfs.proc_signals.lock();
+        let g = vfs.proc_signals.read();
         let meta = g.get(&target_pid).ok_or(Errno::Esrch)?;
         if meta.sigs.strong_count() == 0 {
             return Err(Errno::Esrch);

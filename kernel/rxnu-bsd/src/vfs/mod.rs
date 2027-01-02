@@ -56,6 +56,7 @@ pub mod pathconf_vfsnspace_p65; pub mod oslog; pub mod oslog_consts; pub mod pro
 mod proc_meta_sig;
 mod proc_wait;
 mod synced_exited_children;
+mod synced_proc_tables;
 pub mod posix_shm;
 pub mod tty_sshd;
 pub mod attrlist;
@@ -101,31 +102,6 @@ pub fn resolve_cwd_path(cwd: &str, path: &str) -> BsdResult<String> {
         return crate::vfs_volfs_punchhole::try_resolve_volfs_global(&norm).ok_or(Errno::Enoent);
     }
     Ok(norm)
-}
-
-/// Backwards-compatible `IrqRwLock<T>` wrapper exposing `.read()`, `.write()`, and legacy `.lock()`.
-pub(crate) struct RwLockCompat<T>(IrqRwLock<T>);
-
-impl<T> RwLockCompat<T> {
-    #[inline]
-    pub(crate) const fn new(val: T) -> Self {
-        Self(IrqRwLock::new(val))
-    }
-
-    #[inline]
-    pub(crate) fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, T> {
-        self.0.read()
-    }
-
-    #[inline]
-    pub(crate) fn write(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, T> {
-        self.0.write()
-    }
-
-    #[inline]
-    pub(crate) fn lock(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, T> {
-        self.0.write()
-    }
 }
 
 /// `IrqRwLock`-backed `proc_kqueues` list with a `Drop`-synced `AtomicBool` presence flag
@@ -427,9 +403,8 @@ pub struct RamFs {
     next_proc_slot: AtomicU64,
     next_spawn_pid: AtomicU32,
     pub(crate) exited_children: synced_exited_children::SyncedExitedChildren,
-    #[allow(clippy::type_complexity)]
-    pub(crate) exited_dirty: RwLockCompat<BTreeMap<u32, (u32, u32, String)>>,
-    pub(crate) proc_signals: RwLockCompat<BTreeMap<u32, RegisteredProcMeta>>,
+    pub(crate) exited_dirty: synced_proc_tables::SyncedExitedDirty,
+    pub(crate) proc_signals: synced_proc_tables::SyncedProcSignals,
     proc_kqueues: SyncedProcKqueues,
     fat32_mounts: sharded_overrides::SyncedMountVec<(String, Arc<Fat32Volume>)>,
     apfs_data_rw: sharded_overrides::SyncedMountOption<Arc<MountedRwApfsDataVolume>>,
@@ -599,9 +574,8 @@ impl RamFs {
             next_proc_slot: AtomicU64::new(0),
             next_spawn_pid: AtomicU32::new(2),
             exited_children: synced_exited_children::SyncedExitedChildren::new(),
-            #[allow(clippy::type_complexity)]
-            exited_dirty: RwLockCompat::new(BTreeMap::new()),
-            proc_signals: RwLockCompat::new(BTreeMap::new()),
+            exited_dirty: synced_proc_tables::SyncedExitedDirty::new(),
+            proc_signals: synced_proc_tables::SyncedProcSignals::new(),
             proc_kqueues: SyncedProcKqueues::new(),
             fat32_mounts: sharded_overrides::SyncedMountVec::new(),
             apfs_data_rw: sharded_overrides::SyncedMountOption::new_none(),

@@ -12,6 +12,8 @@ extern crate alloc;
 mod decode;
 pub mod encode_binary;
 pub use encode_binary::*;
+pub mod encode_xml;
+pub use encode_xml::*;
 
 pub use decode::{
     decode_auto, decode_base64, decode_binary, decode_xml_subset, encode_base64, MAX_XML_DEPTH,
