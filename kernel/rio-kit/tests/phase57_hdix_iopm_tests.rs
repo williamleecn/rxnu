@@ -8,13 +8,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rio_kit::*;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
+use std::sync::Mutex;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{encode_base64, OsValue, PropMap};
 
-static HOOK_CAPTURED: IrqSpinLock<Option<(u64, u32, String, Vec<u8>, bool, bool)>> =
-    IrqSpinLock::new(None);
-static TEST_SERIAL_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+static HOOK_CAPTURED: IrqRwLock<Option<(u64, u32, String, Vec<u8>, bool, bool)>> =
+    IrqRwLock::new(None);
+static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 fn build_create_drive64_payload(sig: u32, xml: &str) -> Vec<u8> {
     let xml_bytes = xml.as_bytes();
@@ -175,7 +176,7 @@ fn test_phase57_hdix_pluggable_hook_url_variants_and_bounds_validation() {
     let _serial = TEST_SERIAL_LOCK.lock();
 
     fn test_hook(req: HdixRamDiskRequest) -> Result<u32, KernReturn> {
-        *HOOK_CAPTURED.lock() = Some((
+        *HOOK_CAPTURED.write() = Some((
             req.sectors_512,
             req.block_size,
             req.unique_id.clone(),
@@ -213,7 +214,7 @@ fn test_phase57_hdix_pluggable_hook_url_variants_and_bounds_validation() {
         dispatch_sync_checked(uc.as_ref(), 0, &mut args).unwrap();
         assert_eq!(st_out, 77u32.to_le_bytes());
 
-        let cap = HOOK_CAPTURED.lock().take().expect("hook must be invoked");
+        let cap = HOOK_CAPTURED.write().take().expect("hook must be invoked");
         assert_eq!(cap.0, expected_sectors);
         assert_eq!(cap.1, 4096);
         assert_eq!(cap.2, "hook-id");

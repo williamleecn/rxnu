@@ -20,6 +20,7 @@ pub mod sparse_mm;
 pub mod sync;
 pub mod sync_consts;
 pub mod time;
+pub mod x86_lbr_ucode_iopb_mp_events_darwin25;
 pub mod x86_mtrr_pcid_mca_vmx_darwin25;
 pub mod x86_seg_fpu_msr_darwin25;
 

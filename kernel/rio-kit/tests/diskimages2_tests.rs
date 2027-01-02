@@ -12,16 +12,16 @@ use rio_kit::{
     DI2_CREATE_DEVICE_OUT_SIZE, DI2_DRIVER_CONNECT_IN_SIZE, DI2_FETCH_REQ_STATS_OUT_SIZE,
     DI2_OP_READ,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::{MachTaskContext, VmProt};
 use rxnu_mach::{IpcPort, KernReturn, KernelObject, PortName};
 use rxnu_osserialize::{OsValue, PropMap};
 
-static CAPTURED_SESSION: IrqSpinLock<Option<Arc<DiskImages2Session>>> = IrqSpinLock::new(None);
+static CAPTURED_SESSION: IrqRwLock<Option<Arc<DiskImages2Session>>> = IrqRwLock::new(None);
 static PROBE_CALLED: AtomicBool = AtomicBool::new(false);
 
 fn test_on_connect(req: DiskImages2ConnectRequest) -> Result<DiskImages2AttachResult, KernReturn> {
-    *CAPTURED_SESSION.lock() = Some(Arc::clone(&req.session));
+    *CAPTURED_SESSION.write() = Some(Arc::clone(&req.session));
     let mut mp = PropMap::new();
     mp.insert("BSD Name", OsValue::string("disk5"));
     let iomedia = RegistryEntry::new("Apple Disk Image Media", "IOMedia", mp);
@@ -225,7 +225,7 @@ fn test_diskimages2_controller_and_io_roundtrip_and_live_matching_notification()
     assert_eq!(st_out.len(), DI2_FETCH_REQ_STATS_OUT_SIZE);
 
     // 4. Simulate diskimagesiod worker servicing an unaligned-chunk READ with aligned-down return!
-    let sess = CAPTURED_SESSION.lock().clone().expect("session captured");
+    let sess = CAPTURED_SESSION.read().clone().expect("session captured");
     let dev_uc_worker = Arc::clone(&dev_uc);
     let task_worker = Arc::clone(&iod_task);
     let port_worker = Arc::clone(&slot0_port);

@@ -374,8 +374,8 @@ impl SchedulerInner {
                         }
                     }
                     if !changes.is_empty() {
-                        let target_kq = match (op, prev_owner) {
-                            (WQOPS_THREAD_WORKLOOP_RETURN, WorkqOwner::Workloop(kqid)) => {
+                        let target_kq = match prev_owner {
+                            WorkqOwner::Workloop(kqid) => {
                                 proc.workloop_kqueues.lock().get(&kqid).cloned()
                             }
                             _ => Some(Arc::clone(&proc.workq_kqueue.read())),
@@ -469,10 +469,18 @@ impl SchedulerInner {
                     }
                 }
 
-                if let WorkqOwner::Workloop(kqid) = prev_owner {
-                    if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
-                        kq.clear_bound_servicer_tid(cur_tid);
+                match prev_owner {
+                    WorkqOwner::Workloop(kqid) => {
+                        if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                            kq.clear_bound_servicer_tid(cur_tid);
+                            kq.finish_upcall_in_flight_oneshots_for_tid(cur_tid);
+                        }
                     }
+                    WorkqOwner::EventManager | WorkqOwner::WorkqKevent => {
+                        let wkq = Arc::clone(&proc.workq_kqueue.read());
+                        wkq.finish_upcall_in_flight_oneshots_for_tid(cur_tid);
+                    }
+                    _ => {}
                 }
 
                 let is_fast_plain = proc.workq_fast_active.load(Ordering::Acquire)

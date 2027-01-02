@@ -89,7 +89,7 @@ fn test_mig_2815_2817_2820_2840_2821_2828_and_pack4_2863_2864_2867_2871() {
     assert_eq!(MachMsgHeaderWire::decode(&rep_2820).unwrap().msgh_id, 2920);
     assert_eq!(i32::from_le_bytes(rep_2820[32..36].try_into().unwrap()), 0);
     assert_eq!(
-        fb_uc.linked_clients.lock().as_slice(),
+        fb_uc.linked_clients.read().as_slice(),
         &[String::from("IGAccelSharedUserClient")]
     );
 
@@ -163,7 +163,7 @@ fn test_mig_2815_2817_2820_2840_2821_2828_and_pack4_2863_2864_2867_2871() {
     assert_eq!(MachMsgHeaderWire::decode(&rep_2821).unwrap().msgh_id, 2921);
     assert_eq!(i32::from_le_bytes(rep_2821[36..40].try_into().unwrap()), 0);
     assert_eq!(
-        fb_uc.last_prop_key.lock().as_deref(),
+        fb_uc.last_prop_key.read().as_deref(),
         Some("IOFBTransform")
     );
 
@@ -190,7 +190,7 @@ fn test_mig_2815_2817_2820_2840_2821_2828_and_pack4_2863_2864_2867_2871() {
     assert_eq!(MachMsgHeaderWire::decode(&rep_2828).unwrap().msgh_id, 2928);
     assert_eq!(i32::from_le_bytes(rep_2828[36..40].try_into().unwrap()), 0);
     assert_eq!(
-        fb_uc.last_prop_key.lock().as_deref(),
+        fb_uc.last_prop_key.read().as_deref(),
         Some("IOFBGammaCount")
     );
 

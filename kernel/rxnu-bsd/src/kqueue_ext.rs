@@ -406,7 +406,11 @@ impl KqueueInstance {
             }
             return ready;
         }
-        if !changes.is_empty() {
+        let mut promoted_prev = false;
+        if let Some(tid) = in_flight_owner_tid.filter(|&t| t != 0) {
+            promoted_prev = self.retire_or_promote_in_flight_for_tid_locked(&mut g, tid);
+        }
+        if !changes.is_empty() || promoted_prev {
             self.refresh_summary(&mut g);
         }
         let poll_now_ns = if changes.is_empty() { now_ns } else { monotonic_ns() };

@@ -24,6 +24,7 @@ pub mod consts;
 pub mod consts_if_pktap;
 pub mod consts_route;
 pub mod dhcpv4_flow_divert_darwin25;
+pub mod dns_sd_mdns_edns0_darwin25;
 pub mod icmp_route;
 pub mod if_media_dl_arp_vlan_darwin25;
 pub mod ipsec_esp_ah_droptap_darwin25;

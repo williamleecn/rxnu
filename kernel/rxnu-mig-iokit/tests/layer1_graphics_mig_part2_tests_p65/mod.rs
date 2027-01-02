@@ -7,14 +7,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcPort, KernReturn, MachMessage, PortName};
 use rxnu_osserialize::OsValue;
 
 pub(crate) struct MockFbUserClient {
-    pub(crate) linked_clients: IrqSpinLock<Vec<String>>,
-    pub(crate) last_prop_key: IrqSpinLock<Option<String>>,
-    pub(crate) notify_port: IrqSpinLock<Option<Arc<IpcPort>>>,
+    pub(crate) linked_clients: IrqRwLock<Vec<String>>,
+    pub(crate) last_prop_key: IrqRwLock<Option<String>>,
+    pub(crate) notify_port: IrqRwLock<Option<Arc<IpcPort>>>,
     pub(crate) notify_type: AtomicU32,
     pub(crate) notify_refcon: AtomicU64,
     pub(crate) registry: Arc<IoRegistry>,
@@ -23,9 +23,9 @@ pub(crate) struct MockFbUserClient {
 impl MockFbUserClient {
     pub(crate) fn new(registry: Arc<IoRegistry>) -> Arc<Self> {
         Arc::new(Self {
-            linked_clients: IrqSpinLock::new(Vec::new()),
-            last_prop_key: IrqSpinLock::new(None),
-            notify_port: IrqSpinLock::new(None),
+            linked_clients: IrqRwLock::new(Vec::new()),
+            last_prop_key: IrqRwLock::new(None),
+            notify_port: IrqRwLock::new(None),
             notify_type: AtomicU32::new(0),
             notify_refcon: AtomicU64::new(0),
             registry,
@@ -35,7 +35,7 @@ impl MockFbUserClient {
     pub(crate) fn emit_vblank_notification(&self, seq: u64) -> Result<(), KernReturn> {
         let port = self
             .notify_port
-            .lock()
+            .read()
             .clone()
             .ok_or(KernReturn::InvalidRight)?;
         let refcon = self.notify_refcon.load(Ordering::Acquire);
@@ -85,7 +85,7 @@ impl UserClient for MockFbUserClient {
     }
     fn add_client(&self, other: &Arc<dyn UserClient>) -> Result<(), KernReturn> {
         self.linked_clients
-            .lock()
+            .write()
             .push(String::from(other.client_class_name()));
         Ok(())
     }
@@ -97,13 +97,13 @@ impl UserClient for MockFbUserClient {
     ) -> Result<(), KernReturn> {
         self.notify_type.store(notify_type, Ordering::Release);
         self.notify_refcon.store(refcon, Ordering::Release);
-        *self.notify_port.lock() = Some(port);
+        *self.notify_port.write() = Some(port);
         Ok(())
     }
     fn set_properties(&self, _creds: &TaskCredentials, props: &OsValue) -> Result<(), KernReturn> {
         if let OsValue::Dict(entries) = props {
             if let Some((k, _)) = entries.first() {
-                *self.last_prop_key.lock() = Some(k.clone());
+                *self.last_prop_key.write() = Some(k.clone());
                 return Ok(());
             }
         }

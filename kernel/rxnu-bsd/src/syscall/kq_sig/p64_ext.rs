@@ -180,6 +180,7 @@ impl XnuSyscallRouter {
         let mut data_cursor = data_out_va;
         for ev in &mut ready {
             if ev.filter == crate::kqueue::EVFILT_MACHPORT
+                && (ev.flags & crate::kqueue::EV_ERROR) == 0
                 && (ev.fflags & crate::kqueue::MACH_RCV_MSG_FFLAG) != 0
             {
                 let (rcv_va, rcv_cap, from_data_out) = if ev.ext[0] >= 0x1000

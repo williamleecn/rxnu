@@ -10,6 +10,7 @@ pub mod consts;
 pub mod domain_bootstrap_spec;
 pub mod job_plist_schema;
 pub mod launch_events_stream_spec;
+pub mod xpc_pipe_mach_service_router;
 pub mod plist;
 pub mod xpc_wire;
 

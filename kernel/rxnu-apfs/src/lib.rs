@@ -32,6 +32,7 @@ mod cow_ops;
 pub mod decmpfs;
 mod decmpfs_codecs;
 pub mod hash;
+pub mod integrity_seal_fext_spec;
 mod legacy_read;
 pub mod native_btree;
 mod native_btree_build;

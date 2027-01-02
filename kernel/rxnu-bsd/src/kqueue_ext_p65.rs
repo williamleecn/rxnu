@@ -213,4 +213,80 @@ impl KqueueInstance {
             in_flight_owner_tid,
         )
     }
+
+    pub(super) fn retire_or_promote_in_flight_for_tid_locked(
+        &self,
+        g: &mut super::super::KnoteTable,
+        tid: u64,
+    ) -> bool {
+        if tid == 0 || !self.has_in_flight_oneshots() {
+            return false;
+        }
+        let mut promoted: alloc::vec::Vec<(i16, u64, u64)> = alloc::vec::Vec::new();
+        {
+            let mut infl = self.in_flight_oneshots.lock();
+            if infl.is_empty() {
+                return false;
+            }
+            let mut idx = 0;
+            while idx < infl.len() {
+                if infl[idx].0 == tid {
+                    let (_, filter, ident, udata, contested) = infl.swap_remove(idx);
+                    if contested {
+                        promoted.push((filter, ident, udata));
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        let mut inserted_any = false;
+        for (filter, ident, udata) in promoted {
+            let key = (filter, ident, udata);
+            if !g.contains_key(&key) {
+                g.insert(
+                    key,
+                    Knote {
+                        ident,
+                        filter,
+                        flags: EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT,
+                        qos: 0,
+                        udata,
+                        watch_fflags: 0,
+                        pending_fflags: 0,
+                        data: 0,
+                        ext: [0; 4],
+                        vnode_path: None,
+                        timer_period_ns: 0,
+                        timer_deadline_ns: 0,
+                        sock_delivered_level: 0,
+                        sock_eof: false,
+                        pty_eof: false,
+                        triggered: true,
+                        enabled: true,
+                        defer_delete: true,
+                    },
+                );
+                inserted_any = true;
+            }
+        }
+        inserted_any
+    }
+
+    /// Completes all in-flight `EV_DISPATCH2 | EV_ONESHOT` knotes owned by `tid` when `tid`
+    /// finishes its Ring-3 workqueue/workloop upcall:
+    /// - Uncontested oneshots (`contested == false`) are retired so subsequent `EV_DELETE` or
+    ///   recycled `(ident, udata)` registrations never observe a stale `EINPROGRESS`.
+    /// - Contested oneshots (`contested == true`, where a concurrent deleter received
+    ///   `EINPROGRESS` while `tid` was running) are promoted to ready `defer_delete` knotes so
+    ///   the `0x192` (`EV_DISPATCH2 | EV_ONESHOT | EV_DELETE`) delete-ack is delivered cleanly.
+    pub fn finish_upcall_in_flight_oneshots_for_tid(&self, tid: u64) {
+        if tid == 0 || !self.has_in_flight_oneshots() {
+            return;
+        }
+        let mut g = self.notes.lock();
+        if self.retire_or_promote_in_flight_for_tid_locked(&mut g, tid) {
+            self.refresh_summary(&mut g);
+        }
+    }
 }

@@ -227,7 +227,10 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
     let mut cursor = msg_data_va;
     let mut rem = WQ_KEVENT_DATA_SIZE;
     for ev in ready.iter_mut() {
-        if ev.filter != EVFILT_MACHPORT || (ev.fflags & MACH_RCV_MSG_FFLAG) == 0 {
+        if ev.filter != EVFILT_MACHPORT
+            || (ev.flags & crate::kqueue::EV_ERROR) != 0
+            || (ev.fflags & MACH_RCV_MSG_FFLAG) == 0
+        {
             continue;
         }
         let (dest_va, cap, from_stack) = if ev.ext[0] >= 0x1000 && ev.ext[1] >= 24 {

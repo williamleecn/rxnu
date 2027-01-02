@@ -10,6 +10,7 @@ pub mod bpb_fsinfo_dirty_spec;
 pub mod consts;
 pub mod exfat_appledouble_darwin25;
 pub mod exfat_fileset_stream_spec;
+pub mod exfat_upcase_dir_mut_spec;
 pub mod iso9660_eltorito_spec;
 pub mod lfn;
 pub mod udf_ecma167_spec;
