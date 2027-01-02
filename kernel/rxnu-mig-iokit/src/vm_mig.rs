@@ -304,7 +304,7 @@ impl IokitMigServer {
         let named_entry = if obj_port.raw() != 0 {
             caller
                 .ipc
-                .lock()
+                .read()
                 .lookup_receive_or_send(obj_port)
                 .ok()
                 .and_then(|p| match *p.kobject() {

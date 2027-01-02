@@ -50,6 +50,7 @@ pub mod native_volume;
 pub mod nx_reaper_efi_fusion_spec;
 pub mod omap_snap_meta_spec;
 pub mod phys_ext_refcount_reflock_spec;
+pub mod snap_visibility_ext_spec;
 mod native_volume_cache;
 mod native_volume_read;
 pub mod spaceman_bitmap_spec;

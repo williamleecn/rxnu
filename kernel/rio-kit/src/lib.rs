@@ -31,6 +31,7 @@ pub mod iomemorycursor_iostatistics_diag_darwin25;
 pub mod iodmacommand_iomapper_memdesc_darwin25;
 pub mod iorpc_workloop_eventsource_darwin25;
 pub mod iopolled_ionvram_ioservicepm_darwin25;
+pub mod iobuffer_cmdpool_filter_debug_darwin25;
 pub mod iopm_root_domain;
 pub mod matching;
 #[path = "registry_p64.rs"]

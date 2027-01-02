@@ -73,7 +73,7 @@ impl IokitMigServer {
         let parent_entry_opt = if parent_port != PortName::NULL {
             caller
                 .ipc
-                .lock()
+                .read()
                 .lookup_receive_or_send(parent_port)
                 .ok()
                 .and_then(|p| match *p.kobject() {

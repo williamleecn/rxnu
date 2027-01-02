@@ -38,7 +38,7 @@ impl IokitMigServer {
         {
             let tid = caller
                 .ipc
-                .lock()
+                .read()
                 .lookup_receive_or_send(req_hdr.msgh_remote_port)
                 .ok()
                 .and_then(|p| match *p.kobject() {

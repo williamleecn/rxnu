@@ -42,7 +42,7 @@ impl DiskImages2DeviceState {
         {
             return Ok(());
         }
-        let hooks_opt = *DI2_HOOKS.lock();
+        let hooks_opt = *DI2_HOOKS.read();
         let Some(hooks) = hooks_opt else {
             return Ok(());
         };

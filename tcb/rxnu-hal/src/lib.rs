@@ -18,6 +18,7 @@ pub mod io;
 pub mod iommu;
 pub mod kmod;
 pub mod mm;
+pub mod mpsc_ring_ticket_timerq_darwin25;
 pub mod smp_tlb;
 pub mod smr_epoch_pqueue_remotetime_darwin25;
 pub mod sparse_mm;

@@ -171,7 +171,7 @@ impl UserClient for DiDeviceIoUserClient {
                     RegistryEntry::attach_child(&dev_entry, uc_node);
                 }
 
-                let hooks_opt = *DI2_HOOKS.lock();
+                let hooks_opt = *DI2_HOOKS.read();
                 if let (Some(hooks), Some(reg), Some(dev_entry)) = (
                     hooks_opt,
                     self.state.registry.upgrade(),
@@ -229,7 +229,7 @@ impl UserClient for DiDeviceIoUserClient {
         }
         let unit = self.state.attached_unit.swap(u32::MAX, Ordering::AcqRel);
         if unit != u32::MAX {
-            let hooks_opt = *DI2_HOOKS.lock();
+            let hooks_opt = *DI2_HOOKS.read();
             if let (Some(hooks), Some(reg), Some(dev_entry)) = (
                 hooks_opt,
                 self.state.registry.upgrade(),

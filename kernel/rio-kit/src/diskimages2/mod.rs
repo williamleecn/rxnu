@@ -102,7 +102,7 @@ impl Di2HooksSlot {
     }
 
     #[inline]
-    pub(super) fn lock(&self) -> Di2HooksGuard {
+    pub(super) fn read(&self) -> Di2HooksGuard {
         Di2HooksGuard(self.get())
     }
 }

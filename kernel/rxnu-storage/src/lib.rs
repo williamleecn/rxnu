@@ -23,6 +23,7 @@ pub mod parallels_hdd_diskcopy42_spec;
 pub mod xar_pkg_archive_spec;
 pub mod applesingle_macbinary_spec;
 pub mod pbzx_cpio_odc_payload_spec;
+pub mod udif_adc_blkx_chunk_spec;
 
 use alloc::sync::Arc;
 use alloc::vec;

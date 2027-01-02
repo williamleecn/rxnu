@@ -17,6 +17,7 @@ pub use encode_xml::*;
 pub mod bplist00;
 pub mod core_entitlements_der_ce;
 pub mod kcdata_tlv_codec;
+pub mod binary_backref_dedup_spec;
 
 pub use decode::{
     decode_auto, decode_base64, decode_binary, decode_xml_subset, encode_base64, MAX_XML_DEPTH,

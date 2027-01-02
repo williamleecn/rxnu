@@ -122,7 +122,7 @@ impl IokitMigServer {
     ) -> Result<Vec<u8>, KernReturn> {
         let is_task_port = caller
             .ipc
-            .lock()
+            .read()
             .lookup_receive_or_send(req_hdr.msgh_remote_port)
             .ok()
             .is_some_and(|p| matches!(*p.kobject(), KernelObject::Task { .. }));
@@ -136,7 +136,7 @@ impl IokitMigServer {
         let (cached_raw, _hits, _misses) = rxnu_mach::vm::global_page_cache_stats();
         let cached_pages = cached_raw as u64;
         let live_tasks = {
-            let g = self.tasks_by_pid.lock();
+            let g = self.tasks_by_pid.read();
             (g.values().filter(|w| w.strong_count() > 0).count().max(1)) as u64
         };
 

@@ -13,6 +13,7 @@ pub mod alloc_bitmap_spec;
 pub mod attr_btree_spec;
 pub mod btree;
 pub mod btree_node_header_map_spec;
+pub mod btree_split_merge_spec;
 pub mod catalog_record_spec;
 mod cache;
 pub mod consts;

@@ -160,7 +160,7 @@ fn srv_222_host_create_mach_voucher(
 ) -> Result<Vec<u8>, KernReturn> {
     let host_port = task
         .ipc
-        .lock()
+        .read()
         .lookup_receive_or_send(req_hdr.msgh_remote_port)?;
     if !matches!(*host_port.kobject(), KernelObject::Host) {
         return Err(KernReturn::InvalidArgument);
@@ -307,7 +307,7 @@ pub(crate) fn srv_5404_mach_voucher_debug_info(
     }
     let port_opt = target
         .ipc
-        .lock()
+        .read()
         .lookup_receive_or_send(PortName(voucher_name))
         .ok();
     let Some(port) = port_opt else {
@@ -344,7 +344,7 @@ pub fn try_handle_voucher_mig(
         MIG_MACH_VOUCHER_DEBUG_INFO => {
             let is_foreign_task = task
                 .ipc
-                .lock()
+                .read()
                 .lookup_receive_or_send(req_hdr.msgh_remote_port)
                 .ok()
                 .is_some_and(|p| {

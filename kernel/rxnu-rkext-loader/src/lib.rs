@@ -22,6 +22,7 @@ pub mod mach_loader_nlist_reloc_darwin25;
 pub mod dyld_exports_trie_funcstarts;
 pub mod macho_lcnote_linkeropt_atom;
 pub mod dyld_shared_cache_slide_spec;
+pub mod dyld_subcache_chained_matrix_spec;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

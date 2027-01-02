@@ -61,7 +61,7 @@ impl IokitMigServer {
                     Some(
                         caller
                             .ipc
-                            .lock()
+                            .read()
                             .lookup_receive_or_send(pd.name)
                             .map_err(|_| KernReturn::InvalidRight)?,
                     )
@@ -95,7 +95,7 @@ impl IokitMigServer {
                 }
                 let old: Vec<(u32, Arc<IpcPort>, i32, i32)> = self
                     .host_exception_ports
-                    .lock()
+                    .read()
                     .iter()
                     .filter(|(m, p, _, _)| (*m & mask) != 0 && p.is_active())
                     .cloned()
@@ -152,7 +152,7 @@ impl IokitMigServer {
                     Some(
                         caller
                             .ipc
-                            .lock()
+                            .read()
                             .lookup_receive_or_send(pd.name)
                             .map_err(|_| KernReturn::InvalidRight)?,
                     )
@@ -200,7 +200,7 @@ impl IokitMigServer {
                         Some(
                             caller
                                 .ipc
-                                .lock()
+                                .read()
                                 .lookup_receive_or_send(pd.name)
                                 .map_err(|_| KernReturn::InvalidRight)?,
                         )

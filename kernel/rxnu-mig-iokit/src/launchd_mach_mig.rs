@@ -29,6 +29,12 @@ impl IokitMigServer {
         if task.is_mig_registered_for_server(tag) {
             return;
         }
+        if self.tasks_by_pid.read().get(&task.pid).is_some_and(|w| {
+            w.strong_count() > 0 && core::ptr::eq(w.as_ptr(), Arc::as_ptr(task))
+        }) {
+            task.mark_mig_registered_for_server(tag);
+            return;
+        }
         let mut g = self.tasks_by_pid.lock();
         let is_live_same = g.get(&task.pid).is_some_and(|w| {
             w.strong_count() > 0 && core::ptr::eq(w.as_ptr(), Arc::as_ptr(task))
@@ -44,7 +50,7 @@ impl IokitMigServer {
     }
 
     pub fn lookup_task_by_pid(&self, pid: u32) -> Option<Arc<MachTaskContext>> {
-        self.tasks_by_pid.lock().get(&pid).and_then(Weak::upgrade)
+        self.tasks_by_pid.read().get(&pid).and_then(Weak::upgrade)
     }
 
     pub(crate) fn resolve_target_task(
@@ -81,7 +87,7 @@ impl IokitMigServer {
     ) -> (Arc<MachTaskContext>, u64) {
         let found = caller
             .ipc
-            .lock()
+            .read()
             .lookup_receive_or_send(remote_port)
             .ok()
             .and_then(|p| match *p.kobject() {
@@ -107,8 +113,8 @@ impl IokitMigServer {
     ) -> Vec<u8> {
         let cnt = entries.len().min(32);
         let mut port_names = Vec::with_capacity(cnt);
-        {
-            let mut ipc = caller.ipc.lock();
+        if cnt > 0 {
+            let mut ipc = caller.ipc.write();
             for (_, p, _, _) in entries.iter().take(cnt) {
                 port_names.push(ipc.insert_send_right(Arc::clone(p)).unwrap_or(PortName::NULL));
             }

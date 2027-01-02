@@ -112,7 +112,7 @@ impl IokitMigServer {
                         return Some(
                             target
                                 .ipc
-                                .lock()
+                                .read()
                                 .get_port_urefs(PortName(raw_p), right)
                                 .map(|cnt| Self::encode_single_u32_reply(req_hdr, cnt)),
                         );

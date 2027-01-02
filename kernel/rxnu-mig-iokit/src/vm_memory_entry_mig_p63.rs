@@ -305,7 +305,7 @@ impl IokitMigServer {
         validate_memory_entry_or_task_port(caller, req_hdr.msgh_remote_port)?;
         let pages: u64 = caller
             .ipc
-            .lock()
+            .read()
             .lookup_receive_or_send(req_hdr.msgh_remote_port)
             .ok()
             .and_then(|p| match *p.kobject() {

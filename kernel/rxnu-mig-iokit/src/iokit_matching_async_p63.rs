@@ -129,7 +129,7 @@ impl IokitMigServer {
     ) -> Result<Vec<u8>, KernReturn> {
         let uc_opt = task
             .ipc
-            .lock()
+            .read()
             .lookup_send(req_hdr.msgh_remote_port)
             .ok()
             .and_then(|port| match *port.kobject() {
