@@ -33,7 +33,7 @@ fn recvfrom_cmsg_blocking_aware(
     let deadline = monotonic_ns().saturating_add(50_000_000);
     while monotonic_ns() < deadline {
         pump_hw_network_io();
-        if proc.has_any_pending_signal_lockfree() && proc.signals.lock().has_deliverable_signal() {
+        if proc.has_any_pending_signal_lockfree() && proc.signals.read().has_deliverable_signal() {
             return Err(Errno::Eintr);
         }
         match proc.vfs.net_stack.recvfrom_cmsg_aware(sid, kbuf) {

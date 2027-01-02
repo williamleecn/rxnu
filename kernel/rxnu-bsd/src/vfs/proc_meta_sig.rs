@@ -274,7 +274,7 @@ impl RamFs {
     pub fn signal_process_group(&self, target_pgid: u32, signo: u32) -> BsdResult<usize> {
         let targets: Vec<(
             u32,
-            Arc<IrqSpinLock<SignalTable>>,
+            Arc<crate::proc::ProcRwField<SignalTable>>,
             Option<Arc<rxnu_mach::vm::MachTaskContext>>,
             Arc<crate::proc::ProcRwField<String>>,
         )> = {

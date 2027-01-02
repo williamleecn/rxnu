@@ -12,6 +12,7 @@
 // 1. FIPS 180-4 SHA-256, HMAC-SHA256 & HKDF-SHA256
 // ============================================================================
 
+pub mod aea_coretrust_crc32c;
 pub mod aes_gcm_chunklist;
 pub mod aes_xts;
 pub mod aes_kw_rfc3394;
@@ -21,6 +22,7 @@ pub mod curve25519;
 pub mod pbkdf2_hkdf_cmac;
 pub mod sha1_uuid;
 
+pub use aea_coretrust_crc32c::*;
 pub use aes_gcm_chunklist::*;
 pub use aes_xts::{Aes128Xts, Aes256Xts};
 pub use aes_kw_rfc3394::*;

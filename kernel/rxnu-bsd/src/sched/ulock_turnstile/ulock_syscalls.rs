@@ -265,7 +265,7 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     let interruptible = op != UL_UNFAIR_LOCK && op != UL_UNFAIR_LOCK64_SHARED;
     if interruptible && proc.may_have_deliverable_signal_lockfree() {
         if let Some(cur_tid) = pre_tid_opt {
-            if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+            if proc.signals.read().has_deliverable_for_thread(proc.pid, cur_tid) {
                 return deliver_ulock_signal_or_eintr(&proc, cur_tid, frame, no_errno);
             }
         }
@@ -311,7 +311,7 @@ pub(crate) fn handle_ulock_wait(frame: &SyscallFrame, is_wait2: bool) -> Syscall
     }
     if interruptible
         && proc.may_have_deliverable_signal_lockfree()
-        && proc.signals.lock().has_deliverable_for_thread(proc.pid, waiter_tid)
+        && proc.signals.read().has_deliverable_for_thread(proc.pid, waiter_tid)
     {
         drop(g);
         return deliver_ulock_signal_or_eintr(&proc, waiter_tid, frame, no_errno);

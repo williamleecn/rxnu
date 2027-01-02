@@ -271,8 +271,14 @@ fn test_wave11_t6_fsctl_apfs_vol_and_proc_meta_sig_fastpaths() {
         "signal_pid without watchers should take only proc_signals.read() + meta.comm.read() + mach_exc read (0 proc_kqueues)"
     );
     assert_eq!(
+        total_spin(&after).saturating_sub(total_spin(&before)),
+        0,
+        "signal_pid must take 0 IrqSpinLocks after SignalTable ProcRwField upgrade"
+    );
+    assert_eq!(
         total_rw_writes(&after).saturating_sub(total_rw_writes(&before)),
-        0
+        1,
+        "signal_pid mutates SignalTable::post_signal via 1 ProcRwField write lock (0 proc_kqueues locks)"
     );
 
     // get_registered_task & get_registered_ppid use shared read().

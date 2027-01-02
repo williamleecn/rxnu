@@ -35,7 +35,7 @@ pub fn handle_posix_sem_trap(num: u32, frame: &SyscallFrame) -> SyscallAction {
     match num {
         SYS_SEM_WAIT | SYS_SEM_WAIT_NOCANCEL => {
             proc.vfs.posix_sem.note_sem_wait();
-            if num == SYS_SEM_WAIT && proc.has_any_pending_signal_lockfree() && proc.signals.lock().has_deliverable_signal() {
+            if num == SYS_SEM_WAIT && proc.has_any_pending_signal_lockfree() && proc.signals.read().has_deliverable_signal() {
                 return SyscallAction::ReturnBsdError(Errno::Eintr.code());
             }
             let gs_now = current_syscall_user_gs_base();

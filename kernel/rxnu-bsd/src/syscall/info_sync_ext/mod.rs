@@ -343,7 +343,7 @@ impl XnuSyscallRouter {
                 let oset_uptr = frame.arg2_rdx;
                 let main_tid = proc.main_tid();
                 let tid = self.current_active_tid().unwrap_or(main_tid);
-                let prev = proc.signals.lock().blocked_mask_for_thread(tid);
+                let prev = proc.signals.read().blocked_mask_for_thread(tid);
                 if set_uptr != 0 {
                     let b = proc
                         .task

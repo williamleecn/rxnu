@@ -77,10 +77,10 @@ impl BsdProcess {
         };
         let cloned_pth = *self.pthread_reg.read();
         let cloned_ustack = self.user_stack_top.load(Ordering::Acquire);
-        let mut cloned_sig_tbl = self.signals.lock().clone();
+        let mut cloned_sig_tbl = self.signals.read().clone();
         cloned_sig_tbl.reset_for_fork(caller_tid);
         let cloned_sig_pending_mirror = cloned_sig_tbl.pending_mirror();
-        let cloned_sigs = Arc::new(IrqSpinLock::new(cloned_sig_tbl));
+        let cloned_sigs = Arc::new(ProcRwField::new(cloned_sig_tbl));
         let child_euid = Arc::new(AtomicU32::new(cur_uid));
         let child_gid = Arc::new(AtomicU32::new(cur_gid));
         let child_egid = Arc::new(AtomicU32::new(cur_egid));

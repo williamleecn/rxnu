@@ -49,6 +49,7 @@ mod native_volume_read;
 pub mod spaceman_bitmap_spec;
 mod streaming_builder;
 pub mod xf_blob_ext_spec;
+pub mod xattr_sibling_spec;
 
 mod btree_walk_p65;
 

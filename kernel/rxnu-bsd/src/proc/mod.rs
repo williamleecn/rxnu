@@ -33,7 +33,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::{IpcPort, KernelObject, PortName};
 
@@ -431,7 +431,7 @@ pub struct BsdProcess {
     pub cr3_phys_cached: AtomicU64,
     pub nonmain_sigmask_epoch: AtomicU64,
     pub user_stack_top: AtomicU64,
-    pub signals: Arc<IrqSpinLock<SignalTable>>,
+    pub signals: Arc<ProcRwField<SignalTable>>,
     pub sig_pending_mirror: Arc<AtomicU32>,
     pub(crate) next_tid: AtomicU64,
     pub host_self_port: PortName,
@@ -493,7 +493,7 @@ impl BsdProcess {
         let cmdline_args = Arc::new(ProcRwField::new(Vec::new()));
         let sig_tbl = SignalTable::new();
         let sig_pending_mirror = sig_tbl.pending_mirror();
-        let signals = Arc::new(IrqSpinLock::new(sig_tbl));
+        let signals = Arc::new(ProcRwField::new(sig_tbl));
         vfs.register_process_meta(
             pid,
             ppid,

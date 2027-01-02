@@ -212,7 +212,7 @@ pub(crate) fn task_has_sigsuspend_wake(
         matches!(raw_num, 0x0200_006F | 0x0200_019A)
             .then_some((ctx_rdi as u32) & !UNBLOCKABLE_SIG_MASK)
     });
-    let sigs = proc.signals.lock();
+    let sigs = proc.signals.read();
     if sigs.has_deliverable_for_thread(proc.pid, tid) {
         return true;
     }
@@ -256,7 +256,7 @@ pub(crate) fn build_ring3_signal_handler_context_for_thread(
         | crate::macos_cli_go_py_consts::SA_USERTRAMP
         | crate::macos_cli_go_py_consts::SA_64REGSET;
     if is_native || act.tramp_rip != 0 || (act.sa_flags & darwin_abi_flags) != 0 {
-        let prev_mask = proc.signals.lock().blocked_mask_for_thread(tid);
+        let prev_mask = proc.signals.read().blocked_mask_for_thread(tid);
         let built = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
             .build_signal_delivery_frame(
                 proc.pid, tid, signo, act.sa_flags, act.sa_mask, prev_mask,

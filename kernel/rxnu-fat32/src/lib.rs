@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod bpb_fsinfo_dirty_spec;
 pub mod consts;
 pub mod exfat_appledouble_darwin25;
 pub mod iso9660_eltorito_spec;

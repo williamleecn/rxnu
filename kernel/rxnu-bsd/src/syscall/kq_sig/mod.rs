@@ -44,7 +44,7 @@ impl XnuSyscallRouter {
                         };
                         proc.signals.lock().set_action(sig, new_entry)?
                     } else {
-                        proc.signals.lock().get_action(sig)?
+                        proc.signals.read().get_action(sig)?
                     };
                     if oact_uptr != 0 {
                         if is_native {
@@ -80,7 +80,7 @@ impl XnuSyscallRouter {
                     sig_poll_iov_p70::precheck_sigprocmask(how, set_uptr, oset_uptr)?;
                     let main_tid = proc.main_tid();
                     let tid = self.current_active_tid().unwrap_or(main_tid);
-                    let prev = proc.signals.lock().blocked_mask_for_thread(tid);
+                    let prev = proc.signals.read().blocked_mask_for_thread(tid);
                     if set_uptr != 0 {
                         let b = proc
                             .task

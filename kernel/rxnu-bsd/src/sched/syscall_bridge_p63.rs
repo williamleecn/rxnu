@@ -239,7 +239,7 @@ pub(super) fn handle_preempt_kevent_syscall(num: u32, frame: &SyscallFrame) -> S
                         return SyscallAction::ReturnToUser(out_cnt);
                     }
                     if proc.may_have_deliverable_signal_lockfree()
-                        && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid)
+                        && proc.signals.read().has_deliverable_for_thread(proc.pid, cur_tid)
                     {
                         if existing_dl.is_some() {
                             if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {

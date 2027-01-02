@@ -376,7 +376,7 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
                         }
                         return SyscallAction::ReturnToUser(ready);
                     }
-                    if proc.may_have_deliverable_signal_lockfree() && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+                    if proc.may_have_deliverable_signal_lockfree() && proc.signals.read().has_deliverable_for_thread(proc.pid, cur_tid) {
                         if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
                             let cur = sched.active_idx();
                             sched.tasks[cur].io_wait_deadline_ns = None;
@@ -420,7 +420,7 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
                 })
             };
             if let Some((proc, cur_tid)) = proc_opt {
-                if proc.may_have_deliverable_signal_lockfree() && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+                if proc.may_have_deliverable_signal_lockfree() && proc.signals.read().has_deliverable_for_thread(proc.pid, cur_tid) {
                     return wait_sig::deliver_pending_signal_or_eintr(&proc, frame);
                 }
                 return suspend_or_short_spin_restart(frame, &proc, 30_000_000_000);

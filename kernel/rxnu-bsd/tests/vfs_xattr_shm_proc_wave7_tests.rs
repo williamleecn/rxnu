@@ -10,7 +10,6 @@ use rxnu_bsd::vfs::xattr_firmlink::{
     xattr_overlay_shard_align, xattr_overlay_shard_index, XATTR_OVERLAY_SHARDS,
 };
 use rxnu_bsd::vfs::{O_CREAT, O_EXCL, O_RDWR, RamFs};
-use rxnu_hal::sync::IrqSpinLock;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Barrier};
@@ -181,7 +180,7 @@ fn proc_signals_and_exited_children_concurrent_8_thread_queries() {
     for t in 0..nthreads {
         for i in 0..procs_per_thread {
             let pid = 100 + (t * 100 + i) as u32;
-            let sigs = Arc::new(IrqSpinLock::new(SignalTable::new()));
+            let sigs = Arc::new(rxnu_bsd::proc::ProcRwField::new(SignalTable::new()));
             vfs.register_process_meta(
                 pid,
                 1,

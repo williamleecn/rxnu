@@ -328,7 +328,7 @@ impl RamFs {
         comm: Arc<crate::proc::ProcRwField<String>>,
         exec_path: Arc<crate::proc::ProcRwField<String>>,
         argv: Arc<crate::proc::ProcRwField<Vec<String>>>,
-        sigs: &Arc<IrqSpinLock<SignalTable>>,
+        sigs: &Arc<crate::proc::ProcRwField<SignalTable>>,
     ) {
         let now_ns = monotonic_ns();
         let boot_epoch = rxnu_hal::time::boot_unix_epoch_sec() as i64;
