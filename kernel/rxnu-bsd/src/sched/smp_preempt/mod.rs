@@ -21,9 +21,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::apic::online_cpu_count;
 use rxnu_hal::smp_tlb::MAX_SMP_CPUS;
 
-pub(in crate::sched) static DEFERRED_REAPED_TASKS: rxnu_hal::sync::IrqSpinLock<
+pub(in crate::sched) static DEFERRED_REAPED_TASKS: rxnu_hal::sync::IrqRwLock<
     Vec<ScheduledProcess>,
-> = rxnu_hal::sync::IrqSpinLock::new(Vec::new());
+> = rxnu_hal::sync::IrqRwLock::new(Vec::new());
 static DEFERRED_REAPED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PROC_CLASSIFY_GEN: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_READY_HINT: AtomicBool = AtomicBool::new(false);
@@ -50,7 +50,7 @@ pub(in crate::sched) fn push_deferred_reaped_tasks(mut reaped: Vec<ScheduledProc
     if reaped.is_empty() {
         return;
     }
-    let mut g = DEFERRED_REAPED_TASKS.lock();
+    let mut g = DEFERRED_REAPED_TASKS.write();
     g.append(&mut reaped);
     DEFERRED_REAPED_COUNT.store(g.len(), Ordering::Release);
 }
@@ -62,7 +62,7 @@ pub(crate) fn take_deferred_reaped_tasks() -> Vec<ScheduledProcess> {
     if DEFERRED_REAPED_COUNT.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
-    let mut g = DEFERRED_REAPED_TASKS.lock();
+    let mut g = DEFERRED_REAPED_TASKS.write();
     let out = if g.is_empty() {
         Vec::new()
     } else {
@@ -70,6 +70,12 @@ pub(crate) fn take_deferred_reaped_tasks() -> Vec<ScheduledProcess> {
     };
     DEFERRED_REAPED_COUNT.store(0, Ordering::Release);
     out
+}
+
+/// Public zero-lock-when-empty wrapper for draining deferred reaped tasks.
+#[inline]
+pub fn drain_deferred_reaped_tasks() -> Vec<ScheduledProcess> {
+    take_deferred_reaped_tasks()
 }
 
 #[derive(Debug, Clone)]

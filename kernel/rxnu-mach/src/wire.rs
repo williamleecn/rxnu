@@ -6,21 +6,189 @@
 use crate::{KernReturn, PortName};
 use alloc::vec::Vec;
 
+pub const MACH_MSG_TIMEOUT_NONE: u32 = 0;
+
+pub const MACH_MSGH_BITS_ZERO: u32 = 0x0000_0000;
+pub const MACH_MSGH_BITS_REMOTE_MASK: u32 = 0x0000_001F;
+pub const MACH_MSGH_BITS_LOCAL_MASK: u32 = 0x0000_1F00;
+pub const MACH_MSGH_BITS_VOUCHER_MASK: u32 = 0x001F_0000;
+pub const MACH_MSGH_BITS_PORTS_MASK: u32 =
+    MACH_MSGH_BITS_REMOTE_MASK | MACH_MSGH_BITS_LOCAL_MASK | MACH_MSGH_BITS_VOUCHER_MASK;
 pub const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
+pub const MACH_MSGH_BITS_USER: u32 = 0x801F_1F1F;
+pub const MACH_MSGH_BITS_RAISEIMP: u32 = 0x2000_0000;
+pub const MACH_MSGH_BITS_DENAP: u32 = MACH_MSGH_BITS_RAISEIMP;
+pub const MACH_MSGH_BITS_IMPHOLDASRT: u32 = 0x1000_0000;
+pub const MACH_MSGH_BITS_DENAPHOLDASRT: u32 = MACH_MSGH_BITS_IMPHOLDASRT;
+pub const MACH_MSGH_BITS_CIRCULAR: u32 = 0x1000_0000;
+pub const MACH_MSGH_BITS_USED: u32 = 0xB01F_1F1F;
+
+pub const MACH_MSG_TYPE_PORT_NONE: u8 = 0;
+pub const MACH_MSG_TYPE_PORT_NAME: u8 = 15;
 pub const MACH_MSG_TYPE_MOVE_RECEIVE: u8 = 16;
 pub const MACH_MSG_TYPE_MOVE_SEND: u8 = 17;
 pub const MACH_MSG_TYPE_MOVE_SEND_ONCE: u8 = 18;
 pub const MACH_MSG_TYPE_COPY_SEND: u8 = 19;
 pub const MACH_MSG_TYPE_MAKE_SEND: u8 = 20;
 pub const MACH_MSG_TYPE_MAKE_SEND_ONCE: u8 = 21;
+pub const MACH_MSG_TYPE_COPY_RECEIVE: u8 = 22;
+pub const MACH_MSG_TYPE_DISPOSE_RECEIVE: u8 = 24;
+pub const MACH_MSG_TYPE_DISPOSE_SEND: u8 = 25;
+pub const MACH_MSG_TYPE_DISPOSE_SEND_ONCE: u8 = 26;
+pub const MACH_MSG_TYPE_PORT_RECEIVE: u8 = MACH_MSG_TYPE_MOVE_RECEIVE;
+pub const MACH_MSG_TYPE_PORT_SEND: u8 = MACH_MSG_TYPE_MOVE_SEND;
+pub const MACH_MSG_TYPE_PORT_SEND_ONCE: u8 = MACH_MSG_TYPE_MOVE_SEND_ONCE;
+pub const MACH_MSG_TYPE_LAST: u8 = 22;
 
 pub const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 pub const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
 pub const MACH_MSG_OOL_PORTS_DESCRIPTOR: u8 = 2;
 pub const MACH_MSG_OOL_VOLATILE_DESCRIPTOR: u8 = 3;
 pub const MACH_MSG_GUARDED_PORT_DESCRIPTOR: u8 = 4;
+pub const MACH_MSG_DESCRIPTOR_MAX: u8 = MACH_MSG_GUARDED_PORT_DESCRIPTOR;
+
 pub const MACH_MSG_PHYSICAL_COPY: u8 = 0;
 pub const MACH_MSG_VIRTUAL_COPY: u8 = 1;
+pub const MACH_MSG_ALLOCATE: u8 = 2;
+pub const MACH_MSG_OVERWRITE: u8 = 3;
+
+pub const MACH_MSG_GUARD_FLAGS_NONE: u32 = 0x0000;
+pub const MACH_MSG_GUARD_FLAGS_IMMOVABLE_RECEIVE: u32 = 0x0001;
+pub const MACH_MSG_GUARD_FLAGS_UNGUARDED_ON_SEND: u32 = 0x0002;
+pub const MACH_MSG_GUARD_FLAGS_MASK: u32 = 0x0003;
+
+// `mach_msg` option flags (`xnu-12377.121.6/osfmk/mach/message.h`).
+pub const MACH_MSG_OPTION_NONE: u32 = 0x0000_0000;
+pub const MACH_SEND_MSG: u32 = 0x0000_0001;
+pub const MACH_RCV_MSG: u32 = 0x0000_0002;
+pub const MACH_RCV_LARGE: u32 = 0x0000_0004;
+pub const MACH_RCV_LARGE_IDENTITY: u32 = 0x0000_0008;
+pub const MACH_SEND_TIMEOUT: u32 = 0x0000_0010;
+pub const MACH_SEND_OVERRIDE: u32 = 0x0000_0020;
+pub const MACH_SEND_INTERRUPT: u32 = 0x0000_0040;
+pub const MACH_SEND_NOTIFY: u32 = 0x0000_0080;
+pub const MACH_SEND_ALWAYS: u32 = 0x0001_0000;
+pub const MACH_SEND_FILTER_NONFATAL: u32 = 0x0001_0000;
+pub const MACH_SEND_TRAILER: u32 = 0x0002_0000;
+pub const MACH_SEND_NOIMPORTANCE: u32 = 0x0004_0000;
+pub const MACH_SEND_NODENAP: u32 = MACH_SEND_NOIMPORTANCE;
+pub const MACH_SEND_IMPORTANCE: u32 = 0x0008_0000;
+pub const MACH_SEND_SYNC_OVERRIDE: u32 = 0x0010_0000;
+pub const MACH_SEND_PROPAGATE_QOS: u32 = 0x0020_0000;
+pub const MACH_SEND_SYNC_USE_THRPRI: u32 = MACH_SEND_PROPAGATE_QOS;
+pub const MACH_SEND_KERNEL: u32 = 0x0040_0000;
+pub const MACH_SEND_SYNC_BOOTSTRAP_CHECKIN: u32 = 0x0080_0000;
+
+pub const MACH_RCV_TIMEOUT: u32 = 0x0000_0100;
+pub const MACH_MSG_STRICT_REPLY: u32 = 0x0000_0200;
+pub const MACH_RCV_NOTIFY: u32 = 0x0000_0000;
+pub const MACH_RCV_INTERRUPT: u32 = 0x0000_0400;
+pub const MACH_RCV_VOUCHER: u32 = 0x0000_0800;
+pub const MACH_RCV_OVERWRITE: u32 = 0x0000_0000;
+pub const MACH_RCV_GUARDED_DESC: u32 = 0x0000_1000;
+pub const MACH_RCV_SYNC_WAIT: u32 = 0x0000_4000;
+pub const MACH_RCV_SYNC_PEEK: u32 = 0x0000_8000;
+
+// Trailer format, element selectors, and LP64 sizes (`xnu-12377.121.6/osfmk/mach/message.h`).
+pub const MACH_MSG_TRAILER_FORMAT_0: u32 = 0;
+pub const MACH_MSG_TRAILER_MINIMUM_SIZE: usize = 8;
+pub const MACH_MSG_TRAILER_SEQNO_SIZE: usize = 12;
+pub const MACH_MSG_TRAILER_SECURITY_SIZE: usize = 20;
+pub const MACH_MSG_TRAILER_FORMAT_0_SIZE: usize = 20;
+pub const MACH_MSG_TRAILER_AUDIT_SIZE: usize = 52;
+pub const MACH_MSG_TRAILER_CONTEXT_SIZE: usize = 60;
+pub const MACH_MSG_TRAILER_MAC_SIZE: usize = 68;
+pub const MAX_TRAILER_SIZE: usize = MACH_MSG_TRAILER_MAC_SIZE;
+
+pub const MACH_RCV_TRAILER_NULL: u32 = 0;
+pub const MACH_RCV_TRAILER_SEQNO: u32 = 1;
+pub const MACH_RCV_TRAILER_SENDER: u32 = 2;
+pub const MACH_RCV_TRAILER_AUDIT: u32 = 3;
+pub const MACH_RCV_TRAILER_CTX: u32 = 4;
+pub const MACH_RCV_TRAILER_AV: u32 = 7;
+pub const MACH_RCV_TRAILER_LABELS: u32 = 8;
+pub const MACH_RCV_TRAILER_MASK: u32 = 0x0F00_0000;
+
+#[inline]
+pub const fn mach_rcv_trailer_type(x: u32) -> u32 {
+    (x & 0xF) << 28
+}
+
+#[inline]
+pub const fn mach_rcv_trailer_elements(x: u32) -> u32 {
+    (x & 0xF) << 24
+}
+
+#[inline]
+pub const fn get_rcv_elements(y: u32) -> u32 {
+    (y >> 24) & 0xF
+}
+
+/// Returns the LP64 byte size matching `REQUESTED_TRAILER_SIZE_NATIVE` in
+/// `xnu-12377.121.6/osfmk/mach/message.h`.
+#[inline]
+pub const fn mach_rcv_trailer_byte_size(trailer_elements: u32) -> usize {
+    match trailer_elements {
+        MACH_RCV_TRAILER_NULL => MACH_MSG_TRAILER_MINIMUM_SIZE,
+        MACH_RCV_TRAILER_SEQNO => MACH_MSG_TRAILER_SEQNO_SIZE,
+        MACH_RCV_TRAILER_SENDER => MACH_MSG_TRAILER_SECURITY_SIZE,
+        MACH_RCV_TRAILER_AUDIT => MACH_MSG_TRAILER_AUDIT_SIZE,
+        MACH_RCV_TRAILER_CTX => MACH_MSG_TRAILER_CONTEXT_SIZE,
+        MACH_RCV_TRAILER_AV => MACH_MSG_TRAILER_MAC_SIZE,
+        _ => MAX_TRAILER_SIZE,
+    }
+}
+
+// `mach_msg_return_t` error codes (`xnu-12377.121.6/osfmk/mach/message.h`).
+pub const MACH_MSG_SUCCESS: u32 = 0x0000_0000;
+pub const MACH_MSG_MASK: u32 = 0x0000_3E00;
+pub const MACH_MSG_IPC_SPACE: u32 = 0x0000_2000;
+pub const MACH_MSG_VM_SPACE: u32 = 0x0000_1000;
+pub const MACH_MSG_IPC_KERNEL: u32 = 0x0000_0800;
+pub const MACH_MSG_VM_KERNEL: u32 = 0x0000_0400;
+
+pub const MACH_SEND_IN_PROGRESS: u32 = 0x1000_0001;
+pub const MACH_SEND_INVALID_DATA: u32 = 0x1000_0002;
+pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
+pub const MACH_SEND_TIMED_OUT: u32 = 0x1000_0004;
+pub const MACH_SEND_INVALID_VOUCHER: u32 = 0x1000_0005;
+pub const MACH_SEND_INTERRUPTED: u32 = 0x1000_0007;
+pub const MACH_SEND_MSG_TOO_SMALL: u32 = 0x1000_0008;
+pub const MACH_SEND_INVALID_REPLY: u32 = 0x1000_0009;
+pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000_000A;
+pub const MACH_SEND_INVALID_NOTIFY: u32 = 0x1000_000B;
+pub const MACH_SEND_INVALID_MEMORY: u32 = 0x1000_000C;
+pub const MACH_SEND_NO_BUFFER: u32 = 0x1000_000D;
+pub const MACH_SEND_TOO_LARGE: u32 = 0x1000_000E;
+pub const MACH_SEND_INVALID_TYPE: u32 = 0x1000_000F;
+pub const MACH_SEND_INVALID_HEADER: u32 = 0x1000_0010;
+pub const MACH_SEND_INVALID_TRAILER: u32 = 0x1000_0011;
+pub const MACH_SEND_INVALID_CONTEXT: u32 = 0x1000_0012;
+pub const MACH_SEND_INVALID_OPTIONS: u32 = 0x1000_0013;
+pub const MACH_SEND_INVALID_RT_OOL_SIZE: u32 = 0x1000_0015;
+pub const MACH_SEND_NO_GRANT_DEST: u32 = 0x1000_0016;
+pub const MACH_SEND_MSG_FILTERED: u32 = 0x1000_0017;
+pub const MACH_SEND_AUX_TOO_SMALL: u32 = 0x1000_0018;
+pub const MACH_SEND_AUX_TOO_LARGE: u32 = 0x1000_0019;
+
+pub const MACH_RCV_IN_PROGRESS: u32 = 0x1000_4001;
+pub const MACH_RCV_INVALID_NAME: u32 = 0x1000_4002;
+pub const MACH_RCV_TIMED_OUT: u32 = 0x1000_4003;
+pub const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
+pub const MACH_RCV_INTERRUPTED: u32 = 0x1000_4005;
+pub const MACH_RCV_PORT_CHANGED: u32 = 0x1000_4006;
+pub const MACH_RCV_INVALID_NOTIFY: u32 = 0x1000_4007;
+pub const MACH_RCV_INVALID_DATA: u32 = 0x1000_4008;
+pub const MACH_RCV_PORT_DIED: u32 = 0x1000_4009;
+pub const MACH_RCV_IN_SET: u32 = 0x1000_400A;
+pub const MACH_RCV_HEADER_ERROR: u32 = 0x1000_400B;
+pub const MACH_RCV_BODY_ERROR: u32 = 0x1000_400C;
+pub const MACH_RCV_INVALID_TYPE: u32 = 0x1000_400D;
+pub const MACH_RCV_SCATTER_SMALL: u32 = 0x1000_400E;
+pub const MACH_RCV_INVALID_TRAILER: u32 = 0x1000_400F;
+pub const MACH_RCV_IN_PROGRESS_TIMED: u32 = 0x1000_4011;
+pub const MACH_RCV_INVALID_REPLY: u32 = 0x1000_4012;
+pub const MACH_RCV_INVALID_ARGUMENTS: u32 = 0x1000_4013;
 
 /// Standard little-endian `NDR_record_t` (`{0, 0, 0, 0, 1, 0, 0, 0}` on x86_64).
 pub const NDR_RECORD_X86_64: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
@@ -33,6 +201,38 @@ pub const K_IO_ASYNC_COMPLETION_NOTIFICATION_TYPE: u32 = 150;
 #[inline]
 pub const fn mach_msgh_bits(remote: u8, local: u8) -> u32 {
     (remote as u32) | ((local as u32) << 8)
+}
+
+#[inline]
+pub const fn mach_msgh_bits_set_ports(remote: u8, local: u8, voucher: u8) -> u32 {
+    ((remote as u32) & MACH_MSGH_BITS_REMOTE_MASK)
+        | (((local as u32) << 8) & MACH_MSGH_BITS_LOCAL_MASK)
+        | (((voucher as u32) << 16) & MACH_MSGH_BITS_VOUCHER_MASK)
+}
+
+#[inline]
+pub const fn mach_msgh_bits_set(remote: u8, local: u8, voucher: u8, other: u32) -> u32 {
+    mach_msgh_bits_set_ports(remote, local, voucher) | (other & !MACH_MSGH_BITS_PORTS_MASK)
+}
+
+#[inline]
+pub const fn mach_msgh_bits_remote(bits: u32) -> u8 {
+    (bits & MACH_MSGH_BITS_REMOTE_MASK) as u8
+}
+
+#[inline]
+pub const fn mach_msgh_bits_local(bits: u32) -> u8 {
+    ((bits & MACH_MSGH_BITS_LOCAL_MASK) >> 8) as u8
+}
+
+#[inline]
+pub const fn mach_msgh_bits_voucher(bits: u32) -> u8 {
+    ((bits & MACH_MSGH_BITS_VOUCHER_MASK) >> 16) as u8
+}
+
+#[inline]
+pub const fn mach_msgh_bits_is_complex(bits: u32) -> bool {
+    (bits & MACH_MSGH_BITS_COMPLEX) != 0
 }
 
 /// 24-byte `mach_msg_header_t`.

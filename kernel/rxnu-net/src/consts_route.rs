@@ -1,6 +1,7 @@
 //! Darwin Routing (`AF_ROUTE`), Link-Layer (`AF_LINK`), Dual-Stack IPv6 (`AF_INET6`),
-//! Kernel Control/Event (`AF_SYSTEM` / `PF_SYSTEM`), Interface Flags (`IFF_*`), `SIOCGIF*_IN6`,
-//! & `sysctl` (`NET_RT_*`, `pcblist_n` `XSO_*`) Wire Constants (`Stage M37` & `Stage M44`).
+//! Kernel Control/Event (`AF_SYSTEM` / `PF_SYSTEM`), Interface Flags (`IFF_*`, `IFEF_*`,
+//! `IFXF_*`, `IFCAP_*`), `SIOCGIF*_IN6`, & `sysctl` (`NET_RT_*`, `pcblist_n` `XSO_*`)
+//! Wire Constants (`Stage M37`, `Stage M44`, & `Wave 20 Track 2 / Phase 113`).
 
 pub const AF_LINK: u8 = 18;
 pub const AF_ROUTE: u8 = 17;
@@ -41,17 +42,106 @@ pub const KEV_NETWORK_CLASS: u32 = 1;
 pub const KEV_IOKIT_CLASS: u32 = 2;
 pub const KEV_SYSTEM_CLASS: u32 = 3;
 
-// Darwin `bsd/net/if.h` interface flags (`IFF_*`)
+// Darwin `bsd/net/if.h` complete standard interface flags (`IFF_*`, 16 bits)
 pub const IFF_UP: i32 = 0x0001;
 pub const IFF_BROADCAST: i32 = 0x0002;
+pub const IFF_DEBUG: i32 = 0x0004;
 pub const IFF_LOOPBACK: i32 = 0x0008;
+pub const IFF_POINTOPOINT: i32 = 0x0010;
+pub const IFF_NOTRAILERS: i32 = 0x0020;
 pub const IFF_RUNNING: i32 = 0x0040;
+pub const IFF_NOARP: i32 = 0x0080;
+pub const IFF_PROMISC: i32 = 0x0100;
+pub const IFF_ALLMULTI: i32 = 0x0200;
+pub const IFF_OACTIVE: i32 = 0x0400;
 pub const IFF_SIMPLEX: i32 = 0x0800;
+pub const IFF_LINK0: i32 = 0x1000;
+pub const IFF_LINK1: i32 = 0x2000;
+pub const IFF_LINK2: i32 = 0x4000;
+pub const IFF_ALTPHYS: i32 = IFF_LINK2;
 pub const IFF_MULTICAST: i32 = 0x8000;
 
 pub const LO0_IFF_FLAGS: i32 = IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_MULTICAST; // 0x8049
 pub const EN0_IFF_FLAGS: i32 =
     IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_SIMPLEX | IFF_MULTICAST; // 0x8863
+
+// Darwin 25 `bsd/net/if_private.h` extended interface flags (`IFEF_*`, 32 bits)
+pub const IFEF_AUTOCONFIGURING: u32 = 0x0000_0001;
+pub const IFEF_ENQUEUE_MULTI: u32 = 0x0000_0002;
+pub const IFEF_DELAY_START: u32 = 0x0000_0004;
+pub const IFEF_PROBE_CONNECTIVITY: u32 = 0x0000_0008;
+pub const IFEF_ADV_REPORT: u32 = 0x0000_0010;
+pub const IFEF_IPV6_DISABLED: u32 = 0x0000_0020;
+pub const IFEF_ACCEPT_RTADV: u32 = 0x0000_0040;
+pub const IFEF_TXSTART: u32 = 0x0000_0080;
+pub const IFEF_RXPOLL: u32 = 0x0000_0100;
+pub const IFEF_VLAN: u32 = 0x0000_0200;
+pub const IFEF_BOND: u32 = 0x0000_0400;
+pub const IFEF_ARPLL: u32 = 0x0000_0800;
+pub const IFEF_CLAT46: u32 = 0x0000_1000;
+pub const IFEF_NOAUTOIPV6LL: u32 = 0x0000_2000;
+pub const IFEF_EXPENSIVE: u32 = 0x0000_4000;
+pub const IFEF_IPV4_ROUTER: u32 = 0x0000_8000;
+pub const IFEF_CLONE: u32 = 0x0001_0000;
+pub const IFEF_LOCALNET_PRIVATE: u32 = 0x0002_0000;
+pub const IFEF_SERVICE_TRIGGERED: u32 = IFEF_LOCALNET_PRIVATE;
+pub const IFEF_IPV6_ND6ALT: u32 = 0x0004_0000;
+pub const IFEF_RESTRICTED_RECV: u32 = 0x0008_0000;
+pub const IFEF_AWDL: u32 = 0x0010_0000;
+pub const IFEF_NOACKPRI: u32 = 0x0020_0000;
+pub const IFEF_AWDL_RESTRICTED: u32 = 0x0040_0000;
+pub const IFEF_2KCL: u32 = 0x0080_0000;
+pub const IFEF_UNUSED1: u32 = 0x0100_0000;
+pub const IFEF_UNUSED2: u32 = 0x0200_0000;
+pub const IFEF_SKYWALK_NATIVE: u32 = 0x0400_0000;
+pub const IFEF_3CA: u32 = 0x0800_0000;
+pub const IFEF_SENDLIST: u32 = 0x1000_0000;
+pub const IFEF_DIRECTLINK: u32 = 0x2000_0000;
+pub const IFEF_QOSMARKING_ENABLED: u32 = 0x4000_0000;
+pub const IFEF_UPDOWNCHANGE: u32 = 0x8000_0000;
+
+/// Valid non-unused `IFEF_*` bitmask (`xnu-12377.121.6/bsd/net/if_private.h`).
+pub const IFEF_VALID_MASK: u32 = !(IFEF_UNUSED1 | IFEF_UNUSED2);
+
+// Darwin 25 `bsd/net/if_private.h` extra flags (`IFXF_*`)
+pub const IFXF_LOW_INTERNET_UL: u32 = 0x0000_0010;
+pub const IFXF_LOW_INTERNET_DL: u32 = 0x0000_0020;
+pub const IFXF_CONSTRAINED: u32 = 0x0000_0200;
+pub const IFXF_ULTRA_CONSTRAINED: u32 = 0x0000_8000;
+
+// Darwin 25 `bsd/net/if.h` offload capability flags (`IFCAP_*`)
+pub const IFCAP_RXCSUM: u32 = 0x0000_0001;
+pub const IFCAP_TXCSUM: u32 = 0x0000_0002;
+pub const IFCAP_VLAN_MTU: u32 = 0x0000_0004;
+pub const IFCAP_VLAN_HWTAGGING: u32 = 0x0000_0008;
+pub const IFCAP_JUMBO_MTU: u32 = 0x0000_0010;
+pub const IFCAP_TSO4: u32 = 0x0000_0020;
+pub const IFCAP_TSO6: u32 = 0x0000_0040;
+pub const IFCAP_LRO: u32 = 0x0000_0080;
+pub const IFCAP_AV: u32 = 0x0000_0100;
+pub const IFCAP_TXSTATUS: u32 = 0x0000_0200;
+pub const IFCAP_SKYWALK: u32 = 0x0000_0400;
+pub const IFCAP_HW_TIMESTAMP: u32 = 0x0000_0800;
+pub const IFCAP_SW_TIMESTAMP: u32 = 0x0000_1000;
+pub const IFCAP_CSUM_PARTIAL: u32 = 0x0000_2000;
+pub const IFCAP_CSUM_ZERO_INVERT: u32 = 0x0000_4000;
+pub const IFCAP_LRO_NUM_SEG: u32 = 0x0000_8000;
+pub const IFCAP_HWCSUM: u32 = IFCAP_RXCSUM | IFCAP_TXCSUM;
+pub const IFCAP_TSO: u32 = IFCAP_TSO4 | IFCAP_TSO6;
+pub const IFCAP_VALID: u32 = IFCAP_HWCSUM
+    | IFCAP_TSO
+    | IFCAP_LRO
+    | IFCAP_VLAN_MTU
+    | IFCAP_VLAN_HWTAGGING
+    | IFCAP_JUMBO_MTU
+    | IFCAP_AV
+    | IFCAP_TXSTATUS
+    | IFCAP_SKYWALK
+    | IFCAP_SW_TIMESTAMP
+    | IFCAP_HW_TIMESTAMP
+    | IFCAP_CSUM_PARTIAL
+    | IFCAP_CSUM_ZERO_INVERT
+    | IFCAP_LRO_NUM_SEG;
 
 // Darwin `bsd/netinet6/nd6.h` & `in6_var.h`
 pub const ND6_IFF_PERFORMNUD: u32 = 0x0001;
@@ -61,31 +151,66 @@ pub const ND6_INFINITE_LIFETIME: u32 = 0xFFFF_FFFF;
 pub const IFT_ETHER: u8 = 0x06;
 pub const IFT_LOOP: u8 = 0x18;
 
-// Darwin `bsd/net/route.h`
+// Darwin `bsd/net/route.h` complete `RTM_*`, `RTF_*`, `RTA_*`
 pub const RTM_VERSION: u8 = 5;
 pub const RTM_ADD: u8 = 0x01;
 pub const RTM_DELETE: u8 = 0x02;
 pub const RTM_CHANGE: u8 = 0x03;
 pub const RTM_GET: u8 = 0x04;
+pub const RTM_LOSING: u8 = 0x05;
+pub const RTM_REDIRECT: u8 = 0x06;
+pub const RTM_MISS: u8 = 0x07;
+pub const RTM_LOCK: u8 = 0x08;
+pub const RTM_OLDADD: u8 = 0x09;
+pub const RTM_OLDDEL: u8 = 0x0A;
+pub const RTM_RESOLVE: u8 = 0x0B;
 pub const RTM_NEWADDR: u8 = 0x0C;
 pub const RTM_DELADDR: u8 = 0x0D;
 pub const RTM_IFINFO: u8 = 0x0E;
+pub const RTM_NEWMADDR: u8 = 0x0F;
+pub const RTM_DELMADDR: u8 = 0x10;
 pub const RTM_IFINFO2: u8 = 0x12;
+pub const RTM_NEWMADDR2: u8 = 0x13;
+pub const RTM_GET2: u8 = 0x14;
 
 pub const RTF_UP: i32 = 0x0001;
 pub const RTF_GATEWAY: i32 = 0x0002;
 pub const RTF_HOST: i32 = 0x0004;
+pub const RTF_REJECT: i32 = 0x0008;
+pub const RTF_DYNAMIC: i32 = 0x0010;
+pub const RTF_MODIFIED: i32 = 0x0020;
 pub const RTF_DONE: i32 = 0x0040;
+pub const RTF_DELCLONE: i32 = 0x0080;
 pub const RTF_CLONING: i32 = 0x0100;
+pub const RTF_XRESOLVE: i32 = 0x0200;
+pub const RTF_LLINFO: i32 = 0x0400;
 pub const RTF_STATIC: i32 = 0x0800;
-pub const RTF_IFSCOPE: i32 = 0x0100_0000;
+pub const RTF_BLACKHOLE: i32 = 0x1000;
+pub const RTF_NOIFREF: i32 = 0x2000;
+pub const RTF_PROTO2: i32 = 0x4000;
+pub const RTF_PROTO1: i32 = 0x8000;
+pub const RTF_PRCLONING: i32 = 0x0001_0000;
+pub const RTF_WASCLONED: i32 = 0x0002_0000;
+pub const RTF_PROTO3: i32 = 0x0004_0000;
+pub const RTF_PINNED: i32 = 0x0010_0000;
 pub const RTF_LOCAL: i32 = 0x0020_0000;
+pub const RTF_BROADCAST: i32 = 0x0040_0000;
+pub const RTF_MULTICAST: i32 = 0x0080_0000;
+pub const RTF_IFSCOPE: i32 = 0x0100_0000;
+pub const RTF_CONDEMNED: i32 = 0x0200_0000;
+pub const RTF_IFREF: i32 = 0x0400_0000;
+pub const RTF_PROXY: i32 = 0x0800_0000;
+pub const RTF_ROUTER: i32 = 0x1000_0000;
+pub const RTF_DEAD: i32 = 0x2000_0000;
+pub const RTF_GLOBAL: i32 = 0x4000_0000;
 
 pub const RTA_DST: i32 = 0x01;
 pub const RTA_GATEWAY: i32 = 0x02;
 pub const RTA_NETMASK: i32 = 0x04;
+pub const RTA_GENMASK: i32 = 0x08;
 pub const RTA_IFP: i32 = 0x10;
 pub const RTA_IFA: i32 = 0x20;
+pub const RTA_AUTHOR: i32 = 0x40;
 pub const RTA_BRD: i32 = 0x80;
 
 // Darwin `bsd/sys/socket.h` `CTL_NET` (`4`), `PF_ROUTE` (`17`) operations
@@ -157,3 +282,36 @@ pub const TCPS_SYN_RECEIVED: i32 = 3;
 pub const TCPS_ESTABLISHED: i32 = 4;
 pub const TCPS_CLOSE_WAIT: i32 = 5;
 pub const TCPS_FIN_WAIT_1: i32 = 6;
+
+/// Returns `true` if `mask` contains only defined (non-unused) Darwin 25 `IFEF_*` bits.
+#[inline]
+pub const fn is_valid_ifef_mask(mask: u32) -> bool {
+    (mask & !IFEF_VALID_MASK) == 0
+}
+
+/// Returns the canonical Darwin `RTM_*` routing message name for `rtm_type`, or `"UNKNOWN"`.
+#[inline]
+pub const fn rtm_type_name(rtm_type: u8) -> &'static str {
+    match rtm_type {
+        RTM_ADD => "RTM_ADD",
+        RTM_DELETE => "RTM_DELETE",
+        RTM_CHANGE => "RTM_CHANGE",
+        RTM_GET => "RTM_GET",
+        RTM_LOSING => "RTM_LOSING",
+        RTM_REDIRECT => "RTM_REDIRECT",
+        RTM_MISS => "RTM_MISS",
+        RTM_LOCK => "RTM_LOCK",
+        RTM_OLDADD => "RTM_OLDADD",
+        RTM_OLDDEL => "RTM_OLDDEL",
+        RTM_RESOLVE => "RTM_RESOLVE",
+        RTM_NEWADDR => "RTM_NEWADDR",
+        RTM_DELADDR => "RTM_DELADDR",
+        RTM_IFINFO => "RTM_IFINFO",
+        RTM_NEWMADDR => "RTM_NEWMADDR",
+        RTM_DELMADDR => "RTM_DELMADDR",
+        RTM_IFINFO2 => "RTM_IFINFO2",
+        RTM_NEWMADDR2 => "RTM_NEWMADDR2",
+        RTM_GET2 => "RTM_GET2",
+        _ => "UNKNOWN",
+    }
+}

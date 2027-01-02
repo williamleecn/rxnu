@@ -14,8 +14,8 @@ use crate::errno::{BsdResult, Errno};
 use crate::psynch_consts::*;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use rxnu_hal::sync::IrqRwLock;
 
 #[derive(Default)]
 struct KsynQueue {
@@ -46,7 +46,8 @@ pub struct PsynchMetrics {
 
 /// Per-Task (`BsdProcess`) `ksyn_wait_queue` & `workq` coordinator (`#![forbid(unsafe_code)]`).
 pub struct PsynchTable {
-    queues: IrqSpinLock<BTreeMap<u64, KsynQueue>>,
+    queues: IrqRwLock<BTreeMap<u64, KsynQueue>>,
+    active_queues: AtomicUsize,
     mutex_waits: AtomicU64,
     mutex_drops: AtomicU64,
     cv_waits: AtomicU64,
@@ -66,7 +67,8 @@ impl Default for PsynchTable {
 impl PsynchTable {
     pub fn new() -> Self {
         Self {
-            queues: IrqSpinLock::new(BTreeMap::new()),
+            queues: IrqRwLock::new(BTreeMap::new()),
+            active_queues: AtomicUsize::new(0),
             mutex_waits: AtomicU64::new(0),
             mutex_drops: AtomicU64::new(0),
             cv_waits: AtomicU64::new(0),
@@ -76,6 +78,17 @@ impl PsynchTable {
             workq_requested_threads: AtomicU32::new(0),
             workq_parked_threads: AtomicU32::new(0),
         }
+    }
+
+    #[inline]
+    pub fn waiter_count(&self, uaddr: u64) -> usize {
+        if self.active_queues.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        self.queues
+            .read()
+            .get(&uaddr)
+            .map_or(0, |q| q.waiters.len())
     }
 
     pub fn snapshot_metrics(&self) -> PsynchMetrics {
@@ -93,7 +106,7 @@ impl PsynchTable {
     /// `#301 __psynch_mutexwait(mutex, mgen, ugen, tid, flags)` (single-thread fallback).
     pub fn mutex_wait(&self, uaddr: u64, mgen: u32, ugen: u32, tid: u64) -> u32 {
         self.mutex_waits.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(uaddr).or_default();
         q.lseq = mgen & PTHRW_COUNT_MASK;
         q.useq = ugen & PTHRW_COUNT_MASK;
@@ -113,7 +126,7 @@ impl PsynchTable {
 
     pub fn enqueue_mutex_waiter(&self, uaddr: u64, mgen: u32, ugen: u32, tid: u64) -> (bool, u32) {
         self.mutex_waits.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(uaddr).or_default();
         q.lseq = mgen & PTHRW_COUNT_MASK;
         q.useq = ugen & PTHRW_COUNT_MASK;
@@ -125,29 +138,31 @@ impl PsynchTable {
                 } else {
                     PTH_RWL_KBIT | PTH_RWL_EBIT
                 };
+            self.active_queues.store(g.len(), Ordering::Release);
             return (false, bits);
         }
         if !q.waiters.contains(&tid) {
             q.waiters.push_back(tid);
         }
         let bits = (mgen & PTHRW_COUNT_MASK) | PTH_RWL_KBIT;
+        self.active_queues.store(g.len(), Ordering::Release);
         (true, bits)
     }
 
     pub fn remove_waiter(&self, uaddr: u64, tid: u64) {
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         if let Some(q) = g.get_mut(&uaddr) {
             q.waiters.retain(|&w| w != tid);
         }
     }
 
     pub fn pop_next_waiter(&self, uaddr: u64) -> Option<u64> {
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         g.get_mut(&uaddr).and_then(|q| q.waiters.pop_front())
     }
 
     pub fn drain_all_waiters(&self, uaddr: u64) -> Vec<u64> {
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         match g.get_mut(&uaddr) {
             Some(q) => q.waiters.drain(..).collect(),
             None => Vec::new(),
@@ -155,14 +170,14 @@ impl PsynchTable {
     }
 
     pub fn record_prepost(&self, uaddr: u64) {
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(uaddr).or_default();
         q.preposts = q.preposts.saturating_add(1).min(64);
     }
 
     pub fn note_mutex_drop_seq(&self, uaddr: u64, mgen: u32, ugen: u32) -> u32 {
         self.mutex_drops.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(uaddr).or_default();
         let next_u = if ugen != 0 {
             ugen & PTHRW_COUNT_MASK
@@ -184,7 +199,7 @@ impl PsynchTable {
     /// `#302 __psynch_mutexdrop` (single-thread fallback).
     pub fn mutex_drop(&self, uaddr: u64, mgen: u32, ugen: u32) -> (u32, Option<u64>) {
         self.mutex_drops.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(uaddr).or_default();
         let next_u = if ugen != 0 {
             ugen & PTHRW_COUNT_MASK
@@ -208,22 +223,24 @@ impl PsynchTable {
     /// `#305 __psynch_cvwait` (single-thread fallback).
     pub fn cv_wait(&self, cv_uaddr: u64, tid: u64) -> bool {
         self.cv_waits.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(cv_uaddr).or_default();
         if q.preposts > 0 {
             q.preposts -= 1;
+            self.active_queues.store(g.len(), Ordering::Release);
             return true;
         }
         if !q.waiters.contains(&tid) {
             q.waiters.push_back(tid);
         }
+        self.active_queues.store(g.len(), Ordering::Release);
         false
     }
 
     /// `#304 __psynch_cvsignal` & `#303 __psynch_cvbroad` (single-thread fallback).
     pub fn cv_wake(&self, cv_uaddr: u64, broadcast: bool) -> (u32, usize) {
         self.cv_signals.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(cv_uaddr).or_default();
         if q.waiters.is_empty() {
             q.preposts = q.preposts.saturating_add(1).min(64);
@@ -241,7 +258,7 @@ impl PsynchTable {
 
     /// `#312 __psynch_cvclrprepost`
     pub fn cv_clear_prepost(&self, cv_uaddr: u64) -> u32 {
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         if let Some(q) = g.get_mut(&cv_uaddr) {
             q.preposts = 0;
             q.waiters.clear();
@@ -252,7 +269,7 @@ impl PsynchTable {
     /// `#306 __psynch_rw_rdlock` & `#307 __psynch_rw_wrlock` (single-thread fallback).
     pub fn rw_lock(&self, rw_uaddr: u64, lgenval: u32, exclusive: bool, tid: u64) -> u32 {
         self.rw_acquires.fetch_add(1, Ordering::AcqRel);
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(rw_uaddr).or_default();
         if exclusive {
             q.rw_writer = Some(tid);
@@ -265,7 +282,7 @@ impl PsynchTable {
 
     /// `#308 __psynch_rw_unlock` & `#309 __psynch_rw_unlock2` (single-thread fallback).
     pub fn rw_unlock(&self, rw_uaddr: u64, lgenval: u32) -> u32 {
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(rw_uaddr).or_default();
         if q.rw_writer.is_some() {
             q.rw_writer = None;
@@ -277,7 +294,7 @@ impl PsynchTable {
 
     /// `#299 __psynch_rw_downgrade` (single-lock atomic writer-to-reader transition).
     pub fn rw_downgrade(&self, rw_uaddr: u64, lgenval: u32, tid: u64) -> u32 {
-        let mut g = self.queues.lock();
+        let mut g = self.queues.write();
         let q = g.entry(rw_uaddr).or_default();
         if q.rw_writer == Some(tid) || (q.rw_writer.is_some() && tid == 0) {
             q.rw_writer = None;
@@ -306,7 +323,8 @@ impl PsynchTable {
 
     /// `#367 workq_open()`
     pub fn reset_for_exec(&self) {
-        self.queues.lock().clear();
+        self.queues.write().clear();
+        self.active_queues.store(0, Ordering::Release);
         self.workq_opened.store(false, Ordering::Release);
         self.workq_requested_threads.store(0, Ordering::Release);
         self.workq_parked_threads.store(0, Ordering::Release);

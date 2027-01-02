@@ -24,11 +24,12 @@ impl SmpComputeJob {
 }
 
 use core::sync::atomic::AtomicUsize;
+use rxnu_hal::sync::IrqRwLock;
 
 /// 64-byte cache-line-aligned per-CPU compute work-queue slot with atomic pending-count mirror.
 #[repr(align(64))]
 pub struct AlignedWorkQueueSlot {
-    queue: IrqSpinLock<VecDeque<SmpComputeJob>>,
+    queue: IrqRwLock<VecDeque<SmpComputeJob>>,
     pending_count: AtomicUsize,
 }
 
@@ -36,14 +37,14 @@ impl AlignedWorkQueueSlot {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            queue: IrqSpinLock::new(VecDeque::new()),
+            queue: IrqRwLock::new(VecDeque::new()),
             pending_count: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     pub fn push_back(&self, job: SmpComputeJob) {
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         q.push_back(job);
         self.pending_count.store(q.len(), Ordering::Release);
     }
@@ -53,7 +54,7 @@ impl AlignedWorkQueueSlot {
         if self.pending_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         let job = q.pop_front();
         self.pending_count.store(q.len(), Ordering::Release);
         job
@@ -64,7 +65,7 @@ impl AlignedWorkQueueSlot {
         if self.pending_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         let job = q.pop_back();
         self.pending_count.store(q.len(), Ordering::Release);
         job
@@ -72,7 +73,7 @@ impl AlignedWorkQueueSlot {
 
     #[inline]
     pub fn clear(&self) -> usize {
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         let dropped = q.len();
         q.clear();
         self.pending_count.store(0, Ordering::Release);

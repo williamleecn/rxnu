@@ -22,7 +22,7 @@ use rxnu_hal::smp_tlb::{
     arm_and_wake_aps_for_ring3, register_ap_ring3_worker, tlb_shootdown_ack_count,
     tlb_shootdown_ipi_count, MAX_SMP_CPUS,
 };
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::HalError;
 
 /// Descriptor for a single Ring 3 `BsdThread` scheduled onto the SMP Multi-Core RunQueue.
@@ -51,7 +51,7 @@ pub struct SmpRing3Report {
 /// 64-byte cache-line-aligned per-CPU Ring 3 run-queue slot with atomic pending-count mirror.
 #[repr(align(64))]
 pub struct AlignedRing3QueueSlot {
-    queue: IrqSpinLock<VecDeque<SmpThreadLaunch>>,
+    queue: IrqRwLock<VecDeque<SmpThreadLaunch>>,
     pending_count: AtomicUsize,
 }
 
@@ -59,14 +59,14 @@ impl AlignedRing3QueueSlot {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            queue: IrqSpinLock::new(VecDeque::new()),
+            queue: IrqRwLock::new(VecDeque::new()),
             pending_count: AtomicUsize::new(0),
         }
     }
 
     #[inline]
     pub fn push_back(&self, item: SmpThreadLaunch) {
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         q.push_back(item);
         self.pending_count.store(q.len(), Ordering::Release);
     }
@@ -76,7 +76,7 @@ impl AlignedRing3QueueSlot {
         if self.pending_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         let item = q.pop_front();
         self.pending_count.store(q.len(), Ordering::Release);
         item
@@ -87,7 +87,7 @@ impl AlignedRing3QueueSlot {
         if self.pending_count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         let item = q.pop_back();
         self.pending_count.store(q.len(), Ordering::Release);
         item
@@ -95,7 +95,7 @@ impl AlignedRing3QueueSlot {
 
     #[inline]
     pub fn clear(&self) -> usize {
-        let mut q = self.queue.lock();
+        let mut q = self.queue.write();
         let dropped = q.len();
         q.clear();
         self.pending_count.store(0, Ordering::Release);
@@ -128,7 +128,10 @@ pub const fn smp_ring3_slot_size() -> usize {
 /// Returns the pending Ring 3 thread count on `cpu` for the active global session, or `0` if idle.
 #[inline]
 pub fn smp_ring3_pending_count(cpu: usize) -> usize {
-    let g = GLOBAL_SMP_RING3_SESSION.lock();
+    if !HAS_SMP_RING3_SESSION.load(Ordering::Acquire) {
+        return 0;
+    }
+    let g = GLOBAL_SMP_RING3_SESSION.read();
     g.as_ref().map(|sess| sess.rq.pending_count(cpu)).unwrap_or(0)
 }
 
@@ -240,11 +243,15 @@ struct ActiveSmpSession {
     rq: Arc<SmpRing3RunQueue>,
 }
 
-static GLOBAL_SMP_RING3_SESSION: IrqSpinLock<Option<ActiveSmpSession>> = IrqSpinLock::new(None);
+static GLOBAL_SMP_RING3_SESSION: IrqRwLock<Option<ActiveSmpSession>> = IrqRwLock::new(None);
+static HAS_SMP_RING3_SESSION: AtomicBool = AtomicBool::new(false);
 
 fn smp_ring3_page_fault_bridge(cr2: u64, err_code: u64, cr3_phys: u64) -> bool {
+    if !HAS_SMP_RING3_SESSION.load(Ordering::Acquire) {
+        return false;
+    }
     let router = {
-        let g = GLOBAL_SMP_RING3_SESSION.lock();
+        let g = GLOBAL_SMP_RING3_SESSION.read();
         let Some(sess) = g.as_ref() else {
             return false;
         };
@@ -254,9 +261,12 @@ fn smp_ring3_page_fault_bridge(cr2: u64, err_code: u64, cr3_phys: u64) -> bool {
 }
 
 fn smp_ring3_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
+    if !HAS_SMP_RING3_SESSION.load(Ordering::Acquire) {
+        return SyscallAction::ReturnBsdError(Errno::Esrch.code());
+    }
     let cpu = current_cpu_slot();
     let (router, rq) = {
-        let g = GLOBAL_SMP_RING3_SESSION.lock();
+        let g = GLOBAL_SMP_RING3_SESSION.read();
         let Some(sess) = g.as_ref() else {
             return SyscallAction::ReturnBsdError(Errno::Esrch.code());
         };
@@ -313,8 +323,11 @@ fn smp_ring3_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
 }
 
 fn drain_smp_ring3_on_cpu(cpu_slot: usize) {
+    if !HAS_SMP_RING3_SESSION.load(Ordering::Acquire) {
+        return;
+    }
     let (router, rq) = {
-        let g = GLOBAL_SMP_RING3_SESSION.lock();
+        let g = GLOBAL_SMP_RING3_SESSION.read();
         let Some(sess) = g.as_ref() else {
             return;
         };
@@ -365,10 +378,11 @@ pub fn run_smp_ring3_threads_across_cpus(
     let ipis_before = tlb_shootdown_ipi_count();
     let acks_before = tlb_shootdown_ack_count();
 
-    *GLOBAL_SMP_RING3_SESSION.lock() = Some(ActiveSmpSession {
+    *GLOBAL_SMP_RING3_SESSION.write() = Some(ActiveSmpSession {
         router,
         rq: Arc::clone(&rq),
     });
+    HAS_SMP_RING3_SESSION.store(true, Ordering::Release);
     register_page_fault_handler(Some(smp_ring3_page_fault_bridge));
     register_syscall_handler(smp_ring3_syscall_bridge);
     register_ap_ring3_worker(Some(ap_ring3_worker_entry));
@@ -380,7 +394,7 @@ pub fn run_smp_ring3_threads_across_cpus(
     while rq.completed_threads() < total_threads {
         if let Some((item, _)) = rq.pop_local_or_steal(0) {
             let router_ref = {
-                let g = GLOBAL_SMP_RING3_SESSION.lock();
+                let g = GLOBAL_SMP_RING3_SESSION.read();
                 Arc::clone(&g.as_ref().unwrap().router)
             };
             item.proc.record_thread_cpu(item.tid, 0);
@@ -398,7 +412,8 @@ pub fn run_smp_ring3_threads_across_cpus(
     rq.all_done.store(true, Ordering::Release);
     register_ap_ring3_worker(None);
     register_page_fault_handler(None);
-    *GLOBAL_SMP_RING3_SESSION.lock() = None;
+    HAS_SMP_RING3_SESSION.store(false, Ordering::Release);
+    *GLOBAL_SMP_RING3_SESSION.write() = None;
 
     let per_cpu_threads_ran = rq.per_cpu_threads_snapshot();
     let per_cpu_syscalls = rq.per_cpu_syscalls_snapshot();

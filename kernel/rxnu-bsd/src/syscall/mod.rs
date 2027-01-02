@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::arch::{
     current_syscall_user_gs_base, decode_xnu_syscall, run_forked_ring3_context,
     run_mapped_ring3_process, run_mapped_ring3_process_with_cr3, set_active_syscall_user_gs_base,
@@ -49,7 +49,7 @@ use rxnu_hal::arch::{
 };
 use rxnu_hal::kprintln;
 use rxnu_hal::smp_tlb::{current_cpu_slot, MAX_SMP_CPUS};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::*;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::VmProt;
 use rxnu_mach::wire::MachMsgHeaderWire;
@@ -112,7 +112,7 @@ pub struct SyscallStats {
 /// while maintaining lock-synchronized atomic mirrors for zero-lock fast reads.
 #[repr(align(64))]
 pub struct AlignedProcStackSlot {
-    stack: IrqSpinLock<Vec<(Arc<BsdProcess>, u64)>>,
+    stack: IrqRwLock<Vec<(Arc<BsdProcess>, u64)>>,
     top_pid: AtomicU32,
     top_tid: AtomicU64,
     depth: AtomicUsize,
@@ -122,7 +122,7 @@ impl AlignedProcStackSlot {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            stack: IrqSpinLock::new(Vec::new()),
+            stack: IrqRwLock::new(Vec::new()),
             top_pid: AtomicU32::new(0),
             top_tid: AtomicU64::new(0),
             depth: AtomicUsize::new(0),
@@ -132,7 +132,7 @@ impl AlignedProcStackSlot {
     #[inline]
     pub fn push(&self, proc: Arc<BsdProcess>, tid: u64) {
         let pid = proc.pid;
-        let mut stack = self.stack.lock();
+        let mut stack = self.stack.write();
         stack.push((proc, tid));
         self.top_pid.store(pid, Ordering::Release);
         self.top_tid.store(tid, Ordering::Release);
@@ -141,7 +141,7 @@ impl AlignedProcStackSlot {
 
     #[inline]
     pub fn pop(&self) -> Option<(Arc<BsdProcess>, u64)> {
-        let mut stack = self.stack.lock();
+        let mut stack = self.stack.write();
         let popped = stack.pop();
         if let Some((ref top_proc, top_tid)) = stack.last() {
             self.top_pid.store(top_proc.pid, Ordering::Release);
@@ -156,7 +156,7 @@ impl AlignedProcStackSlot {
 
     #[inline]
     pub fn clear(&self) {
-        let mut stack = self.stack.lock();
+        let mut stack = self.stack.write();
         stack.clear();
         self.top_pid.store(0, Ordering::Release);
         self.top_tid.store(0, Ordering::Release);
@@ -204,7 +204,8 @@ pub struct XnuSyscallRouter {
     mig_server: Arc<IokitMigServer>,
     next_activity_id: AtomicU64,
     per_cpu_proc_stacks: [AlignedProcStackSlot; MAX_SMP_CPUS],
-    last_spawned_child: IrqSpinLock<Option<Arc<BsdProcess>>>,
+    last_spawned_child: IrqRwLock<Option<Arc<BsdProcess>>>,
+    has_spawned_child: AtomicBool,
 }
 
 impl XnuSyscallRouter {
@@ -219,7 +220,8 @@ impl XnuSyscallRouter {
             mig_server,
             next_activity_id: AtomicU64::new(0x0001_0000),
             per_cpu_proc_stacks: core::array::from_fn(|_| AlignedProcStackSlot::new()),
-            last_spawned_child: IrqSpinLock::new(None),
+            last_spawned_child: IrqRwLock::new(None),
+            has_spawned_child: AtomicBool::new(false),
         })
     }
 
@@ -289,7 +291,7 @@ impl XnuSyscallRouter {
         }
         self.per_cpu_proc_stacks[slot]
             .stack
-            .lock()
+            .read()
             .last()
             .map(|(p, _)| Arc::clone(p))
     }
@@ -304,7 +306,7 @@ impl XnuSyscallRouter {
         let cur_slot = current_cpu_slot().min(MAX_SMP_CPUS - 1);
         if self.per_cpu_proc_stacks[cur_slot].depth() != 0 {
             let local_match = {
-                let stack = self.per_cpu_proc_stacks[cur_slot].stack.lock();
+                let stack = self.per_cpu_proc_stacks[cur_slot].stack.read();
                 stack
                     .iter()
                     .rev()
@@ -322,7 +324,7 @@ impl XnuSyscallRouter {
                 continue;
             }
             let found = {
-                let stack = self.per_cpu_proc_stacks[slot].stack.lock();
+                let stack = self.per_cpu_proc_stacks[slot].stack.read();
                 stack
                     .iter()
                     .rev()
@@ -338,8 +340,20 @@ impl XnuSyscallRouter {
         false
     }
 
+    #[inline]
+    pub fn record_last_spawned_child(&self, child: Arc<BsdProcess>) {
+        *self.last_spawned_child.write() = Some(child);
+        self.has_spawned_child.store(true, Ordering::Release);
+    }
+
+    #[inline]
     pub fn take_last_spawned_child(&self) -> Option<Arc<BsdProcess>> {
-        self.last_spawned_child.lock().take()
+        if !self.has_spawned_child.load(Ordering::Acquire) {
+            return None;
+        }
+        let child = self.last_spawned_child.write().take();
+        self.has_spawned_child.store(false, Ordering::Release);
+        child
     }
 
     pub fn dispatch_active(&self, frame: &SyscallFrame, stats: &mut SyscallStats) -> SyscallAction {

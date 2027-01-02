@@ -152,3 +152,217 @@ pub struct MachMessage {
     pub local_port: PortName,
     pub payload: Vec<u8>,
 }
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/kern_return.h` (`xnu-12377.121.6`) complete `0..=57`
+// ============================================================================
+
+pub const KERN_SUCCESS: i32 = 0;
+pub const KERN_INVALID_ADDRESS: i32 = 1;
+pub const KERN_PROTECTION_FAILURE: i32 = 2;
+pub const KERN_NO_SPACE: i32 = 3;
+pub const KERN_INVALID_ARGUMENT: i32 = 4;
+pub const KERN_FAILURE: i32 = 5;
+pub const KERN_RESOURCE_SHORTAGE: i32 = 6;
+pub const KERN_NOT_RECEIVER: i32 = 7;
+pub const KERN_NO_ACCESS: i32 = 8;
+pub const KERN_MEMORY_FAILURE: i32 = 9;
+pub const KERN_MEMORY_ERROR: i32 = 10;
+pub const KERN_ALREADY_IN_SET: i32 = 11;
+pub const KERN_NOT_IN_SET: i32 = 12;
+pub const KERN_NAME_EXISTS: i32 = 13;
+pub const KERN_ABORTED: i32 = 14;
+pub const KERN_INVALID_NAME: i32 = 15;
+pub const KERN_INVALID_TASK: i32 = 16;
+pub const KERN_INVALID_RIGHT: i32 = 17;
+pub const KERN_INVALID_VALUE: i32 = 18;
+pub const KERN_UREFS_OVERFLOW: i32 = 19;
+pub const KERN_INVALID_CAPABILITY: i32 = 20;
+pub const KERN_RIGHT_EXISTS: i32 = 21;
+pub const KERN_INVALID_HOST: i32 = 22;
+pub const KERN_MEMORY_PRESENT: i32 = 23;
+pub const KERN_MEMORY_DATA_MOVED: i32 = 24;
+pub const KERN_MEMORY_RESTART_COPY: i32 = 25;
+pub const KERN_INVALID_PROCESSOR_SET: i32 = 26;
+pub const KERN_POLICY_LIMIT: i32 = 27;
+pub const KERN_INVALID_POLICY: i32 = 28;
+pub const KERN_INVALID_OBJECT: i32 = 29;
+pub const KERN_ALREADY_WAITING: i32 = 30;
+pub const KERN_DEFAULT_SET: i32 = 31;
+pub const KERN_EXCEPTION_PROTECTED: i32 = 32;
+pub const KERN_INVALID_LEDGER: i32 = 33;
+pub const KERN_INVALID_MEMORY_CONTROL: i32 = 34;
+pub const KERN_INVALID_SECURITY: i32 = 35;
+pub const KERN_NOT_DEPRESSED: i32 = 36;
+pub const KERN_TERMINATED: i32 = 37;
+pub const KERN_LOCK_SET_DESTROYED: i32 = 38;
+pub const KERN_LOCK_UNSTABLE: i32 = 39;
+pub const KERN_LOCK_OWNED: i32 = 40;
+pub const KERN_LOCK_OWNED_SELF: i32 = 41;
+pub const KERN_SEMAPHORE_DESTROYED: i32 = 42;
+pub const KERN_RPC_SERVER_TERMINATED: i32 = 43;
+pub const KERN_RPC_TERMINATE_ORPHAN: i32 = 44;
+pub const KERN_RPC_CONTINUE_ORPHAN: i32 = 45;
+pub const KERN_NOT_SUPPORTED: i32 = 46;
+pub const KERN_NODE_DOWN: i32 = 47;
+pub const KERN_NOT_WAITING: i32 = 48;
+pub const KERN_OPERATION_TIMED_OUT: i32 = 49;
+pub const KERN_CODESIGN_ERROR: i32 = 50;
+pub const KERN_POLICY_STATIC: i32 = 51;
+pub const KERN_INSUFFICIENT_BUFFER_SIZE: i32 = 52;
+pub const KERN_DENIED: i32 = 53;
+pub const KERN_MISSING_KC: i32 = 54;
+pub const KERN_INVALID_KC: i32 = 55;
+pub const KERN_NOT_FOUND: i32 = 56;
+pub const KERN_INVALID_GUARD_OBJECT_SLOT: i32 = 57;
+pub const KERN_RETURN_MAX: i32 = 0x100;
+
+/// Returns the canonical Darwin 25 `KERN_*` constant name for `code` (`0..=57`).
+pub const fn kern_return_name(code: i32) -> &'static str {
+    match code {
+        KERN_SUCCESS => "KERN_SUCCESS",
+        KERN_INVALID_ADDRESS => "KERN_INVALID_ADDRESS",
+        KERN_PROTECTION_FAILURE => "KERN_PROTECTION_FAILURE",
+        KERN_NO_SPACE => "KERN_NO_SPACE",
+        KERN_INVALID_ARGUMENT => "KERN_INVALID_ARGUMENT",
+        KERN_FAILURE => "KERN_FAILURE",
+        KERN_RESOURCE_SHORTAGE => "KERN_RESOURCE_SHORTAGE",
+        KERN_NOT_RECEIVER => "KERN_NOT_RECEIVER",
+        KERN_NO_ACCESS => "KERN_NO_ACCESS",
+        KERN_MEMORY_FAILURE => "KERN_MEMORY_FAILURE",
+        KERN_MEMORY_ERROR => "KERN_MEMORY_ERROR",
+        KERN_ALREADY_IN_SET => "KERN_ALREADY_IN_SET",
+        KERN_NOT_IN_SET => "KERN_NOT_IN_SET",
+        KERN_NAME_EXISTS => "KERN_NAME_EXISTS",
+        KERN_ABORTED => "KERN_ABORTED",
+        KERN_INVALID_NAME => "KERN_INVALID_NAME",
+        KERN_INVALID_TASK => "KERN_INVALID_TASK",
+        KERN_INVALID_RIGHT => "KERN_INVALID_RIGHT",
+        KERN_INVALID_VALUE => "KERN_INVALID_VALUE",
+        KERN_UREFS_OVERFLOW => "KERN_UREFS_OVERFLOW",
+        KERN_INVALID_CAPABILITY => "KERN_INVALID_CAPABILITY",
+        KERN_RIGHT_EXISTS => "KERN_RIGHT_EXISTS",
+        KERN_INVALID_HOST => "KERN_INVALID_HOST",
+        KERN_MEMORY_PRESENT => "KERN_MEMORY_PRESENT",
+        KERN_MEMORY_DATA_MOVED => "KERN_MEMORY_DATA_MOVED",
+        KERN_MEMORY_RESTART_COPY => "KERN_MEMORY_RESTART_COPY",
+        KERN_INVALID_PROCESSOR_SET => "KERN_INVALID_PROCESSOR_SET",
+        KERN_POLICY_LIMIT => "KERN_POLICY_LIMIT",
+        KERN_INVALID_POLICY => "KERN_INVALID_POLICY",
+        KERN_INVALID_OBJECT => "KERN_INVALID_OBJECT",
+        KERN_ALREADY_WAITING => "KERN_ALREADY_WAITING",
+        KERN_DEFAULT_SET => "KERN_DEFAULT_SET",
+        KERN_EXCEPTION_PROTECTED => "KERN_EXCEPTION_PROTECTED",
+        KERN_INVALID_LEDGER => "KERN_INVALID_LEDGER",
+        KERN_INVALID_MEMORY_CONTROL => "KERN_INVALID_MEMORY_CONTROL",
+        KERN_INVALID_SECURITY => "KERN_INVALID_SECURITY",
+        KERN_NOT_DEPRESSED => "KERN_NOT_DEPRESSED",
+        KERN_TERMINATED => "KERN_TERMINATED",
+        KERN_LOCK_SET_DESTROYED => "KERN_LOCK_SET_DESTROYED",
+        KERN_LOCK_UNSTABLE => "KERN_LOCK_UNSTABLE",
+        KERN_LOCK_OWNED => "KERN_LOCK_OWNED",
+        KERN_LOCK_OWNED_SELF => "KERN_LOCK_OWNED_SELF",
+        KERN_SEMAPHORE_DESTROYED => "KERN_SEMAPHORE_DESTROYED",
+        KERN_RPC_SERVER_TERMINATED => "KERN_RPC_SERVER_TERMINATED",
+        KERN_RPC_TERMINATE_ORPHAN => "KERN_RPC_TERMINATE_ORPHAN",
+        KERN_RPC_CONTINUE_ORPHAN => "KERN_RPC_CONTINUE_ORPHAN",
+        KERN_NOT_SUPPORTED => "KERN_NOT_SUPPORTED",
+        KERN_NODE_DOWN => "KERN_NODE_DOWN",
+        KERN_NOT_WAITING => "KERN_NOT_WAITING",
+        KERN_OPERATION_TIMED_OUT => "KERN_OPERATION_TIMED_OUT",
+        KERN_CODESIGN_ERROR => "KERN_CODESIGN_ERROR",
+        KERN_POLICY_STATIC => "KERN_POLICY_STATIC",
+        KERN_INSUFFICIENT_BUFFER_SIZE => "KERN_INSUFFICIENT_BUFFER_SIZE",
+        KERN_DENIED => "KERN_DENIED",
+        KERN_MISSING_KC => "KERN_MISSING_KC",
+        KERN_INVALID_KC => "KERN_INVALID_KC",
+        KERN_NOT_FOUND => "KERN_NOT_FOUND",
+        KERN_INVALID_GUARD_OBJECT_SLOT => "KERN_INVALID_GUARD_OBJECT_SLOT",
+        _ => "KERN_UNKNOWN",
+    }
+}
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/machine.h` (`xnu-12377.121.6`) CPU/Arch constants
+// ============================================================================
+
+pub const CPU_STATE_MAX: i32 = 4;
+pub const CPU_STATE_USER: i32 = 0;
+pub const CPU_STATE_SYSTEM: i32 = 1;
+pub const CPU_STATE_IDLE: i32 = 2;
+pub const CPU_STATE_NICE: i32 = 3;
+
+pub const CPU_ARCH_MASK: i32 = 0xFF00_0000_u32 as i32;
+pub const CPU_ARCH_ABI64: i32 = 0x0100_0000;
+pub const CPU_ARCH_ABI64_32: i32 = 0x0200_0000;
+
+pub const CPU_TYPE_ANY: i32 = -1;
+pub const CPU_TYPE_VAX: i32 = 1;
+pub const CPU_TYPE_MC680X0: i32 = 6;
+pub const CPU_TYPE_X86: i32 = 7;
+pub const CPU_TYPE_I386: i32 = CPU_TYPE_X86;
+pub const CPU_TYPE_X86_64: i32 = CPU_TYPE_X86 | CPU_ARCH_ABI64;
+pub const CPU_TYPE_MC98000: i32 = 10;
+pub const CPU_TYPE_HPPA: i32 = 11;
+pub const CPU_TYPE_ARM: i32 = 12;
+pub const CPU_TYPE_ARM64: i32 = CPU_TYPE_ARM | CPU_ARCH_ABI64;
+pub const CPU_TYPE_ARM64_32: i32 = CPU_TYPE_ARM | CPU_ARCH_ABI64_32;
+pub const CPU_TYPE_MC88000: i32 = 13;
+pub const CPU_TYPE_SPARC: i32 = 14;
+pub const CPU_TYPE_I860: i32 = 15;
+pub const CPU_TYPE_POWERPC: i32 = 18;
+pub const CPU_TYPE_POWERPC64: i32 = CPU_TYPE_POWERPC | CPU_ARCH_ABI64;
+
+pub const CPU_SUBTYPE_MASK: i32 = 0xFF00_0000_u32 as i32;
+pub const CPU_SUBTYPE_LIB64: i32 = 0x8000_0000_u32 as i32;
+pub const CPU_SUBTYPE_PTRAUTH_ABI: i32 = 0x8000_0000_u32 as i32;
+pub const CPU_SUBTYPE_ANY: i32 = -1;
+pub const CPU_SUBTYPE_MULTIPLE: i32 = -1;
+pub const CPU_SUBTYPE_LITTLE_ENDIAN: i32 = 0;
+pub const CPU_SUBTYPE_BIG_ENDIAN: i32 = 1;
+
+pub const CPU_SUBTYPE_X86_ALL: i32 = 3;
+pub const CPU_SUBTYPE_X86_64_ALL: i32 = 3;
+pub const CPU_SUBTYPE_X86_ARCH1: i32 = 4;
+pub const CPU_SUBTYPE_X86_64_H: i32 = 8;
+
+pub const CPU_SUBTYPE_ARM_ALL: i32 = 0;
+pub const CPU_SUBTYPE_ARM_V7: i32 = 9;
+pub const CPU_SUBTYPE_ARM_V7F: i32 = 10;
+pub const CPU_SUBTYPE_ARM_V7S: i32 = 11;
+pub const CPU_SUBTYPE_ARM_V7K: i32 = 12;
+pub const CPU_SUBTYPE_ARM_V8: i32 = 13;
+
+pub const CPU_SUBTYPE_ARM64_ALL: i32 = 0;
+pub const CPU_SUBTYPE_ARM64_V8: i32 = 1;
+pub const CPU_SUBTYPE_ARM64E: i32 = 2;
+pub const CPU_SUBTYPE_ARM64_PTR_AUTH_MASK: i32 = 0x0F00_0000;
+
+pub const CPU_SUBTYPE_ARM64_32_ALL: i32 = 0;
+pub const CPU_SUBTYPE_ARM64_32_V8: i32 = 1;
+
+pub const CPU_THREADTYPE_NONE: i32 = 0;
+pub const CPU_THREADTYPE_INTEL_HTT: i32 = 1;
+
+/// Returns `true` for Darwin 25 `cpu_type_t` values defined in `osfmk/mach/machine.h`.
+#[inline]
+pub const fn is_valid_darwin25_cpu_type(cputype: i32) -> bool {
+    matches!(
+        cputype,
+        CPU_TYPE_ANY
+            | CPU_TYPE_VAX
+            | CPU_TYPE_MC680X0
+            | CPU_TYPE_X86
+            | CPU_TYPE_X86_64
+            | CPU_TYPE_MC98000
+            | CPU_TYPE_HPPA
+            | CPU_TYPE_ARM
+            | CPU_TYPE_ARM64
+            | CPU_TYPE_ARM64_32
+            | CPU_TYPE_MC88000
+            | CPU_TYPE_SPARC
+            | CPU_TYPE_I860
+            | CPU_TYPE_POWERPC
+            | CPU_TYPE_POWERPC64
+    )
+}

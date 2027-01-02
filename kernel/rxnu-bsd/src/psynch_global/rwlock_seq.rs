@@ -86,7 +86,7 @@ pub fn global_psynch_rw_rdlock_seq(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwLockDecision {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -195,7 +195,7 @@ pub fn global_psynch_rw_wrlock_seq(
     is_pshared: bool,
     is_live_waiter: impl Fn(u64) -> bool,
 ) -> RwLockDecision {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -295,7 +295,7 @@ pub fn global_psynch_rw_unlock_seq(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> RwUnlockDecision {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     eng.stats.rw_unlocks += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;

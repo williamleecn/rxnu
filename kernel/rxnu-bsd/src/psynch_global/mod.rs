@@ -14,7 +14,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 #[derive(Default)]
 struct KsynMutexEntry {
@@ -122,9 +122,9 @@ impl KsynGlobalEngine {
 }
 
 #[repr(C, align(64))]
-struct KsynShard(IrqSpinLock<KsynGlobalEngine>);
+struct KsynShard(IrqRwLock<KsynGlobalEngine>);
 
-const EMPTY_SHARD: KsynShard = KsynShard(IrqSpinLock::new(KsynGlobalEngine::new()));
+const EMPTY_SHARD: KsynShard = KsynShard(IrqRwLock::new(KsynGlobalEngine::new()));
 static GLOBAL_KSYN_SHARDS: [KsynShard; KSYN_SHARD_COUNT] = [EMPTY_SHARD; KSYN_SHARD_COUNT];
 
 #[inline]
@@ -133,8 +133,20 @@ pub(super) const fn psynch_shard_index(key: u64) -> usize {
 }
 
 #[inline]
-fn psynch_shard(key: u64) -> &'static IrqSpinLock<KsynGlobalEngine> {
+fn psynch_shard(key: u64) -> &'static IrqRwLock<KsynGlobalEngine> {
     &GLOBAL_KSYN_SHARDS[psynch_shard_index(key)].0
+}
+
+#[inline]
+pub fn global_ksyn_waiter_count_for_key(key: u64) -> usize {
+    let eng = psynch_shard(key).read();
+    let mtx = eng.mutexes.get(&key).map_or(0, |m| m.waiters.len());
+    let cv = eng.condvars.get(&key).map_or(0, |c| c.waiters.len());
+    let rw = eng
+        .rwlocks
+        .get(&key)
+        .map_or(0, |r| r.waiting_readers.len() + r.waiting_writers.len());
+    mtx + cv + rw
 }
 
 #[inline]
@@ -160,7 +172,7 @@ pub fn global_psynch_mutex_wait(
     owner_hint_tid: u64,
     is_pshared: bool,
 ) -> MutexWaitDecision {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     eng.stats.mtx_waits += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -211,7 +223,7 @@ pub fn global_psynch_mutex_drop(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> MutexDropDecision {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     eng.stats.mtx_drops += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -261,7 +273,7 @@ pub fn global_psynch_cv_wait_seq(
     waiter_l_seq: u32,
     is_pshared: bool,
 ) -> bool {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     eng.stats.cv_waits += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -321,7 +333,7 @@ pub fn global_psynch_cv_wake_seq(
     is_live_waiter: impl Fn(u64) -> bool,
     prio_of: impl Fn(u64) -> u8,
 ) -> (u32, Vec<u64>) {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     eng.stats.cv_signals += 1;
     if is_pshared {
         eng.stats.pshared_ops += 1;
@@ -400,7 +412,7 @@ pub fn global_psynch_cv_clear_prepost_seq(
     preposeq: u32,
     is_pshared: bool,
 ) -> u32 {
-    let mut eng = psynch_shard(key).lock();
+    let mut eng = psynch_shard(key).write();
     if is_pshared {
         eng.stats.pshared_ops += 1;
     }
@@ -446,14 +458,14 @@ fn detach_rw(rw: &mut KsynRwEntry, tid: u64, release_held: bool) {
 /// Removes `tid` from global `ksyn` waitqueues (and releases active ownership if `release_held` is true).
 pub fn global_psynch_detach_thread(tid: u64, specific_key: Option<u64>, release_held: bool) {
     if let Some(k) = specific_key {
-        let mut eng = psynch_shard(k).lock();
+        let mut eng = psynch_shard(k).write();
         if let Some(m) = eng.mutexes.get_mut(&k) { detach_mutex(m, tid, release_held); }
         if let Some(cv) = eng.condvars.get_mut(&k) { cv.waiters.retain(|&(w, _)| w != tid); }
         if let Some(rw) = eng.rwlocks.get_mut(&k) { detach_rw(rw, tid, release_held); }
         return;
     }
     for shard in &GLOBAL_KSYN_SHARDS {
-        let mut eng = shard.0.lock();
+        let mut eng = shard.0.write();
         for m in eng.mutexes.values_mut() { detach_mutex(m, tid, release_held); }
         for cv in eng.condvars.values_mut() { cv.waiters.retain(|&(w, _)| w != tid); }
         for rw in eng.rwlocks.values_mut() { detach_rw(rw, tid, release_held); }
@@ -463,7 +475,7 @@ pub fn global_psynch_detach_thread(tid: u64, specific_key: Option<u64>, release_
 pub fn global_psynch_stats_snapshot() -> GlobalPsynchStats {
     let mut acc = GlobalPsynchStats::default();
     for shard in &GLOBAL_KSYN_SHARDS {
-        let s = shard.0.lock().stats;
+        let s = shard.0.read().stats;
         acc.mtx_waits += s.mtx_waits; acc.mtx_drops += s.mtx_drops;
         acc.mtx_pi_boosts += s.mtx_pi_boosts; acc.cv_waits += s.cv_waits;
         acc.cv_signals += s.cv_signals; acc.rw_rd_fast += s.rw_rd_fast;
@@ -478,7 +490,7 @@ pub fn global_psynch_stats_snapshot() -> GlobalPsynchStats {
 
 pub fn reset_global_psynch_for_tests() {
     for shard in &GLOBAL_KSYN_SHARDS {
-        let mut eng = shard.0.lock();
+        let mut eng = shard.0.write();
         eng.mutexes.clear(); eng.condvars.clear(); eng.rwlocks.clear();
         eng.stats = GlobalPsynchStats::default();
     }

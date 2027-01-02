@@ -285,3 +285,53 @@ impl NativeApfsContainer {
 pub(crate) fn jkey_prefix(oid: u64, rec_type: u8) -> u64 {
     pack_jkey_hdr(oid, rec_type)
 }
+
+impl NativeApfsVolume {
+    /// Human-readable Apple APFS role name for this volume (`apfs_superblock_t.apfs_role`).
+    #[inline]
+    pub fn volume_role_name(&self) -> &'static str {
+        apfs_volume_role_name(self.apsb.role)
+    }
+
+    /// Returns `true` if `APFS_INCOMPAT_SEALED_VOLUME` is set on this volume.
+    #[inline]
+    pub fn is_sealed_volume(&self) -> bool {
+        (self.apsb.incompat_features & APFS_INCOMPAT_SEALED_VOLUME) != 0
+    }
+
+    /// Returns `true` if `APFS_INCOMPAT_CASE_INSENSITIVE` is set on this volume.
+    #[inline]
+    pub fn is_case_insensitive(&self) -> bool {
+        (self.apsb.incompat_features & APFS_INCOMPAT_CASE_INSENSITIVE) != 0
+    }
+
+    /// Returns `true` if `APFS_INCOMPAT_NORMALIZATION_INSENSITIVE` is set on this volume.
+    #[inline]
+    pub fn is_normalization_insensitive(&self) -> bool {
+        (self.apsb.incompat_features & APFS_INCOMPAT_NORMALIZATION_INSENSITIVE) != 0
+    }
+
+    /// Returns `true` if `APFS_FS_UNENCRYPTED` is set in `apfs_fs_flags`.
+    #[inline]
+    pub fn is_unencrypted(&self) -> bool {
+        (self.apsb.fs_flags & APFS_FS_UNENCRYPTED) != 0
+    }
+
+    /// Returns `true` if this volume carries the `APFS_VOL_ROLE_SYSTEM` role.
+    #[inline]
+    pub fn is_system_role(&self) -> bool {
+        self.apsb.role == APFS_VOL_ROLE_SYSTEM
+    }
+
+    /// Returns `true` if this volume carries the `APFS_VOL_ROLE_DATA` role.
+    #[inline]
+    pub fn is_data_role(&self) -> bool {
+        self.apsb.role == APFS_VOL_ROLE_DATA
+    }
+
+    /// Returns `true` if `APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE` is set on this volume.
+    #[inline]
+    pub fn supports_volgroup_system_ino_space(&self) -> bool {
+        (self.apsb.features & APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE) != 0
+    }
+}

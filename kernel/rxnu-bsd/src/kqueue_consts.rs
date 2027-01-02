@@ -277,7 +277,7 @@ impl KeventQosWire {
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 pub(crate) const VM_NOTE_BITS: [u32; 4] = [
     NOTE_VM_PRESSURE,
@@ -330,9 +330,9 @@ pub(crate) struct VmKnote {
 }
 
 pub(crate) struct LowatVmState {
-    pub lowat_rules: IrqSpinLock<BTreeMap<(i16, u64, u64), LowatRule>>,
+    pub lowat_rules: IrqRwLock<BTreeMap<(i16, u64, u64), LowatRule>>,
     pub lowat_count: AtomicUsize,
-    pub vm_knotes: IrqSpinLock<BTreeMap<(u64, u64), VmKnote>>,
+    pub vm_knotes: IrqRwLock<BTreeMap<(u64, u64), VmKnote>>,
     pub vm_count: AtomicUsize,
 }
 
@@ -346,11 +346,35 @@ impl Drop for LowatVmState {
 impl LowatVmState {
     pub(crate) const fn new() -> Self {
         Self {
-            lowat_rules: IrqSpinLock::new(BTreeMap::new()),
+            lowat_rules: IrqRwLock::new(BTreeMap::new()),
             lowat_count: AtomicUsize::new(0),
-            vm_knotes: IrqSpinLock::new(BTreeMap::new()),
+            vm_knotes: IrqRwLock::new(BTreeMap::new()),
             vm_count: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn lowat_threshold(&self, filter: i16, ident: u64, udata: u64) -> Option<i64> {
+        if self.lowat_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.lowat_rules.read().get(&(filter, ident, udata)).map(|r| r.lowat)
+    }
+
+    #[inline]
+    pub(crate) fn satisfies_lowat(&self, filter: i16, ident: u64, udata: u64, avail: i64) -> bool {
+        match self.lowat_threshold(filter, ident, udata) {
+            Some(th) => avail >= th,
+            None => avail > 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn vm_knote_watch_fflags(&self, ident: u64, udata: u64) -> Option<u32> {
+        if self.vm_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.vm_knotes.read().get(&(ident, udata)).map(|kn| kn.watch_fflags)
     }
 
     #[inline]
@@ -362,7 +386,7 @@ impl LowatVmState {
 
     pub(crate) fn remove_fd(&self, target_ident: u64) {
         if self.lowat_count.load(Ordering::Acquire) != 0 {
-            let mut lr = self.lowat_rules.lock();
+            let mut lr = self.lowat_rules.write();
             lr.retain(|&(_, ident, _), _| ident != target_ident);
             self.lowat_count.store(lr.len(), Ordering::Release);
         }
@@ -371,7 +395,7 @@ impl LowatVmState {
     pub(crate) fn notify_vm_pressure(&self, vm_fflags: u32) -> bool {
         let masked = vm_fflags & NOTE_VM_ALL_MASK;
         if masked == 0 || self.vm_count.load(Ordering::Acquire) == 0 { return false; }
-        let mut g = self.vm_knotes.lock();
+        let mut g = self.vm_knotes.write();
         let mut hit = false;
         for kn in g.values_mut() {
             let matched = kn.watch_fflags & masked;
@@ -419,7 +443,7 @@ impl LowatVmState {
         for ch in changes {
             if ch.filter == EVFILT_VM {
                 let uk = if (ch.flags & EV_UDATA_SPECIFIC) != 0 { ch.udata } else { 0 };
-                let mut g = self.vm_knotes.lock();
+                let mut g = self.vm_knotes.write();
                 if (ch.flags & EV_DELETE) != 0 {
                     if g.remove(&(ch.ident, uk)).is_none() {
                         Self::push_err(ready, ch, Errno::Enoent, max_events);
@@ -457,7 +481,7 @@ impl LowatVmState {
                 let key = Self::key_for(ch);
                 if (ch.flags & EV_DELETE) != 0 {
                     if has_lowat {
-                        let mut lr = self.lowat_rules.lock();
+                        let mut lr = self.lowat_rules.write();
                         if lr.remove(&key).is_some() {
                             self.lowat_count.store(lr.len(), Ordering::Release);
                             Self::push_receipt(ready, ch, max_events, error_events_only);
@@ -466,7 +490,7 @@ impl LowatVmState {
                     }
                 } else if (ch.flags & EV_ADD) != 0 && (ch.fflags & NOTE_LOWAT) != 0 {
                     let vp = if ch.filter == EVFILT_READ { fd_vnode_path.and_then(|f| f(ch.ident as i32)) } else { None };
-                    let mut lr = self.lowat_rules.lock();
+                    let mut lr = self.lowat_rules.write();
                     lr.insert(key, LowatRule {
                         ident: ch.ident, filter: ch.filter, flags: ch.flags, qos: ch.qos, udata: ch.udata,
                         watch_fflags: ch.fflags, lowat: ch.data.max(1), enabled: (ch.flags & EV_DISABLE) == 0, vnode_path: vp,
@@ -478,11 +502,11 @@ impl LowatVmState {
                     Self::push_receipt(ready, ch, max_events, error_events_only);
                     continue;
                 } else if (ch.flags & EV_ADD) != 0 && has_lowat {
-                    let mut lr = self.lowat_rules.lock();
+                    let mut lr = self.lowat_rules.write();
                     lr.remove(&key);
                     self.lowat_count.store(lr.len(), Ordering::Release);
                 } else if (ch.flags & (EV_ENABLE | EV_DISABLE)) != 0 && has_lowat {
-                    let mut lr = self.lowat_rules.lock();
+                    let mut lr = self.lowat_rules.write();
                     if let Some(rule) = lr.get_mut(&key) {
                         if (ch.flags & EV_DISABLE) != 0 { rule.enabled = false; }
                         else if (ch.flags & EV_ENABLE) != 0 { rule.enabled = true; }
@@ -506,7 +530,7 @@ impl LowatVmState {
     ) {
         if ready.len() < max_events && self.lowat_count.load(Ordering::Acquire) != 0 {
             if let Some(pfn) = fd_poll {
-                let mut lr = self.lowat_rules.lock();
+                let mut lr = self.lowat_rules.write();
                 let mut drop_keys = Vec::new();
                 for (&key, r) in lr.iter_mut() {
                     if !r.enabled || ready.len() >= max_events { continue; }
@@ -539,7 +563,7 @@ impl LowatVmState {
         }
         if ready.len() < max_events && self.vm_count.load(Ordering::Acquire) != 0 {
             let cur_seq = snap_vm_seq();
-            let mut g = self.vm_knotes.lock();
+            let mut g = self.vm_knotes.write();
             let mut drop_keys = Vec::new();
             for (&key, kn) in g.iter_mut() {
                 if !kn.enabled || ready.len() >= max_events { continue; }

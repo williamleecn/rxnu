@@ -243,7 +243,7 @@ impl RamFs {
     /// Drains COM1 UART RX FIFO on timer ticks & idle loops so `Ctrl+C` (`SIGINT`) interrupts
     /// foreground processes (`ping`, `sleep`, etc.) immediately even when no process calls `read(/dev/console)`!
     pub fn poll_console_serial_rx(&self) -> usize {
-        static SERIAL_RX_DRAIN_LOCK: rxnu_hal::sync::IrqSpinLock<()> = rxnu_hal::sync::IrqSpinLock::new(());
+        static SERIAL_RX_DRAIN_LOCK: rxnu_hal::sync::IrqRwLock<()> = rxnu_hal::sync::IrqRwLock::new(());
         static LAST_CONSOLE_RX_POLL_NS: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(0);
         if !self.is_interactive_serial_input() {
@@ -263,7 +263,7 @@ impl RamFs {
         {
             return 0;
         }
-        let Some(_g) = SERIAL_RX_DRAIN_LOCK.try_lock() else { return 0; };
+        let Some(_g) = SERIAL_RX_DRAIN_LOCK.try_write() else { return 0; };
         let mut drained = 0usize;
         for _ in 0..64 {
             let Some(b) = rxnu_hal::console::try_read_serial_byte() else {

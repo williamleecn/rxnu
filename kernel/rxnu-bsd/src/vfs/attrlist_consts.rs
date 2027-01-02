@@ -151,7 +151,8 @@ pub const VOL_CAP_INT_EXTENDED_ATTR: u32 = 0x0000_4000;
 pub const VOL_CAP_INT_RENAME_SWAP: u32 = 0x0004_0000;
 pub const VOL_CAP_INT_RENAME_EXCL: u32 = 0x0008_0000;
 
-// Darwin `enum vtype` & `enum vtagtype` (`xnu/bsd/sys/vnode.h`)
+// Darwin `enum vtype` (`xnu-12377.121.6/bsd/sys/vnode.h`, `0..=10`)
+pub const VNON_DARWIN: u32 = 0;
 pub const VREG_DARWIN: u32 = 1;
 pub const VDIR_DARWIN: u32 = 2;
 pub const VBLK_DARWIN: u32 = 3;
@@ -159,8 +160,101 @@ pub const VCHR_DARWIN: u32 = 4;
 pub const VLNK_DARWIN: u32 = 5;
 pub const VSOCK_DARWIN: u32 = 6;
 pub const VFIFO_DARWIN: u32 = 7;
+pub const VBAD_DARWIN: u32 = 8;
+pub const VSTR_DARWIN: u32 = 9;
+pub const VCPLX_DARWIN: u32 = 10;
 
+// Legacy `attrlist_consts` `VT_*_DARWIN` constants preserved for `vfs/attrlist/mod.rs` compatibility.
+// Note: Darwin 25 `xnu-12377.121.6/bsd/sys/vnode.h` assigns `VT_MSDOSFS=4`, `VT_DEVFS=18`, `VT_APFS=25`
+// (exposed below as `VT_*_XNU25` alongside the complete `0..=27` `enum vtagtype` table).
 pub const VT_MSDOSFS_DARWIN: u32 = 9;
 pub const VT_HFS_DARWIN: u32 = 16;
 pub const VT_DEVFS_DARWIN: u32 = 19;
 pub const VT_APFS_DARWIN: u32 = 23;
+
+// Complete Darwin 25 `enum vtagtype` (`xnu-12377.121.6/bsd/sys/vnode.h`, `0..=27`)
+pub const VT_NON_DARWIN: u32 = 0;
+pub const VT_UFS_DARWIN: u32 = 1;
+pub const VT_NFS_DARWIN: u32 = 2;
+pub const VT_MFS_DARWIN: u32 = 3;
+pub const VT_MSDOSFS_XNU25: u32 = 4;
+pub const VT_LFS_DARWIN: u32 = 5;
+pub const VT_LOFS_DARWIN: u32 = 6;
+pub const VT_FDESC_DARWIN: u32 = 7;
+pub const VT_PORTAL_DARWIN: u32 = 8;
+pub const VT_NULL_DARWIN: u32 = 9;
+pub const VT_UMAP_DARWIN: u32 = 10;
+pub const VT_KERNFS_DARWIN: u32 = 11;
+pub const VT_PROCFS_DARWIN: u32 = 12;
+pub const VT_AFS_DARWIN: u32 = 13;
+pub const VT_ISOFS_DARWIN: u32 = 14;
+pub const VT_MOCKFS_DARWIN: u32 = 15;
+pub const VT_ZFS_DARWIN: u32 = 17;
+pub const VT_DEVFS_XNU25: u32 = 18;
+pub const VT_WEBDAV_DARWIN: u32 = 19;
+pub const VT_UDF_DARWIN: u32 = 20;
+pub const VT_AFP_DARWIN: u32 = 21;
+pub const VT_CDDA_DARWIN: u32 = 22;
+pub const VT_CIFS_DARWIN: u32 = 23;
+pub const VT_OTHER_DARWIN: u32 = 24;
+pub const VT_APFS_XNU25: u32 = 25;
+pub const VT_LOCKERFS_DARWIN: u32 = 26;
+pub const VT_BINDFS_DARWIN: u32 = 27;
+
+// Darwin `vflush` flags (`xnu-12377.121.6/bsd/sys/vnode.h`)
+pub const SKIPSYSTEM_DARWIN: u32 = 0x0001;
+pub const FORCECLOSE_DARWIN: u32 = 0x0002;
+pub const WRITECLOSE_DARWIN: u32 = 0x0004;
+pub const SKIPSWAP_DARWIN: u32 = 0x0008;
+pub const SKIPROOT_DARWIN: u32 = 0x0010;
+
+/// Maps a Darwin 25 `enum vtagtype` value (`xnu-12377.121.6/bsd/sys/vnode.h`) to its name.
+#[inline]
+pub const fn darwin_vtag_name(vtag: u32) -> &'static str {
+    match vtag {
+        VT_NON_DARWIN => "VT_NON",
+        VT_UFS_DARWIN => "VT_UFS",
+        VT_NFS_DARWIN => "VT_NFS",
+        VT_MFS_DARWIN => "VT_MFS",
+        VT_MSDOSFS_XNU25 => "VT_MSDOSFS",
+        VT_LFS_DARWIN => "VT_LFS",
+        VT_LOFS_DARWIN => "VT_LOFS",
+        VT_FDESC_DARWIN => "VT_FDESC",
+        VT_PORTAL_DARWIN => "VT_PORTAL",
+        VT_NULL_DARWIN => "VT_NULL",
+        VT_UMAP_DARWIN => "VT_UMAP",
+        VT_KERNFS_DARWIN => "VT_KERNFS",
+        VT_PROCFS_DARWIN => "VT_PROCFS",
+        VT_AFS_DARWIN => "VT_AFS",
+        VT_ISOFS_DARWIN => "VT_ISOFS",
+        VT_MOCKFS_DARWIN => "VT_MOCKFS",
+        VT_HFS_DARWIN => "VT_HFS",
+        VT_ZFS_DARWIN => "VT_ZFS",
+        VT_DEVFS_XNU25 => "VT_DEVFS",
+        VT_WEBDAV_DARWIN => "VT_WEBDAV",
+        VT_UDF_DARWIN => "VT_UDF",
+        VT_AFP_DARWIN => "VT_AFP",
+        VT_CDDA_DARWIN => "VT_CDDA",
+        VT_CIFS_DARWIN => "VT_CIFS",
+        VT_OTHER_DARWIN => "VT_OTHER",
+        VT_APFS_XNU25 => "VT_APFS",
+        VT_LOCKERFS_DARWIN => "VT_LOCKERFS",
+        VT_BINDFS_DARWIN => "VT_BINDFS",
+        _ => "VT_UNKNOWN",
+    }
+}
+
+/// Converts POSIX `st_mode` file-type bits (`S_IFMT = 0o170000`) to Darwin `enum vtype`.
+#[inline]
+pub const fn mode_to_darwin_vtype(mode: u16) -> u32 {
+    match mode & 0o170000 {
+        0o010000 => VFIFO_DARWIN,
+        0o020000 => VCHR_DARWIN,
+        0o040000 => VDIR_DARWIN,
+        0o060000 => VBLK_DARWIN,
+        0o100000 => VREG_DARWIN,
+        0o120000 => VLNK_DARWIN,
+        0o140000 => VSOCK_DARWIN,
+        _ => VNON_DARWIN,
+    }
+}

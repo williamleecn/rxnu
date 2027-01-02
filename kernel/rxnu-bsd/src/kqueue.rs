@@ -26,7 +26,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_mach::{IpcSpace, PortName};
 
 const KQ_WATCH_TRIGGERED: u32 = 1 << 0;
@@ -106,12 +106,12 @@ pub(self) fn push_error_if_room(
 }
 
 struct SyncedInFlightOneshots {
-    inner: IrqSpinLock<Vec<(u64, i16, u64, u64)>>,
+    inner: IrqRwLock<Vec<(u64, i16, u64, u64)>>,
     count: AtomicUsize,
 }
 
 struct SyncedInFlightOneshotsGuard<'a> {
-    guard: IrqSpinGuard<'a, Vec<(u64, i16, u64, u64)>>,
+    guard: IrqRwWriteGuard<'a, Vec<(u64, i16, u64, u64)>>,
     count: &'a AtomicUsize,
 }
 
@@ -142,7 +142,7 @@ impl SyncedInFlightOneshots {
     #[inline]
     const fn new() -> Self {
         Self {
-            inner: IrqSpinLock::new(Vec::new()),
+            inner: IrqRwLock::new(Vec::new()),
             count: AtomicUsize::new(0),
         }
     }
@@ -150,9 +150,15 @@ impl SyncedInFlightOneshots {
     #[inline]
     fn lock(&self) -> SyncedInFlightOneshotsGuard<'_> {
         SyncedInFlightOneshotsGuard {
-            guard: self.inner.lock(),
+            guard: self.inner.write(),
             count: &self.count,
         }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, Vec<(u64, i16, u64, u64)>> {
+        self.inner.read()
     }
 
     #[inline]
@@ -167,13 +173,13 @@ impl SyncedInFlightOneshots {
 }
 
 struct SyncedKnoteTable {
-    inner: IrqSpinLock<KnoteTable>,
+    inner: IrqRwLock<KnoteTable>,
     active_fd_knotes: AtomicUsize,
     active_proc_knotes: AtomicUsize,
 }
 
 struct SyncedKnoteGuard<'a> {
-    guard: IrqSpinGuard<'a, KnoteTable>,
+    guard: IrqRwWriteGuard<'a, KnoteTable>,
     active_fd_knotes: &'a AtomicUsize,
     active_proc_knotes: &'a AtomicUsize,
 }
@@ -215,7 +221,7 @@ impl SyncedKnoteTable {
     #[inline]
     fn new() -> Self {
         Self {
-            inner: IrqSpinLock::new(KnoteTable::new()),
+            inner: IrqRwLock::new(KnoteTable::new()),
             active_fd_knotes: AtomicUsize::new(0),
             active_proc_knotes: AtomicUsize::new(0),
         }
@@ -224,10 +230,15 @@ impl SyncedKnoteTable {
     #[inline]
     fn lock(&self) -> SyncedKnoteGuard<'_> {
         SyncedKnoteGuard {
-            guard: self.inner.lock(),
+            guard: self.inner.write(),
             active_fd_knotes: &self.active_fd_knotes,
             active_proc_knotes: &self.active_proc_knotes,
         }
+    }
+
+    #[inline]
+    fn read(&self) -> IrqRwReadGuard<'_, KnoteTable> {
+        self.inner.read()
     }
 
     #[inline]
@@ -275,6 +286,26 @@ impl KqueueInstance {
             earliest_non_mgr_timer_ns: AtomicU64::new(u64::MAX),
             lowat_vm: LowatVmState::new(),
         })
+    }
+
+    #[inline]
+    pub fn knote_count(&self) -> usize {
+        self.notes.read().len()
+    }
+
+    #[inline]
+    pub fn lowat_threshold(&self, filter: i16, ident: u64, udata: u64) -> Option<i64> {
+        self.lowat_vm.lowat_threshold(filter, ident, udata)
+    }
+
+    #[inline]
+    pub fn satisfies_lowat(&self, filter: i16, ident: u64, udata: u64, avail: i64) -> bool {
+        self.lowat_vm.satisfies_lowat(filter, ident, udata, avail)
+    }
+
+    #[inline]
+    pub fn vm_knote_watch_fflags(&self, ident: u64, udata: u64) -> Option<u32> {
+        self.lowat_vm.vm_knote_watch_fflags(ident, udata)
     }
 
     #[inline]
@@ -494,7 +525,7 @@ impl KqueueInstance {
                 return ipc.has_pending_messages_on_port_or_pset(PortName(ident));
             }
         }
-        let g = self.notes.lock();
+        let g = self.notes.read();
         g.values().any(|kn| {
             if !kn.enabled {
                 return false;

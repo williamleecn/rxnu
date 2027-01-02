@@ -214,3 +214,63 @@ pub(in crate::syscall) fn resolve_dirfd_path(
     let base = proc.fds.lock().get_fd_path(dirfd)?;
     resolve_cwd_path(&base, raw_path)
 }
+
+/// Evaluates Darwin 25 numeric `[CTL_HW, HW_*]` and `[CTL_USER, USER_*]` OIDs from
+/// `xnu-12377.121.6/bsd/sys/sysctl.h` that are not yet handled in `net_hw_io.rs`.
+/// Returns `Some((payload_bytes, is_numeric))` on match, or `None` otherwise.
+pub(in crate::syscall) fn evaluate_darwin25_numeric_mib(mib: &[i32]) -> Option<(Vec<u8>, bool)> {
+    use crate::macos_cli_top_ps_consts::*;
+    if mib.len() < 2 {
+        return None;
+    }
+    match (mib[0], mib[1]) {
+        (CTL_HW_DARWIN, HW_MACHINE_DARWIN) | (CTL_HW_DARWIN, HW_MACHINE_ARCH_DARWIN) => {
+            Some((b"x86_64\0".to_vec(), false))
+        }
+        (CTL_HW_DARWIN, HW_MODEL_DARWIN)
+        | (CTL_HW_DARWIN, HW_TARGET_DARWIN)
+        | (CTL_HW_DARWIN, HW_PRODUCT_DARWIN) => Some((b"MacPro7,1\0".to_vec(), false)),
+        (CTL_HW_DARWIN, HW_BYTEORDER_DARWIN) => Some((1234i32.to_le_bytes().to_vec(), true)),
+        (CTL_HW_DARWIN, HW_PAGESIZE_DARWIN) => Some((4096i32.to_le_bytes().to_vec(), true)),
+        (CTL_HW_DARWIN, HW_EPOCH_DARWIN)
+        | (CTL_HW_DARWIN, HW_FLOATINGPT_DARWIN)
+        | (CTL_HW_DARWIN, HW_VECTORUNIT_DARWIN) => Some((1i32.to_le_bytes().to_vec(), true)),
+        (CTL_HW_DARWIN, HW_BUS_FREQ_DARWIN) => Some((100_000_000u64.to_le_bytes().to_vec(), true)),
+        (CTL_HW_DARWIN, HW_CPU_FREQ_DARWIN) => {
+            let hz = rxnu_hal::time::tsc_freq_hz();
+            let eff_hz = if hz >= 100_000_000 { hz } else { 3_500_000_000 };
+            Some((eff_hz.to_le_bytes().to_vec(), true))
+        }
+        (CTL_HW_DARWIN, HW_CACHELINE_DARWIN) => Some((64i32.to_le_bytes().to_vec(), true)),
+        (CTL_HW_DARWIN, HW_L1ICACHESIZE_DARWIN) | (CTL_HW_DARWIN, HW_L1DCACHESIZE_DARWIN) => {
+            Some((32_768i32.to_le_bytes().to_vec(), true))
+        }
+        (CTL_HW_DARWIN, HW_L2SETTINGS_DARWIN) | (CTL_HW_DARWIN, HW_L3SETTINGS_DARWIN) => {
+            Some((0i32.to_le_bytes().to_vec(), true))
+        }
+        (CTL_HW_DARWIN, HW_L2CACHESIZE_DARWIN) => Some((262_144i32.to_le_bytes().to_vec(), true)),
+        (CTL_HW_DARWIN, HW_L3CACHESIZE_DARWIN) => {
+            Some(((16u64 * 1024 * 1024).to_le_bytes().to_vec(), true))
+        }
+        (CTL_HW_DARWIN, HW_TB_FREQ_DARWIN) => Some((1_000_000_000u64.to_le_bytes().to_vec(), true)),
+        (CTL_USER_DARWIN, USER_CS_PATH_DARWIN) => {
+            Some((b"/usr/bin:/bin:/usr/sbin:/sbin\0".to_vec(), false))
+        }
+        (CTL_USER_DARWIN, leaf @ USER_BC_BASE_MAX_DARWIN..=USER_TZNAME_MAX_DARWIN) => {
+            let v: i32 = match leaf {
+                USER_BC_BASE_MAX_DARWIN | USER_BC_SCALE_MAX_DARWIN => 99,
+                USER_BC_DIM_MAX_DARWIN | USER_LINE_MAX_DARWIN => 2048,
+                USER_BC_STRING_MAX_DARWIN => 1000,
+                USER_COLL_WEIGHTS_MAX_DARWIN => 2,
+                USER_EXPR_NEST_MAX_DARWIN => 32,
+                USER_RE_DUP_MAX_DARWIN | USER_TZNAME_MAX_DARWIN => 255,
+                USER_POSIX2_VERSION_DARWIN => 200112,
+                USER_POSIX2_FORT_DEV_DARWIN | USER_POSIX2_FORT_RUN_DARWIN => 0,
+                USER_STREAM_MAX_DARWIN => 20,
+                _ => 1,
+            };
+            Some((v.to_le_bytes().to_vec(), true))
+        }
+        _ => None,
+    }
+}

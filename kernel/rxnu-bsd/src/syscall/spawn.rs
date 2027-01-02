@@ -194,7 +194,8 @@ impl XnuSyscallRouter {
                     encoded_wait_status,
                 );
                 crate::sched::notify_proc_all_kqueues_exit(proc, child_pid, encoded_wait_status);
-                *self.last_spawned_child.lock() = Some(child);
+                *self.last_spawned_child.write() = Some(child);
+                self.has_spawned_child.store(true, Ordering::Release);
 
                 if pid_out_uptr != 0 {
                     proc.task

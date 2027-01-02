@@ -246,7 +246,7 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
             };
             Ok((v.to_le_bytes().to_vec(), true))
         }
-        _ => Err(Errno::Enoent),
+        _ => super::darwin_ident::evaluate_darwin25_numeric_mib(mib).ok_or(Errno::Enoent),
     }
 }
 

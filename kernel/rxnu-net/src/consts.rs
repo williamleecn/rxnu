@@ -7,7 +7,44 @@ pub const IPPROTO_ICMP: u8 = 1;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
+// Darwin `AF_*` address families (`xnu-12377.121.6/bsd/sys/socket.h`)
+// Note: `AF_ROUTE` (17), `AF_LINK` (18), `AF_INET6` (30), and `AF_SYSTEM` (32)
+// are defined in `consts_route.rs` and re-exported at the crate root.
+pub const AF_UNSPEC: u8 = 0;
+pub const AF_UNIX: u8 = 1;
+pub const AF_LOCAL: u8 = AF_UNIX;
 pub const AF_INET: u8 = 2;
+pub const AF_IMPLINK: u8 = 3;
+pub const AF_PUP: u8 = 4;
+pub const AF_CHAOS: u8 = 5;
+pub const AF_NS: u8 = 6;
+pub const AF_ISO: u8 = 7;
+pub const AF_OSI: u8 = AF_ISO;
+pub const AF_ECMA: u8 = 8;
+pub const AF_DATAKIT: u8 = 9;
+pub const AF_CCITT: u8 = 10;
+pub const AF_SNA: u8 = 11;
+pub const AF_DECNET: u8 = 12;
+pub const AF_DLI: u8 = 13;
+pub const AF_LAT: u8 = 14;
+pub const AF_HYLINK: u8 = 15;
+pub const AF_APPLETALK: u8 = 16;
+pub const AF_COIP: u8 = 20;
+pub const AF_CNT: u8 = 21;
+pub const AF_IPX: u8 = 23;
+pub const AF_SIP: u8 = 24;
+pub const AF_NDRV: u8 = 27;
+pub const AF_ISDN: u8 = 28;
+pub const AF_E164: u8 = AF_ISDN;
+pub const AF_NATM: u8 = 31;
+pub const AF_NETBIOS: u8 = 33;
+pub const AF_PPP: u8 = 34;
+pub const AF_RESERVED_36: u8 = 36;
+pub const AF_IEEE80211: u8 = 37;
+pub const AF_UTUN: u8 = 38;
+pub const AF_VSOCK: u8 = 40;
+pub const AF_MAX: u8 = 41;
+
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 
@@ -49,11 +86,33 @@ pub const LOCAL_PEERUUID: i32 = 0x004;
 pub const LOCAL_PEEREUUID: i32 = 0x005;
 pub const LOCAL_PEERTOKEN: i32 = 0x006;
 
-// Darwin `MSG_*` & `SCM_*` constants (`xnu-12377.121.6/bsd/sys/socket.h`)
+// Darwin `MSG_*` constants (`xnu-12377.121.6/bsd/sys/socket.h`)
+pub const MSG_OOB: i32 = 0x0001;
+pub const MSG_PEEK: i32 = 0x0002;
+pub const MSG_DONTROUTE: i32 = 0x0004;
+pub const MSG_EOR: i32 = 0x0008;
 pub const MSG_TRUNC: i32 = 0x0010;
+pub const MSG_CTRUNC: i32 = 0x0020;
+pub const MSG_WAITALL: i32 = 0x0040;
+pub const MSG_DONTWAIT: i32 = 0x0080;
+pub const MSG_EOF: i32 = 0x0100;
+pub const MSG_WAITSTREAM: i32 = 0x0200;
+pub const MSG_FLUSH: i32 = 0x0400;
+pub const MSG_HOLD: i32 = 0x0800;
+pub const MSG_SEND: i32 = 0x1000;
+pub const MSG_HAVEMORE: i32 = 0x2000;
+pub const MSG_RCVMORE: i32 = 0x4000;
+pub const MSG_NEEDSA: i32 = 0x0001_0000;
+pub const MSG_NOSIGNAL: i32 = 0x0008_0000;
+pub const MSG_USEUPCALL: i32 = 0x8000_0000u32 as i32;
+
+// Darwin `SCM_*` control message types (`xnu-12377.121.6/bsd/sys/{socket.h, socket_private.h}`)
+pub const SCM_RIGHTS: i32 = 0x0001;
 pub const SCM_TIMESTAMP: i32 = 0x0002;
 pub const SCM_CREDS: i32 = 0x0003;
 pub const SCM_TIMESTAMP_MONOTONIC: i32 = 0x0004;
+/// `xnu-12377.121.6/bsd/sys/socket_private.h` line 573
+pub const SCM_TIMESTAMP_CONTINUOUS: i32 = 0x0007;
 
 // Darwin `SIOCGIFEFLAGS` (`xnu-12377.121.6/bsd/sys/sockio_private.h`)
 pub const SIOCGIFEFLAGS_DARWIN: u64 = 0xC020_698E;
@@ -131,6 +190,11 @@ pub const IP_DONTFRAG: i32 = 28;
 pub const IP_MULTICAST_IFINDEX: i32 = 66;
 
 // Additional `IPPROTO_IPV6` (`41`) options (`xnu-12377.121.6/bsd/netinet6/in6.h`)
+// Note: `IPV6_UNICAST_HOPS` (4), `IPV6_MULTICAST_IF` (9), `IPV6_MULTICAST_HOPS` (10),
+// `IPV6_2292PKTINFO` (19), `IPV6_2292HOPLIMIT` (20), `IPV6_V6ONLY` (27),
+// `IPV6_RECVTCLASS` (35), `IPV6_TCLASS` (36), `IPV6_RECVHOPLIMIT` (37),
+// `IPV6_3542PKTINFO` (46), `IPV6_3542HOPLIMIT` (47), and `IPV6_RECVPKTINFO` (61)
+// are defined in `consts_route.rs` and re-exported at the crate root.
 pub const IPV6_MULTICAST_LOOP: i32 = 11;
 pub const IPV6_JOIN_GROUP: i32 = 12;
 pub const IPV6_LEAVE_GROUP: i32 = 13;
@@ -162,6 +226,31 @@ pub const TCP_SENDMOREACKS: i32 = 0x103;
 pub const TCP_ENABLE_ECN: i32 = 0x104;
 pub const TCP_FASTOPEN: i32 = 0x105;
 pub const TCP_CONNECTION_INFO: i32 = 0x106;
+pub const TCP_INFO: i32 = 0x200;
 pub const TCP_NOTSENT_LOWAT: i32 = 0x201;
+pub const TCP_MEASURE_SND_BW: i32 = 0x202;
+pub const TCP_MEASURE_BW_BURST: i32 = 0x203;
+pub const TCP_PEER_PID: i32 = 0x204;
 pub const TCP_ADAPTIVE_READ_TIMEOUT: i32 = 0x205;
 pub const TCP_ADAPTIVE_WRITE_TIMEOUT: i32 = 0x207;
+pub const TCP_NOTIMEWAIT: i32 = 0x208;
+pub const TCP_DISABLE_BLACKHOLE_DETECTION: i32 = 0x209;
+pub const TCP_ECN_MODE: i32 = 0x210;
+pub const TCP_KEEPALIVE_OFFLOAD: i32 = 0x211;
+pub const TCP_NOTIFY_ACKNOWLEDGEMENT: i32 = 0x212;
+pub const TCP_RXT_MINIMUM_TIMEOUT: i32 = 0x215;
+pub const TCP_RXT_MINIMUM_TIMEOUT_LIMIT: i32 = 5 * 60;
+/// `xnu-12377.121.6/bsd/netinet/tcp_private.h` line 141 (`TCP_FASTOPEN_FORCE_ENABLE`).
+pub const TCP_FASTOPEN_FORCE_ENABLE: i32 = 0x218;
+pub const TCP_ENABLE_L4S: i32 = 0x21B;
+
+// `TCP_ECN_MODE` values (`xnu-12377.121.6/bsd/netinet/tcp_private.h`)
+pub const ECN_MODE_DEFAULT: i32 = 0x0;
+pub const ECN_MODE_ENABLE: i32 = 0x1;
+pub const ECN_MODE_DISABLE: i32 = 0x2;
+
+// `tcp_connection_info.tcpi_flags` (`xnu-12377.121.6/bsd/netinet/tcp.h`)
+pub const TCPCI_FLAG_LOSSRECOVERY: u32 = 0x0000_0001;
+pub const TCPCI_FLAG_REORDERING_DETECTED: u32 = 0x0000_0002;
+// `tcp_info.tcpi_flags` (`xnu-12377.121.6/bsd/netinet/tcp_private.h`)
+pub const TCPI_FLAG_LOSSRECOVERY: u32 = 0x01;
