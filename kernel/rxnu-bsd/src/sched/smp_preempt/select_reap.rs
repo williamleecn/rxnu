@@ -539,6 +539,11 @@ impl SchedulerInner {
                     {
                         self.tasks[s.task_idx].state = SchedProcState::ParkedWorkq;
                         if let Some(b) = self.workq_pool.get_mut(&s.tid) {
+                            if let crate::sched::workq_sched::WorkqOwner::Workloop(kqid) = b.owner {
+                                if let Some(kq) = self.tasks[s.task_idx].proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                                    kq.clear_bound_servicer_tid(s.tid);
+                                }
+                            }
                             b.owner = crate::sched::workq_sched::WorkqOwner::Idle;
                         }
                     }
@@ -566,7 +571,8 @@ impl SchedulerInner {
             };
             if can_drop {
                 let dead_tid = self.tasks[read].tid;
-                self.workq_pool.remove(&dead_tid);
+                let dead_proc = alloc::sync::Arc::clone(&self.tasks[read].proc);
+                self.remove_workq_pool_binding(&dead_proc, dead_tid);
                 crate::sched::ulock_turnstile::remove_exited_turnstile_thread(dead_tid);
             } else {
                 if matches!(self.tasks[read].state, SchedProcState::Exited(_)) {

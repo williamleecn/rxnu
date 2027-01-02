@@ -3,7 +3,6 @@
 //! `TaskVmSpace` Driver/Shared Physical Page Mapping, Lazy Demand-Zero, Hardware CoW, & `#PF` Handler.
 
 use super::*;
-use rxnu_hal::sync::IrqSpinLock;
 
 impl TaskVmSpace {
     pub fn map_driver_shared_pages(
@@ -166,7 +165,7 @@ impl TaskVmSpace {
     /// NVMe/APFS disk I/O, `decmpfs` decompression, and batch frame allocation so sibling threads
     /// of the same process (e.g. WebKit / WindowServer) never stall on `task.vm.lock()` during I/O.
     pub fn handle_page_fault_unlocked(
-        vm_lock: &IrqSpinLock<TaskVmSpace>,
+        vm_lock: &TaskVmLock,
         fault_va: u64,
         error_code: u64,
     ) -> bool {

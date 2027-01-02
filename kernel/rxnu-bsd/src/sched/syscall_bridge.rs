@@ -270,7 +270,7 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
             let Some(sched) = g.as_mut() else {
                 return SyscallAction::ExitRing3Session(0);
             };
-            sched.workq_pool.remove(&cur_tid);
+            sched.remove_workq_pool_binding(&proc, cur_tid);
             return sched.terminate_current_entry(0, false);
         }
         XnuSyscall::UnixBsd(SYS_THREAD_SELFID) => {

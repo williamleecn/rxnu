@@ -64,7 +64,7 @@ fn sub_word(w: [u8; 4]) -> [u8; 4] {
     [SBOX[w[0] as usize], SBOX[w[1] as usize], SBOX[w[2] as usize], SBOX[w[3] as usize]]
 }
 
-fn expand_key<const NK: usize, const NR: usize>(key: &[u8]) -> [[u8; 16]; 15] {
+pub(crate) fn expand_key<const NK: usize, const NR: usize>(key: &[u8]) -> [[u8; 16]; 15] {
     let mut w = [[0u8; 4]; 60];
     let total_words = 4 * (NR + 1);
     for i in 0..NK {
@@ -134,7 +134,7 @@ fn inv_mix_columns(s: &mut [u8; 16]) {
     }
 }
 
-fn aes_encrypt_block(rks: &[[u8; 16]; 15], rounds: usize, block: &[u8; 16]) -> [u8; 16] {
+pub(crate) fn aes_encrypt_block(rks: &[[u8; 16]; 15], rounds: usize, block: &[u8; 16]) -> [u8; 16] {
     let mut s = *block;
     add_round_key(&mut s, &rks[0]);
     for r in 1..rounds {
@@ -149,7 +149,7 @@ fn aes_encrypt_block(rks: &[[u8; 16]; 15], rounds: usize, block: &[u8; 16]) -> [
     s
 }
 
-fn aes_decrypt_block(rks: &[[u8; 16]; 15], rounds: usize, block: &[u8; 16]) -> [u8; 16] {
+pub(crate) fn aes_decrypt_block(rks: &[[u8; 16]; 15], rounds: usize, block: &[u8; 16]) -> [u8; 16] {
     let mut s = *block;
     add_round_key(&mut s, &rks[rounds]);
     for r in (1..rounds).rev() {

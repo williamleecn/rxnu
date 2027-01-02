@@ -25,6 +25,7 @@ use rxnu_storage::BlockDevice;
 
 pub mod block_cache;
 pub mod consts;
+pub mod crypto_keybag_spec;
 pub mod cow_clone_snapshot;
 mod cow_commit;
 mod cow_ops;

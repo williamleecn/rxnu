@@ -253,11 +253,13 @@ impl SchedulerInner {
                 };
                 if !ready.is_empty() {
                     if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
+                        let worker_tid = self.tasks[worker_idx].tid;
                         let msg_data_va = self
                             .workq_pool
-                            .get(&self.tasks[worker_idx].tid)
+                            .get(&worker_tid)
                             .map_or(0, |s| s.msg_data_va);
                         materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
+                        wq_kq.claim_or_prune_in_flight_oneshots_for_tid(worker_tid, &mut ready);
                         if !ready.is_empty()
                             && self.arm_workq_upcall(
                                 worker_idx,
@@ -271,17 +273,14 @@ impl SchedulerInner {
                                     | WQ_THREAD_QOS_USER_INITIATED,
                             )
                         {
-                            wq_kq.record_in_flight_oneshots_for_tid(
-                                self.tasks[worker_idx].tid,
-                                &ready,
-                            );
                             owners.mark_event_mgr(proc.pid);
                             woken += 1;
                         } else {
-                            wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
+                            self.note_workq_slot_parked(proc.pid, worker_tid, worker_idx);
+                            wq_kq.rollback_unarmed_workq_events(worker_tid, &ready);
                         }
                     } else {
-                        wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
+                        wq_kq.rollback_unarmed_workq_events(0, &ready);
                     }
                 }
             }
@@ -311,11 +310,13 @@ impl SchedulerInner {
                 };
                 if !ready.is_empty() {
                     if let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) {
+                        let worker_tid = self.tasks[worker_idx].tid;
                         let msg_data_va = self
                             .workq_pool
-                            .get(&self.tasks[worker_idx].tid)
+                            .get(&worker_tid)
                             .map_or(0, |s| s.msg_data_va);
                         materialize_worker_machport_kevents(proc, &wq_kq, &mut ready, msg_data_va);
+                        wq_kq.claim_or_prune_in_flight_oneshots_for_tid(worker_tid, &mut ready);
                         if !ready.is_empty()
                             && self.arm_workq_upcall(
                                 worker_idx,
@@ -326,17 +327,14 @@ impl SchedulerInner {
                                 WQ_FLAG_THREAD_KEVENT | WQ_THREAD_QOS_USER_INITIATED,
                             )
                         {
-                            wq_kq.record_in_flight_oneshots_for_tid(
-                                self.tasks[worker_idx].tid,
-                                &ready,
-                            );
                             owners.mark_workq_kevent(proc.pid);
                             woken += 1;
                         } else {
-                            wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
+                            self.note_workq_slot_parked(proc.pid, worker_tid, worker_idx);
+                            wq_kq.rollback_unarmed_workq_events(worker_tid, &ready);
                         }
                     } else {
-                        wq_kq.discard_in_flight_oneshots_for_tid(0, &ready);
+                        wq_kq.rollback_unarmed_workq_events(0, &ready);
                     }
                 }
             }
@@ -403,15 +401,18 @@ impl SchedulerInner {
                 continue;
             }
             let Some(worker_idx) = self.acquire_or_spawn_workq_slot(proc) else {
-                kq.discard_in_flight_oneshots_for_tid(0, &ready);
+                kq.rollback_unarmed_workq_events(0, &ready);
                 break;
             };
+            let worker_tid = self.tasks[worker_idx].tid;
             let msg_data_va = self
                 .workq_pool
-                .get(&self.tasks[worker_idx].tid)
+                .get(&worker_tid)
                 .map_or(0, |s| s.msg_data_va);
             materialize_worker_machport_kevents(proc, &kq, &mut ready, msg_data_va);
+            kq.claim_or_prune_in_flight_oneshots_for_tid(worker_tid, &mut ready);
             if ready.is_empty() {
+                self.note_workq_slot_parked(proc.pid, worker_tid, worker_idx);
                 continue;
             }
             let mode_flags = WQ_FLAG_THREAD_WORKLOOP
@@ -426,11 +427,11 @@ impl SchedulerInner {
                 Some(&ready),
                 mode_flags,
             ) {
-                kq.record_in_flight_oneshots_for_tid(self.tasks[worker_idx].tid, &ready);
                 owners.mark_workloop(proc.pid, kqid);
                 woken += 1;
             } else {
-                kq.discard_in_flight_oneshots_for_tid(0, &ready);
+                self.note_workq_slot_parked(proc.pid, worker_tid, worker_idx);
+                kq.rollback_unarmed_workq_events(worker_tid, &ready);
             }
         }
 

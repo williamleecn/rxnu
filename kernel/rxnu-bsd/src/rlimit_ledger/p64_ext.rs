@@ -37,13 +37,8 @@ impl RlimitLedgerSubsystem {
             }
         };
         let (res_pages, demand_f, cow_f, file_f) = if let Some(task) = task_opt {
-            let vm = task.vm.lock();
-            (
-                vm.resident_page_count().max(4) as u64,
-                vm.demand_faults_resolved,
-                vm.cow_faults_resolved,
-                vm.file_faults_resolved,
-            )
+            let (df, cf, ff) = task.fault_counters_lockfree();
+            (task.resident_page_count_lockfree().max(4) as u64, df, cf, ff)
         } else {
             (16, 4, 0, 4)
         };

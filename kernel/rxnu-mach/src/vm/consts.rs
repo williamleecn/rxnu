@@ -598,3 +598,7 @@ pub use self::consts_kern_sched_vm::*;
 #[path = "consts_exc_resource_perf.rs"]
 mod consts_exc_resource_perf;
 pub use self::consts_exc_resource_perf::*;
+
+#[path = "consts_traps_region_w30.rs"]
+pub mod consts_traps_region_w30;
+pub use self::consts_traps_region_w30::*;

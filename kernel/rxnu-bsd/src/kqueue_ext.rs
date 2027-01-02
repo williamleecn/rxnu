@@ -131,9 +131,17 @@ impl KqueueInstance {
                             }
                         } else if (ch.flags & EV_UDATA_SPECIFIC) != 0
                             && self.has_in_flight_oneshots()
-                            && self.in_flight_oneshots.lock().iter().any(|&(_, f, id, ud)| {
-                                f == ch.filter && id == ch.ident && ud == ch.udata
-                            })
+                            && {
+                                let mut infl = self.in_flight_oneshots.lock();
+                                let mut hit = false;
+                                for entry in infl.iter_mut() {
+                                    if entry.1 == ch.filter && entry.2 == ch.ident && entry.3 == ch.udata {
+                                        entry.4 = true;
+                                        hit = true;
+                                    }
+                                }
+                                hit
+                            }
                         {
                             push_error_if_room(
                                 &mut ready,
@@ -148,7 +156,7 @@ impl KqueueInstance {
                     } else if (ch.flags & EV_UDATA_SPECIFIC) != 0 && self.has_in_flight_oneshots() {
                         let mut infl = self.in_flight_oneshots.lock();
                         if !infl.is_empty() {
-                            infl.retain(|&(_, f, id, ud)| {
+                            infl.retain(|&(_, f, id, ud, _)| {
                                 !(f == ch.filter && id == ch.ident && ud == ch.udata)
                             });
                         }
@@ -176,7 +184,7 @@ impl KqueueInstance {
                     if (ch.flags & EV_UDATA_SPECIFIC) != 0 && self.has_in_flight_oneshots() {
                         let mut infl = self.in_flight_oneshots.lock();
                         if !infl.is_empty() {
-                            infl.retain(|&(_, f, id, ud)| {
+                            infl.retain(|&(_, f, id, ud, _)| {
                                 !(f == ch.filter && id == ch.ident && ud == ch.udata)
                             });
                         }
@@ -286,6 +294,48 @@ impl KqueueInstance {
                         kn.triggered = false;
                     }
                 } else if (ch.flags & EV_ENABLE) != 0 {
+                    if !g.contains_key(&key)
+                        && (ch.flags & EV_UDATA_SPECIFIC) != 0
+                        && self.has_in_flight_oneshots()
+                    {
+                        let ack_hit = {
+                            let mut infl = self.in_flight_oneshots.lock();
+                            if let Some(pos) = infl.iter().position(|e| {
+                                e.1 == ch.filter && e.2 == ch.ident && e.3 == ch.udata && e.4
+                            }) {
+                                infl.swap_remove(pos);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if ack_hit {
+                            g.insert(
+                                (ch.filter, ch.ident, ch.udata),
+                                Knote {
+                                    ident: ch.ident,
+                                    filter: ch.filter,
+                                    flags: EV_DISPATCH | EV_UDATA_SPECIFIC | EV_ONESHOT,
+                                    qos: ch.qos,
+                                    udata: ch.udata,
+                                    watch_fflags: 0,
+                                    pending_fflags: 0,
+                                    data: 0,
+                                    ext: [0; 4],
+                                    vnode_path: None,
+                                    timer_period_ns: 0,
+                                    timer_deadline_ns: 0,
+                                    sock_delivered_level: 0,
+                                    sock_eof: false,
+                                    pty_eof: false,
+                                    triggered: true,
+                                    enabled: true,
+                                    defer_delete: true,
+                                },
+                            );
+                            continue;
+                        }
+                    }
                     if let Some(kn) = g.get_mut(&key) {
                         kn.enabled = true;
                         if kn.defer_delete {

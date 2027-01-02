@@ -220,7 +220,8 @@ impl SchedulerInner {
         self.tasks[cur].io_wait_deadline_ns = None;
         self.tasks[cur].proc.task.clear_thread_suspended(cur_tid);
         self.note_has_exited_tasks();
-        self.workq_pool.remove(&cur_tid);
+        let cur_proc = Arc::clone(&self.tasks[cur].proc);
+        self.remove_workq_pool_binding(&cur_proc, cur_tid);
         crate::psynch::global_psynch_detach_thread(cur_tid, None, true);
         ulock_turnstile::detach_turnstile_thread(cur_tid, false);
         qos_clutch::detach_clutch_thread(cur_tid);
@@ -229,7 +230,13 @@ impl SchedulerInner {
             for t in &mut self.tasks {
                 if t.proc.pid == pid {
                     if t.tid != cur_tid {
-                        self.workq_pool.remove(&t.tid);
+                        if let Some(b) = self.workq_pool.remove(&t.tid) {
+                            if let crate::sched::workq_sched::WorkqOwner::Workloop(kqid) = b.owner {
+                                if let Some(kq) = t.proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                                    kq.clear_bound_servicer_tid(t.tid);
+                                }
+                            }
+                        }
                         crate::psynch::global_psynch_detach_thread(t.tid, None, true);
                         ulock_turnstile::detach_turnstile_thread(t.tid, false);
                         qos_clutch::detach_clutch_thread(t.tid);

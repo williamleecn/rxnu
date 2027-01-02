@@ -146,7 +146,7 @@ impl VmPressureInheritSubsystem {
             return Err(Errno::Enosys);
         }
         let flags = frame.arg0_rdi as i32;
-        let resident_pages = (proc.task.vm.lock().resident_page_count() as u64)
+        let resident_pages = (proc.task.resident_page_count_lockfree() as u64)
             .max(VM_MIN_MLOCKALL_RESIDENT_PAGES);
         let max_lockable_pages = match proc
             .vfs

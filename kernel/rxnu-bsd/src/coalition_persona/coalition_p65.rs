@@ -47,12 +47,12 @@ impl CoalitionPersonaSubsystem {
                 for &mpid in &snap.active_pids {
                     if let Some(t) = proc.vfs.get_registered_task(mpid) {
                         footprint = footprint.saturating_add(
-                            (t.vm.lock().resident_page_count().max(1) * PAGE_SIZE) as u64,
+                            (t.resident_page_count_lockfree().max(1) * PAGE_SIZE) as u64,
                         );
                     }
                 }
                 if footprint == 0 {
-                    footprint = (proc.task.vm.lock().resident_page_count().max(1) * PAGE_SIZE) as u64;
+                    footprint = (proc.task.resident_page_count_lockfree().max(1) * PAGE_SIZE) as u64;
                 }
                 let mut cru = [0u8; COALITION_RESOURCE_USAGE_SIZE];
                 let now_ns = monotonic_ns();

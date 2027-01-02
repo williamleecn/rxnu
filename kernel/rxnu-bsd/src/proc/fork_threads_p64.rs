@@ -183,7 +183,7 @@ impl BsdProcess {
         if cached != 0 {
             cached
         } else {
-            let v = self.task.vm.lock().cr3_phys();
+            let v = self.task.cr3_phys_lockfree();
             if v != 0 {
                 self.cr3_phys_cached.store(v, Ordering::Release);
             }

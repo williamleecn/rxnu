@@ -481,9 +481,10 @@ impl KqueueInstance {
                     && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
                 {
                     let list = infl.get_or_insert_with(|| self.in_flight_oneshots.lock());
-                    let item = (owner_tid, ev.filter, ev.ident, ev.udata);
-                    if !list.contains(&item) {
-                        list.push(item);
+                    if !list.iter().any(|e| {
+                        e.0 == owner_tid && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
+                    }) {
+                        list.push((owner_tid, ev.filter, ev.ident, ev.udata, false));
                     }
                 }
             }
@@ -517,6 +518,27 @@ impl KqueueInstance {
         udata: u64,
         flags: u16,
     ) -> Result<Option<(rxnu_mach::kmsg::QueuedKmsg, PortName, u64)>, ()> {
+        self.try_recv_machport_kmsg_checked(ipc, ident, udata, flags, false)
+    }
+
+    pub fn try_recv_machport_kmsg_if_knote_or_in_flight_live(
+        &self,
+        ipc: &mut IpcSpace,
+        ident: u64,
+        udata: u64,
+        flags: u16,
+    ) -> Result<Option<(rxnu_mach::kmsg::QueuedKmsg, PortName, u64)>, ()> {
+        self.try_recv_machport_kmsg_checked(ipc, ident, udata, flags, true)
+    }
+
+    fn try_recv_machport_kmsg_checked(
+        &self,
+        ipc: &mut IpcSpace,
+        ident: u64,
+        udata: u64,
+        flags: u16,
+        require_in_flight_oneshot: bool,
+    ) -> Result<Option<(rxnu_mach::kmsg::QueuedKmsg, PortName, u64)>, ()> {
         let g = self.notes.lock();
         let is_udata_specific = (flags & EV_UDATA_SPECIFIC) != 0;
         let is_dispatch = (flags & EV_DISPATCH) != 0;
@@ -539,6 +561,16 @@ impl KqueueInstance {
                 return Err(());
             }
             if !is_dispatch && !kn.enabled {
+                return Err(());
+            }
+        } else if require_in_flight_oneshot && is_dispatch && is_udata_specific {
+            if !self.has_in_flight_oneshots()
+                || !self
+                    .in_flight_oneshots
+                    .lock()
+                    .iter()
+                    .any(|&(_, f, id, ud, _)| f == EVFILT_MACHPORT && id == ident && ud == udata)
+            {
                 return Err(());
             }
         }

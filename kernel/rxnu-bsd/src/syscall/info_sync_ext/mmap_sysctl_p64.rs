@@ -148,7 +148,7 @@ impl XnuSyscallRouter {
                     {
                         return Err(Errno::Eacces);
                     }
-                    let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+                    let use_hw = proc.task.uses_hardware_pmap_lockfree();
                     let min_total = (file_off as usize).saturating_add(len);
                     let (phys, keep_hw, sim_rw) = shm.prepare_shared_mapping(min_total, use_hw)?;
                     if is_fixed && (addr & !0xFFFu64) != 0 {
@@ -206,7 +206,7 @@ impl XnuSyscallRouter {
                         return Err(Errno::Eacces);
                     }
                     let is_shared = (flags & MAP_SHARED) != 0;
-                    let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+                    let use_hw = proc.task.uses_hardware_pmap_lockfree();
                     let min_total_opt = (file_off as usize).checked_add(len);
 
                     // True zero-copy shared frames for writable MAP_SHARED regular files (and

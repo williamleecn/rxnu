@@ -247,7 +247,7 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
         }
         let popped_res = {
             let mut ipc_guard = proc.task.ipc.lock();
-            kq.try_recv_machport_kmsg_if_knote_live(
+            kq.try_recv_machport_kmsg_if_knote_or_in_flight_live(
                 &mut ipc_guard,
                 ev.ident,
                 ev.udata,

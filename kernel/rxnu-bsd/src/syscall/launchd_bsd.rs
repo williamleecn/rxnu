@@ -159,7 +159,7 @@ impl XnuSyscallRouter {
                     ri[0..4].copy_from_slice(&0x554E_5852u32.to_le_bytes());
                     ri[16..24].copy_from_slice(&1_000_000u64.to_le_bytes());
                     ri[24..32].copy_from_slice(&500_000u64.to_le_bytes());
-                    let res_bytes = (proc.task.vm.lock().resident_page_count() as u64) * 4096;
+                    let res_bytes = (proc.task.resident_page_count_lockfree() as u64) * 4096;
                     if sz >= 64 {
                         ri[56..64].copy_from_slice(&res_bytes.max(65536).to_le_bytes());
                     }

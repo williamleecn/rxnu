@@ -106,17 +106,17 @@ pub(self) fn push_error_if_room(
 }
 
 struct SyncedInFlightOneshots {
-    inner: IrqRwLock<Vec<(u64, i16, u64, u64)>>,
+    inner: IrqRwLock<Vec<(u64, i16, u64, u64, bool)>>,
     count: AtomicUsize,
 }
 
 struct SyncedInFlightOneshotsGuard<'a> {
-    guard: IrqRwWriteGuard<'a, Vec<(u64, i16, u64, u64)>>,
+    guard: IrqRwWriteGuard<'a, Vec<(u64, i16, u64, u64, bool)>>,
     count: &'a AtomicUsize,
 }
 
 impl Deref for SyncedInFlightOneshotsGuard<'_> {
-    type Target = Vec<(u64, i16, u64, u64)>;
+    type Target = Vec<(u64, i16, u64, u64, bool)>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -157,7 +157,7 @@ impl SyncedInFlightOneshots {
 
     #[allow(dead_code)]
     #[inline]
-    fn read(&self) -> IrqRwReadGuard<'_, Vec<(u64, i16, u64, u64)>> {
+    fn read(&self) -> IrqRwReadGuard<'_, Vec<(u64, i16, u64, u64, bool)>> {
         self.inner.read()
     }
 
@@ -256,6 +256,7 @@ impl SyncedKnoteTable {
 pub struct KqueueInstance {
     notes: SyncedKnoteTable,
     in_flight_oneshots: SyncedInFlightOneshots,
+    bound_servicer_tid: AtomicU64,
     wl_state_va: AtomicU64,
     owner_pid: AtomicU32,
     note_count: AtomicU32,
@@ -274,6 +275,7 @@ impl KqueueInstance {
         Arc::new(Self {
             notes: SyncedKnoteTable::new(),
             in_flight_oneshots: SyncedInFlightOneshots::new(),
+            bound_servicer_tid: AtomicU64::new(0),
             wl_state_va: AtomicU64::new(0),
             owner_pid: AtomicU32::new(0),
             note_count: AtomicU32::new(0),
@@ -327,6 +329,26 @@ impl KqueueInstance {
     #[inline]
     pub fn set_owner_pid(&self, pid: u32) {
         self.owner_pid.store(pid, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn bound_servicer_tid(&self) -> u64 {
+        self.bound_servicer_tid.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_bound_servicer_tid(&self, tid: u64) {
+        self.bound_servicer_tid.store(tid, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear_bound_servicer_tid(&self, expected_tid: u64) {
+        let _ = self.bound_servicer_tid.compare_exchange(
+            expected_tid,
+            0,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 
     /// Recomputes O(1) lock-free atomic summaries while holding `self.notes.lock()`.
@@ -452,9 +474,8 @@ impl KqueueInstance {
                     slot.0 = tid;
                     continue;
                 }
-                let item = (tid, ev.filter, ev.ident, ev.udata);
-                if !g.contains(&item) {
-                    g.push(item);
+                if !g.iter().any(|e| e.0 == tid && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata) {
+                    g.push((tid, ev.filter, ev.ident, ev.udata, false));
                 }
             }
         }
@@ -467,7 +488,7 @@ impl KqueueInstance {
         let mut g = self.in_flight_oneshots.lock();
         if let Some(pos) = g
             .iter()
-            .position(|&e| e == (owner_tid, filter, ident, udata))
+            .position(|e| e.0 == owner_tid && e.1 == filter && e.2 == ident && e.3 == udata)
         {
             g.swap_remove(pos);
         }
@@ -488,11 +509,74 @@ impl KqueueInstance {
             {
                 if let Some(pos) = g
                     .iter()
-                    .position(|&e| e == (owner_tid, ev.filter, ev.ident, ev.udata))
+                    .position(|e| e.0 == owner_tid && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata)
                 {
                     g.swap_remove(pos);
                 }
             }
+        }
+    }
+
+    pub fn claim_or_prune_in_flight_oneshots_for_tid(
+        &self,
+        tid: u64,
+        events: &mut Vec<KeventQosWire>,
+    ) {
+        const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+        if events.is_empty() {
+            return;
+        }
+        let has_oneshot_dispatch2 = events.iter().any(|ev| {
+            (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
+                && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
+        });
+        if !has_oneshot_dispatch2 {
+            return;
+        }
+        let mut g = self.in_flight_oneshots.lock();
+        events.retain(|ev| {
+            if (ev.flags & EV_DISPATCH2) == EV_DISPATCH2
+                && (ev.flags & (EV_ONESHOT | EV_DELETE)) != 0
+            {
+                if let Some(slot) = g.iter_mut().find(|e| {
+                    e.0 == 0 && e.1 == ev.filter && e.2 == ev.ident && e.3 == ev.udata
+                }) {
+                    slot.0 = tid;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn rollback_unarmed_workq_events(&self, owner_tid: u64, events: &[KeventQosWire]) {
+        if events.is_empty() {
+            return;
+        }
+        self.discard_in_flight_oneshots_for_tid(owner_tid, events);
+        for ev in events {
+            if (ev.flags & EV_DISPATCH) != 0 && (ev.flags & (EV_ONESHOT | EV_DELETE)) == 0 {
+                self.set_knote_enabled_for_udata(
+                    ev.filter,
+                    ev.ident,
+                    ev.udata,
+                    (ev.flags & EV_UDATA_SPECIFIC) != 0,
+                    true,
+                );
+            }
+        }
+    }
+
+    pub fn retire_uncontested_in_flight_oneshots_for_tid(&self, tid: u64) {
+        if !self.has_in_flight_oneshots() {
+            return;
+        }
+        let mut g = self.in_flight_oneshots.lock();
+        if !g.is_empty() {
+            g.retain(|e| e.0 != tid || e.4);
         }
     }
 
@@ -611,7 +695,7 @@ impl KqueueInstance {
         }
         self.lowat_vm.remove_fd(target_ident);
         if self.has_in_flight_oneshots() {
-            self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _)| {
+            self.in_flight_oneshots.lock().retain(|&(_, filter, ident, _, _)| {
                 !(ident == target_ident
                     && matches!(filter, EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_SOCK))
             });

@@ -9,6 +9,9 @@
 mod stackshot_consts_p64;
 pub use self::stackshot_consts_p64::*;
 
+#[path = "stackshot_kas_darwin25.rs"]
+pub mod stackshot_kas_darwin25;
+
 /// Darwin BSD syscall `#491 stack_snapshot_with_config(int stackshot_config_version, user_addr_t stackshot_config, size_t stackshot_config_size)`.
 pub const SYS_STACK_SNAPSHOT_WITH_CONFIG_NUM: u32 = 491;
 

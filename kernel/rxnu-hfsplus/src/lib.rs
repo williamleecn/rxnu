@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod attr_btree_spec;
 pub mod btree;
 mod cache;
 pub mod consts;

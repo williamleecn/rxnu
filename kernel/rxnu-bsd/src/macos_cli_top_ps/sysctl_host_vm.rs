@@ -193,15 +193,9 @@ pub fn encode_live_per_cpu_load_words() -> (u32, Vec<u32>, [u32; HOST_CPU_LOAD_I
     rxnu_mig_iokit::encode_live_per_cpu_load_words()
 }
 pub fn encode_mach_task_basic_info_bytes(task: &MachTaskContext) -> [u8; SIZEOF_MACH_TASK_BASIC_INFO] {
-    let (vmas, res_pages, dfaults, cfaults) = {
-        let vm = task.vm.lock();
-        (
-            (vm.vma_count() as u64).max(1),
-            (vm.resident_page_count() as u64).max(1),
-            vm.demand_faults_resolved,
-            vm.cow_faults_resolved,
-        )
-    };
+    let (dfaults, cfaults, _) = task.fault_counters_lockfree();
+    let vmas = (task.vma_count_lockfree() as u64).max(1);
+    let res_pages = (task.resident_page_count_lockfree() as u64).max(1);
     let res_bytes = res_pages * 4096;
     let virt_bytes = (vmas * 65_536).max(res_bytes);
     let total_usec = 5_000u64.saturating_add((dfaults + cfaults) * 25);
@@ -227,10 +221,9 @@ pub fn encode_mach_task_basic_info_words(task: &MachTaskContext) -> [u32; MACH_T
 }
 pub fn encode_task_vm_info_words(task: &MachTaskContext, req_cnt: usize) -> Vec<u32> {
     let out_cnt = req_cnt.min(TASK_VM_INFO_COUNT);
-    let (vmas, res_pages, file_faults) = {
-        let vm = task.vm.lock();
-        ((vm.vma_count() as u32).max(1), (vm.resident_page_count() as u64).max(1), vm.file_faults_resolved)
-    };
+    let (_, _, file_faults) = task.fault_counters_lockfree();
+    let vmas = (task.vma_count_lockfree() as u32).max(1);
+    let res_pages = (task.resident_page_count_lockfree() as u64).max(1);
     let res_bytes = res_pages * 4096;
     let virt_bytes = ((vmas as u64) * 65_536).max(res_bytes);
     let ext_bytes = (file_faults * 4096).min(res_bytes / 2);

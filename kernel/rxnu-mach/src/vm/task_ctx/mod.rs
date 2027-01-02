@@ -61,6 +61,145 @@ impl TaskIpcLock {
     }
 }
 
+/// Spinlock wrapper around `TaskVmSpace` maintaining `O(1)` Release-synced atomic mirrors
+/// on every guard `Drop`, preserving `IrqSpinLock` semantics (`rw_write_delta == 0`).
+pub struct TaskVmLock {
+    inner: IrqSpinLock<TaskVmSpace>,
+    uses_hw_pmap: AtomicBool,
+    cr3_phys: AtomicU64,
+    vma_count: AtomicUsize,
+    resident_pages: AtomicUsize,
+    demand_faults: AtomicU64,
+    cow_faults: AtomicU64,
+    file_faults: AtomicU64,
+}
+
+impl TaskVmLock {
+    #[inline]
+    pub fn new(vm: TaskVmSpace) -> Self {
+        let uses_hw_pmap = vm.uses_hardware_pmap();
+        let cr3_phys = vm.cr3_phys();
+        let vma_count = vm.vma_count();
+        let resident_pages = vm.resident_page_count();
+        let demand_faults = vm.demand_faults_resolved;
+        let cow_faults = vm.cow_faults_resolved;
+        let file_faults = vm.file_faults_resolved;
+        Self {
+            inner: IrqSpinLock::new(vm),
+            uses_hw_pmap: AtomicBool::new(uses_hw_pmap),
+            cr3_phys: AtomicU64::new(cr3_phys),
+            vma_count: AtomicUsize::new(vma_count),
+            resident_pages: AtomicUsize::new(resident_pages),
+            demand_faults: AtomicU64::new(demand_faults),
+            cow_faults: AtomicU64::new(cow_faults),
+            file_faults: AtomicU64::new(file_faults),
+        }
+    }
+
+    pub fn sync_mirrors_from(&self, vm: &TaskVmSpace) {
+        let hw = vm.uses_hardware_pmap();
+        if self.uses_hw_pmap.load(Ordering::Relaxed) != hw {
+            self.uses_hw_pmap.store(hw, Ordering::Release);
+        }
+        let cr3 = vm.cr3_phys();
+        if self.cr3_phys.load(Ordering::Relaxed) != cr3 {
+            self.cr3_phys.store(cr3, Ordering::Release);
+        }
+        let vmas = vm.vma_count();
+        if self.vma_count.load(Ordering::Relaxed) != vmas {
+            self.vma_count.store(vmas, Ordering::Release);
+        }
+        let res = vm.resident_page_count();
+        if self.resident_pages.load(Ordering::Relaxed) != res {
+            self.resident_pages.store(res, Ordering::Release);
+        }
+        let df = vm.demand_faults_resolved;
+        if self.demand_faults.load(Ordering::Relaxed) != df {
+            self.demand_faults.store(df, Ordering::Release);
+        }
+        let cf = vm.cow_faults_resolved;
+        if self.cow_faults.load(Ordering::Relaxed) != cf {
+            self.cow_faults.store(cf, Ordering::Release);
+        }
+        let ff = vm.file_faults_resolved;
+        if self.file_faults.load(Ordering::Relaxed) != ff {
+            self.file_faults.store(ff, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn lock(&self) -> TaskVmLockGuard<'_> {
+        TaskVmLockGuard {
+            owner: self,
+            guard: self.inner.lock(),
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<TaskVmLockGuard<'_>> {
+        self.inner.try_lock().map(|guard| TaskVmLockGuard { owner: self, guard })
+    }
+
+    #[inline]
+    pub fn uses_hardware_pmap_lockfree(&self) -> bool {
+        self.uses_hw_pmap.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn cr3_phys_lockfree(&self) -> u64 {
+        self.cr3_phys.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn vma_count_lockfree(&self) -> usize {
+        self.vma_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn resident_page_count_lockfree(&self) -> usize {
+        self.resident_pages.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn fault_counters_lockfree(&self) -> (u64, u64, u64) {
+        (
+            self.demand_faults.load(Ordering::Acquire),
+            self.cow_faults.load(Ordering::Acquire),
+            self.file_faults.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Guard returned by [`TaskVmLock::lock`] and [`TaskVmLock::try_lock`].
+/// Synchronizes all `O(1)` atomic mirrors before releasing the underlying `IrqSpinLock`.
+pub struct TaskVmLockGuard<'a> {
+    owner: &'a TaskVmLock,
+    guard: rxnu_hal::sync::IrqSpinGuard<'a, TaskVmSpace>,
+}
+
+impl core::ops::Deref for TaskVmLockGuard<'_> {
+    type Target = TaskVmSpace;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for TaskVmLockGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for TaskVmLockGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.owner.sync_mirrors_from(&self.guard);
+    }
+}
+
 /// Bundled user/kernel `MachTask` context combining `IpcSpace` + `TaskVmSpace` + credentials.
 pub struct MachTaskContext {
     pub pid: u32,
@@ -69,7 +208,7 @@ pub struct MachTaskContext {
     pub audit_token: crate::AuditToken,
     audit_live: IrqRwLock<crate::AuditToken>,
     pub ipc: TaskIpcLock,
-    pub vm: IrqSpinLock<TaskVmSpace>,
+    pub vm: TaskVmLock,
     is_isolated_cr3_cached: bool,
     mig_registered: AtomicBool,
     mig_registered_server_id: AtomicUsize,
@@ -102,7 +241,7 @@ impl MachTaskContext {
             audit_token: tok,
             audit_live: IrqRwLock::new(tok),
             ipc: TaskIpcLock::new(crate::IpcSpace::new(pid)),
-            vm: IrqSpinLock::new(vm),
+            vm: TaskVmLock::new(vm),
             is_isolated_cr3_cached: is_iso,
             mig_registered: AtomicBool::new(false),
             mig_registered_server_id: AtomicUsize::new(0),
@@ -161,7 +300,7 @@ impl MachTaskContext {
             audit_token: child_tok,
             audit_live: IrqRwLock::new(child_tok),
             ipc: TaskIpcLock::new(crate::IpcSpace::new(child_pid)),
-            vm: IrqSpinLock::new(child_vm),
+            vm: TaskVmLock::new(child_vm),
             is_isolated_cr3_cached: is_iso,
             mig_registered: AtomicBool::new(false),
             mig_registered_server_id: AtomicUsize::new(0),
@@ -181,6 +320,31 @@ impl MachTaskContext {
             registered_ports_count: AtomicUsize::new(reg_cnt),
             registered_ports: IrqRwLock::new(registered),
         }))
+    }
+
+    #[inline]
+    pub fn uses_hardware_pmap_lockfree(&self) -> bool {
+        self.vm.uses_hardware_pmap_lockfree()
+    }
+
+    #[inline]
+    pub fn cr3_phys_lockfree(&self) -> u64 {
+        self.vm.cr3_phys_lockfree()
+    }
+
+    #[inline]
+    pub fn vma_count_lockfree(&self) -> usize {
+        self.vm.vma_count_lockfree()
+    }
+
+    #[inline]
+    pub fn resident_page_count_lockfree(&self) -> usize {
+        self.vm.resident_page_count_lockfree()
+    }
+
+    #[inline]
+    pub fn fault_counters_lockfree(&self) -> (u64, u64, u64) {
+        self.vm.fault_counters_lockfree()
     }
 
     #[inline]

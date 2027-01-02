@@ -22,6 +22,7 @@ pub enum Errno {
     Efault = 14,
     Ebusy = 16,
     Eexist = 17,
+    Exdev = 18,
     Enodev = 19,
     Enotdir = 20,
     Eisdir = 21,

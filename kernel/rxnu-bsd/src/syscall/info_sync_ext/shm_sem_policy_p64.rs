@@ -75,7 +75,7 @@ impl XnuSyscallRouter {
                     .map_err(Errno::from_kern_return)?;
                 let oflags = frame.arg1_rsi as i32;
                 let mode = (frame.arg2_rdx as u16) & 0o777;
-                let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+                let use_hw = proc.task.uses_hardware_pmap_lockfree();
                 let shm = proc.vfs.shm_open(&raw_name, oflags, mode, use_hw)?;
                 let fd = proc.fds.lock().alloc_posix_shm_fd(shm, oflags)?;
                 Ok(fd as i64)

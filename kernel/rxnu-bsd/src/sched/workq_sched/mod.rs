@@ -172,6 +172,17 @@ pub struct PlainWorkqRequest {
 }
 
 impl SchedulerInner {
+    pub(crate) fn remove_workq_pool_binding(&mut self, proc: &BsdProcess, tid: u64) {
+        if let Some(b) = self.workq_pool.remove(&tid) {
+            if let WorkqOwner::Workloop(kqid) = b.owner {
+                if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                    kq.clear_bound_servicer_tid(tid);
+                    kq.clear_in_flight_oneshots_for_tid(tid);
+                }
+            }
+        }
+    }
+
     pub fn cleanup_workq_for_pid(&mut self, pid: u32) {
         self.workq_pool.retain(|_, b| b.pid != pid);
         self.workq_pending_plain.remove(&pid);
@@ -515,6 +526,7 @@ impl SchedulerInner {
             .nonmain_sigmask_epoch
             .load(core::sync::atomic::Ordering::Acquire);
         let need_sigmask_reset = !initialized || cur_sig_epoch != slot.sigmask_epoch;
+        let prev_owner = slot.owner;
         slot.initialized = true;
         slot.sigmask_epoch = cur_sig_epoch;
         slot.owner = owner;
@@ -530,6 +542,18 @@ impl SchedulerInner {
         self.tasks[task_idx].state = SchedProcState::Ready;
         self.smp_balancer.note_ready_idx(task_idx);
         let proc_ref = &self.tasks[task_idx].proc;
+        if let WorkqOwner::Workloop(old_id) = prev_owner {
+            if owner != WorkqOwner::Workloop(old_id) {
+                if let Some(kq) = proc_ref.workloop_kqueues.lock().get(&old_id).cloned() {
+                    kq.clear_bound_servicer_tid(tid);
+                }
+            }
+        }
+        if let WorkqOwner::Workloop(new_id) = owner {
+            if let Some(kq) = proc_ref.workloop_kqueues.lock().get(&new_id).cloned() {
+                kq.set_bound_servicer_tid(tid);
+            }
+        }
         if owner == WorkqOwner::PlainWorker {
             let cg = super::ap_preempt::task_compact_gen();
             let mut fq = proc_ref.workq_fast.lock();

@@ -38,6 +38,9 @@ impl XnuSyscallRouter {
             (da_ptr, da_val, fl)
         };
         let error_events_only = (kevent_flags & crate::kqueue::KEVENT_FLAG_ERROR_EVENTS) != 0;
+        let requesting_events = !error_events_only && raw_nevents > 0;
+        let workq_live = proc.psynch.is_workq_opened() && proc.wqthread_rip_fast() != 0;
+        let cur_tid = self.current_active_tid();
         let nevents = if ev_ptr == 0 || raw_nevents == 0 {
             0
         } else {
@@ -48,19 +51,38 @@ impl XnuSyscallRouter {
             let must_ex = (kevent_flags & crate::kqueue::KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST) != 0;
             let must_not = (kevent_flags & crate::kqueue::KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST) != 0;
             let wl_id = frame.arg0_rdi;
-            let resolved = proc.workloop_kqueues.resolve_or_create_kevent_id(
-                wl_id,
-                must_ex,
-                must_not,
-                |created| {
-                    proc.vfs.register_kqueue_watcher_for_pid(proc.pid, created);
-                },
-            )?;
-            proc.vfs.bind_proc_workloop_kqueue(proc.pid, wl_id, &resolved);
-            resolved
+            if workq_live && requesting_events {
+                let bound_kq = proc
+                    .workloop_kqueues
+                    .lock()
+                    .get(&wl_id)
+                    .filter(|kq| cur_tid.is_some_and(|t| t != 0 && kq.bound_servicer_tid() == t))
+                    .cloned();
+                let Some(bound_kq) = bound_kq else {
+                    return Err(Errno::Exdev);
+                };
+                if must_not {
+                    return Err(Errno::Eexist);
+                }
+                bound_kq
+            } else {
+                let resolved = proc.workloop_kqueues.resolve_or_create_kevent_id(
+                    wl_id,
+                    must_ex,
+                    must_not,
+                    |created| {
+                        proc.vfs.register_kqueue_watcher_for_pid(proc.pid, created);
+                    },
+                )?;
+                proc.vfs.bind_proc_workloop_kqueue(proc.pid, wl_id, &resolved);
+                resolved
+            }
         } else {
             let kq_fd = frame.arg0_rdi as i32;
             if kq_fd == -1 || (kevent_flags & crate::kqueue::KEVENT_FLAG_WORKQ) != 0 {
+                if workq_live && requesting_events {
+                    return Err(Errno::Einval);
+                }
                 let wk = Arc::clone(&proc.workq_kqueue.read());
                 proc.vfs.bind_proc_egid_and_workq(proc.pid, &proc.egid, &wk);
                 wk
@@ -96,12 +118,6 @@ impl XnuSyscallRouter {
             return Ok(rc);
         }
 
-        let cur_tid = self.current_active_tid();
-        if nevents > 0 && !error_events_only {
-            if let Some(tid) = cur_tid {
-                kq.clear_in_flight_oneshots_for_tid(tid);
-            }
-        }
         let wl_addrs = kq.collect_workloop_addrs(&changes);
         let wl_vals: Vec<(u64, u64)> = if wl_addrs.is_empty() {
             Vec::new()
@@ -178,12 +194,21 @@ impl XnuSyscallRouter {
                 if rcv_va != 0 {
                     let popped_res = {
                         let mut ipc_guard = proc.task.ipc.lock();
-                        kq.try_recv_machport_kmsg_if_knote_live(
-                            &mut ipc_guard,
-                            ev.ident,
-                            ev.udata,
-                            ev.flags,
-                        )
+                        if cur_tid.is_some() {
+                            kq.try_recv_machport_kmsg_if_knote_or_in_flight_live(
+                                &mut ipc_guard,
+                                ev.ident,
+                                ev.udata,
+                                ev.flags,
+                            )
+                        } else {
+                            kq.try_recv_machport_kmsg_if_knote_live(
+                                &mut ipc_guard,
+                                ev.ident,
+                                ev.udata,
+                                ev.flags,
+                            )
+                        }
                     };
                     match popped_res {
                         Ok(Some((qmsg, member_port, member_ctx))) => {

@@ -396,7 +396,7 @@ impl RlimitLedgerSubsystem {
         if as_cur == RLIM_INFINITY {
             return Ok(());
         }
-        let cur_bytes = (task.vm.lock().resident_page_count() as u64)
+        let cur_bytes = (task.resident_page_count_lockfree() as u64)
             .saturating_mul(PAGE_SIZE as u64);
         if cur_bytes.saturating_add(requested_len as u64) > as_cur {
             self.record_denial();

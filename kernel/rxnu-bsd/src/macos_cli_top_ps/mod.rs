@@ -134,13 +134,13 @@ pub fn snapshot_live_proc_row(
 
     let (vma_regions, resident_pages, dfaults, cfaults, ffaults, is_suspended) =
         if let Some(task_arc) = meta.task.upgrade() {
-            let vm = task_arc.vm.lock();
+            let (df, cf, ff) = task_arc.fault_counters_lockfree();
             (
-                (vm.vma_count() as u32).max(1),
-                (vm.resident_page_count() as u32).max(1),
-                vm.demand_faults_resolved as u32,
-                vm.cow_faults_resolved as u32,
-                vm.file_faults_resolved as u32,
+                (task_arc.vma_count_lockfree() as u32).max(1),
+                (task_arc.resident_page_count_lockfree() as u32).max(1),
+                df as u32,
+                cf as u32,
+                ff as u32,
                 task_arc.is_suspended(),
             )
         } else {

@@ -513,7 +513,7 @@ impl BsdProcess {
         let init_fds = Arc::new(ProcRwField::new(fdt));
         let init_cwd = Arc::new(ProcRwField::new(String::from("/")));
         vfs.set_registered_fds_and_cwd(pid, &init_fds, &init_cwd);
-        let init_cr3 = task.vm.lock().cr3_phys();
+        let init_cr3 = task.cr3_phys_lockfree();
         let init_wkq = KqueueInstance::new();
         vfs.register_kqueue_watcher_for_pid(pid, &init_wkq);
         vfs.bind_proc_egid_and_workq(pid, &egid, &init_wkq);

@@ -31,7 +31,7 @@ impl ConnectxSubsystem {
         let iov_va = frame.arg4_r8;
         let iovcnt = frame.arg5_r9 as usize;
 
-        let is_native = proc.task.vm.lock().uses_hardware_pmap();
+        let is_native = proc.task.uses_hardware_pmap_lockfree();
         let (len_out_va, connid_out_va) = if frame.user_rsp != 0 {
             if frame.user_rsp < CONNECTX_MIN_USER_STACK_VA {
                 if is_native { return Err(Errno::Efault); }

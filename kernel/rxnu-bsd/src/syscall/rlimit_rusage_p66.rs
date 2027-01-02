@@ -228,13 +228,10 @@ pub fn encode_darwin_rusage64(proc: &BsdProcess, who: i32) -> BsdResult<[u8; DAR
     }
     let mut ru = [0u8; DARWIN_RUSAGE64_SIZE];
     if who == RUSAGE_SELF {
-        let (resident_b, minflt, majflt) = {
-            let vm = proc.task.vm.lock();
-            let res_pages = (vm.resident_page_count().max(4) as u64).saturating_mul(PAGE_SIZE as u64);
-            let min_f = vm.demand_faults_resolved.saturating_add(vm.cow_faults_resolved).max(1);
-            let maj_f = vm.file_faults_resolved;
-            (res_pages, min_f, maj_f)
-        };
+        let (df, cf, majflt) = proc.task.fault_counters_lockfree();
+        let resident_b = (proc.task.resident_page_count_lockfree().max(4) as u64)
+            .saturating_mul(PAGE_SIZE as u64);
+        let minflt = df.saturating_add(cf).max(1);
         let (user_ns, sys_ns, nvcsw, nivcsw) = match crate::sched::proc_rusage::get_proc_cpu_accounting(proc.pid) {
             Some((u, s, v, iv)) if u > 0 || s > 0 => (u.max(1_000), s.max(1_000), v.max(1), iv),
             Some((_, _, v, iv)) => {

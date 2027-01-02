@@ -363,3 +363,4 @@ pub mod work_interval;
 pub mod work_interval_consts;
 pub mod ioctl_select_freeze_darwin25;
 pub mod vsock_utfconv_malloc_darwin25;
+pub mod vfs_ubc_namei_conf_darwin25;

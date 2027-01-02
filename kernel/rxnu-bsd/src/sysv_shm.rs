@@ -255,7 +255,7 @@ impl SysvShmSubsystem {
         self.shmget_ops.fetch_add(1, Ordering::Relaxed);
         let euid = proc.euid.load(Ordering::Acquire);
         let egid = proc.egid.load(Ordering::Acquire);
-        let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+        let use_hw = proc.task.uses_hardware_pmap_lockfree();
         let req_mode = (shmflg as u16) & 0o777;
 
         let mut g = self.inner.write();
@@ -389,7 +389,7 @@ impl SysvShmSubsystem {
         proc.vfs
             .rlimit_ledger
             .check_as_limit(proc.pid, &proc.task, aligned_len)?;
-        let use_hw = proc.task.vm.lock().uses_hardware_pmap();
+        let use_hw = proc.task.uses_hardware_pmap_lockfree();
         let (phys, keep_hw, sim_rw) = backing.prepare_shared_mapping(aligned_len, use_hw)?;
         let mapped_va = proc
             .task

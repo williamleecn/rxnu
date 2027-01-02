@@ -190,16 +190,16 @@ impl IokitMigServer {
         let flavor = r.read_u32()?;
         let cnt = (r.read_u32()? as usize).min(95);
         let mut words = alloc::vec![0u32; cnt];
-        let (vmas, res_pages, fallback_pages, dfaults, cfaults, ffaults) = {
-            let vm = task.vm.lock();
-            (
-                vm.vma_count() as u64,
-                vm.resident_page_count() as u64,
-                vm.mapped_footprint_fallback_pages(),
-                vm.demand_faults_resolved as u32,
-                vm.cow_faults_resolved as u32,
-                vm.file_faults_resolved as u32,
-            )
+        let vmas = task.vma_count_lockfree() as u64;
+        let res_pages = task.resident_page_count_lockfree() as u64;
+        let (df, cf, ff) = task.fault_counters_lockfree();
+        let (dfaults, cfaults, ffaults) = (df as u32, cf as u32, ff as u32);
+        let fallback_pages = if res_pages >= 4 {
+            0
+        } else if vmas == 0 {
+            16
+        } else {
+            task.vm.lock().mapped_footprint_fallback_pages()
         };
         let eff_res_pages = if res_pages >= 4 {
             res_pages

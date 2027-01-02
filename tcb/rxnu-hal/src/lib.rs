@@ -19,6 +19,7 @@ pub mod sparse_mm;
 pub mod sync;
 pub mod sync_consts;
 pub mod time;
+pub mod x86_seg_fpu_msr_darwin25;
 
 pub use rxnu_boot_proto as boot_proto;
 
