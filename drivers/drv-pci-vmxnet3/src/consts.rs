@@ -379,3 +379,7 @@ impl Vmxnet3Telemetry {
         }
     }
 }
+
+#[path = "consts_spec_w28.rs"]
+mod consts_spec_w28;
+pub use self::consts_spec_w28::*;

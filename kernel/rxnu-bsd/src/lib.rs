@@ -361,3 +361,4 @@ pub mod macos_cli_top_ps_consts;
 pub mod rootfs_overlay;
 pub mod work_interval;
 pub mod work_interval_consts;
+pub mod ioctl_select_freeze_darwin25;

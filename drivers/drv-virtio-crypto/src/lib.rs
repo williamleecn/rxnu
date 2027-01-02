@@ -12,6 +12,8 @@ extern crate alloc;
 pub mod consts;
 mod hw;
 pub use consts::*;
+pub mod consts_v12;
+pub use consts_v12::*;
 
 use crate::hw::{
     kfail, read_crypto_device_cfg, SplitVirtqueueDma, TrackedCipherSession, VirtioCryptoHwState,

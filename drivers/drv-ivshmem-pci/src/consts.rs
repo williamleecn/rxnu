@@ -205,3 +205,37 @@ impl IvshmemDmaScratchRecord {
         })
     }
 }
+
+// === WAVE 28 TRACK 3 (PHASE 170) SPEC PARITY ===
+/// QEMU `ivshmem` specification Revision 1 identifier.
+pub const IVSHMEM_PCI_REVISION_ID: u8 = 0x01;
+
+/// PCI BAR index (`BAR1`) exposing the MSI-X table and Pending Bit Array (PBA).
+pub const IVSHMEM_BAR1_INDEX: usize = 1;
+
+/// BAR1 offset `0x0000`: MSI-X table start offset.
+pub const IVSHMEM_MSIX_TABLE_OFFSET: usize = 0x0000;
+
+/// Byte size of a single PCIe MSI-X table entry (`16` bytes).
+pub const IVSHMEM_MSIX_TABLE_ENTRY_BYTES: usize = 16;
+
+/// BAR1 offset `0x0800`: MSI-X Pending Bit Array (PBA) default offset.
+pub const IVSHMEM_MSIX_PBA_OFFSET: usize = 0x0800;
+
+/// Minimum BAR1 MSI-X aperture length (`4096` bytes / 1 page).
+pub const IVSHMEM_BAR1_MIN_BYTES: usize = 4096;
+
+/// BAR2 shared memory region starting offset (`0x0000`).
+pub const IVSHMEM_BAR2_SHM_OFFSET: usize = 0x0000;
+
+/// Encodes `(peer_id, vector)` into the 32-bit `IVSHMEM_REG_DOORBELL` (`0x0C`) word.
+#[inline]
+pub const fn encode_ivshmem_doorbell(peer_id: u16, vector: u16) -> u32 {
+    encode_doorbell_reg(peer_id, vector)
+}
+
+/// Decodes a 32-bit `IVSHMEM_REG_DOORBELL` (`0x0C`) word into `(peer_id, vector)`.
+#[inline]
+pub const fn decode_ivshmem_doorbell(val: u32) -> (u16, u16) {
+    decode_doorbell_reg(val)
+}

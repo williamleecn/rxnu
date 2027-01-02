@@ -176,10 +176,11 @@ impl XnuSyscallRouter {
                             } {
                                 pump_hw_network_io();
                                 let _ = proc.vfs.poll_console_serial_rx();
-                                if proc
-                                    .signals
-                                    .lock()
-                                    .has_deliverable_for_thread(proc.pid, active_tid)
+                                if proc.may_have_deliverable_signal_lockfree()
+                                    && proc
+                                        .signals
+                                        .lock()
+                                        .has_deliverable_for_thread(proc.pid, active_tid)
                                 {
                                     return Err(Errno::Eintr);
                                 }

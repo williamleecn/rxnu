@@ -306,3 +306,142 @@ impl DlilBridgeFwdWire {
         })
     }
 }
+
+// --- Wave 28 Track 7 (Phase 174): Apple XNU xnu-12377.121.6 if_bridgevar.h / bridgestp.h / if_vlan_var.h ---
+
+// `SIOCSDRVSPEC` bridge control commands (`xnu/bsd/net/if_bridgevar.h`, lines 118-157).
+pub const BRDGADD: u64 = 0;
+pub const BRDGDEL: u64 = 1;
+pub const BRDGGIFFLGS: u64 = 2;
+pub const BRDGSIFFLGS: u64 = 3;
+pub const BRDGSCACHE: u64 = 4;
+pub const BRDGGCACHE: u64 = 5;
+pub const BRDGGIFS: u64 = 6;
+pub const BRDGRTS: u64 = 7;
+pub const BRDGSADDR: u64 = 8;
+pub const BRDGSTO: u64 = 9;
+pub const BRDGGTO: u64 = 10;
+pub const BRDGDADDR: u64 = 11;
+pub const BRDGFLUSH: u64 = 12;
+pub const BRDGGPRI: u64 = 13;
+pub const BRDGSPRI: u64 = 14;
+pub const BRDGGHT: u64 = 15;
+pub const BRDGSHT: u64 = 16;
+pub const BRDGGFD: u64 = 17;
+pub const BRDGSFD: u64 = 18;
+pub const BRDGGMA: u64 = 19;
+pub const BRDGSMA: u64 = 20;
+pub const BRDGSIFPRIO: u64 = 21;
+pub const BRDGSIFCOST: u64 = 22;
+pub const BRDGGFILT: u64 = 23;
+pub const BRDGSFILT: u64 = 24;
+pub const BRDGPURGE: u64 = 25;
+pub const BRDGADDS: u64 = 26;
+pub const BRDGDELS: u64 = 27;
+pub const BRDGPARAM: u64 = 28;
+pub const BRDGGRTE: u64 = 29;
+pub const BRDGGIFSSTP: u64 = 30;
+pub const BRDGSPROTO: u64 = 31;
+pub const BRDGSTXHC: u64 = 32;
+pub const BRDGSIFAMAX: u64 = 33;
+pub const BRDGGHOSTFILTER: u64 = 34;
+pub const BRDGSHOSTFILTER: u64 = 35;
+pub const BRDGGMACNATLIST: u64 = 36;
+pub const BRDGGIFSTATS: u64 = 37;
+pub const BRDGGDHCPXIDLIST: u64 = 38;
+
+// Bridge member interface flags (`BRDGGIFFLGS`/`BRDGSIFFLGS`, `if_bridgevar.h`).
+pub const IFBIF_LEARNING: u32 = 0x0001;
+pub const IFBIF_DISCOVER: u32 = 0x0002;
+pub const IFBIF_STP: u32 = 0x0004;
+pub const IFBIF_SPAN: u32 = 0x0008;
+pub const IFBIF_STICKY: u32 = 0x0010;
+pub const IFBIF_BSTP_EDGE: u32 = 0x0020;
+pub const IFBIF_BSTP_AUTOEDGE: u32 = 0x0040;
+pub const IFBIF_BSTP_PTP: u32 = 0x0080;
+pub const IFBIF_BSTP_AUTOPTP: u32 = 0x0100;
+pub const IFBIF_BSTP_ADMEDGE: u32 = 0x0200;
+pub const IFBIF_BSTP_ADMCOST: u32 = 0x0400;
+pub const IFBIF_PRIVATE: u32 = 0x0800;
+pub const IFBIF_MAC_NAT: u32 = 0x8000;
+pub const IFBIF_CHECKSUM_OFFLOAD: u32 = 0x10000;
+pub const IFBIF_USES_VIRTIO: u32 = 0x20000;
+pub const IFBIFMASK: u32 = !(IFBIF_BSTP_EDGE
+    | IFBIF_BSTP_AUTOEDGE
+    | IFBIF_BSTP_PTP
+    | IFBIF_BSTP_AUTOPTP
+    | IFBIF_BSTP_ADMEDGE
+    | IFBIF_BSTP_ADMCOST);
+
+// Bridge flush flags (`BRDGFLUSH`).
+pub const IFBF_FLUSHDYN: u32 = 0x00;
+pub const IFBF_FLUSHALL: u32 = 0x01;
+
+// Bridge filter flags (`BRDGSFILT`).
+pub const IFBF_FILT_USEIPF: u32 = 0x0000_0001;
+pub const IFBF_FILT_MEMBER: u32 = 0x0000_0002;
+pub const IFBF_FILT_ONLYIP: u32 = 0x0000_0004;
+pub const IFBF_FILT_MASK: u32 = 0x0000_0007;
+
+// Bridge address table entry flags (`if_bridgevar.h`).
+pub const IFBAF_TYPEMASK: u8 = 0x03;
+pub const IFBAF_DYNAMIC: u8 = 0x00;
+pub const IFBAF_STATIC: u8 = 0x01;
+pub const IFBAF_STICKY: u8 = 0x02;
+
+// Bridge member host filter flags (`if_bridgevar.h`).
+pub const IFBRHF_ENABLED: u32 = 0x01;
+pub const IFBRHF_HWSRC: u32 = 0x02;
+pub const IFBRHF_IPSRC: u32 = 0x04;
+
+// RSTP / STP port states & roles (`xnu/bsd/net/bridgestp.h`).
+pub const BSTP_IFSTATE_DISABLED: u8 = 0;
+pub const BSTP_IFSTATE_LISTENING: u8 = 1;
+pub const BSTP_IFSTATE_LEARNING: u8 = 2;
+pub const BSTP_IFSTATE_FORWARDING: u8 = 3;
+pub const BSTP_IFSTATE_BLOCKING: u8 = 4;
+pub const BSTP_IFSTATE_DISCARDING: u8 = 5;
+
+pub const BSTP_ROLE_DISABLED: u8 = 0;
+pub const BSTP_ROLE_ROOT: u8 = 1;
+pub const BSTP_ROLE_DESIGNATED: u8 = 2;
+pub const BSTP_ROLE_ALTERNATE: u8 = 3;
+pub const BSTP_ROLE_BACKUP: u8 = 4;
+
+// IEEE 802.1Q VLAN definitions (`xnu/bsd/net/if_vlan_var.h`).
+pub const ETHER_VLAN_ENCAP_LEN: usize = 4;
+pub const EVL_VLID_MASK: u16 = 0x0FFF;
+pub const EVL_CFI_MASK: u16 = 0x1000;
+pub const EVL_PRI_MASK: u16 = 0xE000;
+pub const VLANCTL_PROTO: i32 = 1;
+pub const VLANCTL_MAX: i32 = 2;
+
+/// Extracts the 12-bit VLAN ID (`EVL_VLANOFTAG`).
+#[inline]
+pub const fn evl_vlanoftag(tag: u16) -> u16 {
+    tag & EVL_VLID_MASK
+}
+
+/// Extracts the 3-bit IEEE 802.1p Priority Code Point (`EVL_PRIOFTAG`).
+#[inline]
+pub const fn evl_prioftag(tag: u16) -> u8 {
+    ((tag >> 13) & 7) as u8
+}
+
+/// Extracts the 1-bit Drop Eligible / Canonical Format Indicator from an 802.1Q TCI.
+#[inline]
+pub const fn evl_cfioftag(tag: u16) -> bool {
+    (tag & EVL_CFI_MASK) != 0
+}
+
+/// Encodes `(pcp, dei, vid)` into a 16-bit IEEE 802.1Q Tag Control Information (`TCI`) word.
+#[inline]
+pub const fn encode_8021q_tci(pcp: u8, dei: bool, vid: u16) -> u16 {
+    (((pcp & 7) as u16) << 13) | (if dei { EVL_CFI_MASK } else { 0 }) | (vid & EVL_VLID_MASK)
+}
+
+/// Decodes a 16-bit IEEE 802.1Q Tag Control Information (`TCI`) word into `(pcp, dei, vid)`.
+#[inline]
+pub const fn decode_8021q_tci(tci: u16) -> (u8, bool, u16) {
+    (evl_prioftag(tci), evl_cfioftag(tci), evl_vlanoftag(tci))
+}

@@ -248,3 +248,7 @@ pub(crate) fn le_u64(r: &[u8], o: usize) -> u64 {
         r[o + 7],
     ])
 }
+
+#[path = "consts_spec_w28.rs"]
+mod consts_spec_w28;
+pub use self::consts_spec_w28::*;

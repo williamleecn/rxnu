@@ -9,6 +9,8 @@ extern crate alloc;
 
 pub mod consts;
 pub use consts::*;
+pub mod consts_v12;
+pub use consts_v12::*;
 
 use alloc::sync::Arc;
 use bus_pcie::{

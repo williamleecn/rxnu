@@ -590,3 +590,7 @@ pub use self::consts_sync_clock::*;
 #[path = "consts_time_debug.rs"]
 mod consts_time_debug;
 pub use self::consts_time_debug::*;
+
+#[path = "consts_kern_sched_vm.rs"]
+mod consts_kern_sched_vm;
+pub use self::consts_kern_sched_vm::*;

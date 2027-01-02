@@ -259,3 +259,7 @@ pub const IOREG_PVSCSI_CLASS: &str = "AppleVMwarePVSCSI";
 pub const IOREG_PVSCSI_DRIVER_NAME: &str = "drv-pci-pvscsi";
 pub const IOREG_PVSCSI_BUNDLE_ID: &str = "com.rxnu.driver.AppleVMwarePVSCSI";
 pub const IOREG_PVSCSI_TRANSPORT: &str = "PCIe-Bus1-MMIO-PPN-MultiRing-PVSCSI";
+
+#[path = "consts_spec_w28.rs"]
+mod consts_spec_w28;
+pub use self::consts_spec_w28::*;

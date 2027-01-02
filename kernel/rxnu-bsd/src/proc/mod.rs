@@ -429,6 +429,7 @@ pub struct BsdProcess {
     pub nonmain_sigmask_epoch: AtomicU64,
     pub user_stack_top: AtomicU64,
     pub signals: Arc<IrqSpinLock<SignalTable>>,
+    pub sig_pending_mirror: Arc<AtomicU32>,
     pub(crate) next_tid: AtomicU64,
     pub host_self_port: PortName,
     pub task_self_port: PortName,
@@ -487,7 +488,9 @@ impl BsdProcess {
         let comm = Arc::new(ProcRwField::new(format!("proc-{}", pid)));
         let exec_path = Arc::new(ProcRwField::new(String::new()));
         let cmdline_args = Arc::new(ProcRwField::new(Vec::new()));
-        let signals = Arc::new(IrqSpinLock::new(SignalTable::new()));
+        let sig_tbl = SignalTable::new();
+        let sig_pending_mirror = sig_tbl.pending_mirror();
+        let signals = Arc::new(IrqSpinLock::new(sig_tbl));
         vfs.register_process_meta(
             pid,
             ppid,
@@ -545,6 +548,7 @@ impl BsdProcess {
             nonmain_sigmask_epoch: AtomicU64::new(0),
             user_stack_top: AtomicU64::new(USER_STACK_TOP_X86_64),
             signals,
+            sig_pending_mirror,
             next_tid: AtomicU64::new(((pid as u64) << 16) | 2),
             host_self_port,
             task_self_port,
@@ -582,6 +586,22 @@ impl BsdProcess {
     #[inline]
     pub fn invalidate_wq_clean_cache(&self) {
         self.wq_clean_pid_gen.store(0, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn pending_sigmask_lockfree(&self) -> u32 {
+        self.sig_pending_mirror.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn has_any_pending_signal_lockfree(&self) -> bool {
+        self.pending_sigmask_lockfree() != 0
+    }
+
+    #[inline]
+    pub fn may_have_deliverable_signal_lockfree(&self) -> bool {
+        self.pending_sigmask_lockfree() != 0
+            || crate::macos_cli_go_py::has_any_thread_pending_signal_globally()
     }
 
     #[inline]

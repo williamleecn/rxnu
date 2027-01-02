@@ -207,7 +207,8 @@ pub enum SignalDisposition {
     TerminateDefault { sig: u32 },
 }
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 static GLOBAL_PENDING_SIGNAL_TABLES: AtomicUsize = AtomicUsize::new(0);
 
@@ -223,6 +224,7 @@ pub struct SignalTable {
     pub blocked_mask: u32,
     thread_blocked_masks: BTreeMap<u64, u32>,
     counted_pending: bool,
+    pending_mirror: Arc<AtomicU32>,
 }
 
 impl Drop for SignalTable {
@@ -246,6 +248,7 @@ impl Clone for SignalTable {
             blocked_mask: self.blocked_mask,
             thread_blocked_masks: self.thread_blocked_masks.clone(),
             counted_pending: counted,
+            pending_mirror: Arc::new(AtomicU32::new(self.pending_mask)),
         }
     }
 }
@@ -257,7 +260,7 @@ impl Default for SignalTable {
 }
 
 impl SignalTable {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             actions: [SigActionEntry {
                 handler_rip: SIG_DFL,
@@ -269,6 +272,7 @@ impl SignalTable {
             blocked_mask: 0,
             thread_blocked_masks: BTreeMap::new(),
             counted_pending: false,
+            pending_mirror: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -287,7 +291,18 @@ impl SignalTable {
     #[inline]
     pub(crate) fn set_pending_mask_tracked(&mut self, new_mask: u32) {
         self.pending_mask = new_mask;
+        self.pending_mirror.store(new_mask, Ordering::Release);
         self.sync_pending_global_counter();
+    }
+
+    #[inline]
+    pub fn pending_mirror(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.pending_mirror)
+    }
+
+    #[inline]
+    pub fn pending_mask_lockfree(&self) -> u32 {
+        self.pending_mirror.load(Ordering::Acquire)
     }
 
     pub fn get_action(&self, sig: u32) -> BsdResult<SigActionEntry> {

@@ -185,7 +185,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                                 wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, raw_num, t.ctx.rdi)
                             } else if wait_sig::is_mach_rcv_restart_num(raw_num) {
                                 wait_sig::mach_rcv_port_ready(&t.proc, t.ctx.r8 as u32)
-                                    || t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
+                                    || (t.proc.may_have_deliverable_signal_lockfree() && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid))
                             } else {
                                 true
                             };
@@ -247,7 +247,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                         (active, mk_dl)
                     };
                     let has_fatal = active_rcv
-                        && crate::signal::has_any_pending_signal_globally()
+                        && proc.may_have_deliverable_signal_lockfree()
                         && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid);
                     if active_rcv && !has_fatal {
                         let now = monotonic_ns();
@@ -338,7 +338,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                     if let Some(ref pids) = target_pids {
                         if t.proc.pid == 0 || !pids.contains(&t.proc.pid) { continue; }
                     }
-                    if is_fd_write && !peer_sig_seen && t.proc.pid != proc.pid && t.proc.signals.lock().has_any_pending_raw() {
+                    if is_fd_write && !peer_sig_seen && t.proc.pid != proc.pid && t.proc.has_any_pending_signal_lockfree() {
                         peer_sig_seen = true;
                     }
                     if !matches!(t.state, SchedProcState::SleepingUntilNs(_)) || t.sleep_is_post_syscall { continue; }
@@ -389,7 +389,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                             woke_any = true;
                         }
                     } else if (is_stream_io && !is_mach_rcv)
-                        || (is_stream_or_sig && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid))
+                        || (is_stream_or_sig && t.proc.may_have_deliverable_signal_lockfree() && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid))
                     {
                         if t.io_wait_deadline_ns.is_some() {
                             t.state = SchedProcState::Ready;

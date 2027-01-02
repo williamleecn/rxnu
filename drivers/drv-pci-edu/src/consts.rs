@@ -199,3 +199,37 @@ impl EduTelemetry {
         }
     }
 }
+
+// === WAVE 28 TRACK 3 (PHASE 170) SPEC PARITY ===
+/// `EDU_REG_DMA_CMD` direction flag: transfer from RAM/PCI host to EDU internal DMA buffer (`0x00`).
+pub const EDU_DMA_CMD_DIR_TO_DEV: u64 = 0x00;
+
+/// `EDU_REG_DMA_CMD` direction flag: transfer from EDU internal DMA buffer to RAM/PCI host (`0x02`).
+pub const EDU_DMA_CMD_DIR_FROM_DEV: u64 = EDU_DMA_CMD_DIR_TO_RAM;
+
+/// Internal 4 KiB DMA RAM buffer base offset inside QEMU `edu` (`0x40000`).
+pub const EDU_DMA_BUF_OFFSET: usize = EDU_SRAM_BASE_OFFSET;
+
+/// Internal 4 KiB DMA RAM buffer byte size inside QEMU `edu` (`4096`).
+pub const EDU_DMA_BUF_SIZE: usize = EDU_SRAM_WINDOW_BYTES;
+
+/// Returns the expected readback value from `EDU_REG_LIVENESS` (`0x04`): bitwise complement `!val`.
+#[inline]
+pub const fn edu_liveness_expected(val: u32) -> u32 {
+    !val
+}
+
+/// Validates that `[dev_addr, dev_addr + count)` is non-empty and lies strictly within the
+/// 4 KiB QEMU `edu` internal DMA SRAM window (`0x40000..0x41000`).
+#[inline]
+pub const fn validate_edu_internal_dma_window(dev_addr: u64, count: u64) -> bool {
+    if count == 0 || count > (EDU_SRAM_WINDOW_BYTES as u64) {
+        return false;
+    }
+    let base = EDU_SRAM_BASE_OFFSET as u64;
+    if dev_addr < base {
+        return false;
+    }
+    let rel = dev_addr - base;
+    rel <= (EDU_SRAM_WINDOW_BYTES as u64) - count
+}

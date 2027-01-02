@@ -81,7 +81,7 @@ impl XnuSyscallRouter {
                     let deadline = monotonic_ns().saturating_add(wait_ns);
                     while monotonic_ns() < deadline {
                         pump_hw_network_io();
-                        if proc.signals.lock().has_deliverable_signal() {
+                        if proc.has_any_pending_signal_lockfree() && proc.signals.lock().has_deliverable_signal() {
                             return Err(Errno::Eintr);
                         }
                         let (r_now, _) = self.evaluate_select(proc, frame, is_p, false)?;
@@ -102,7 +102,7 @@ impl XnuSyscallRouter {
                     let deadline = monotonic_ns().saturating_add(wait_ns);
                     while monotonic_ns() < deadline {
                         pump_hw_network_io();
-                        if proc.signals.lock().has_deliverable_signal() {
+                        if proc.has_any_pending_signal_lockfree() && proc.signals.lock().has_deliverable_signal() {
                             return Err(Errno::Eintr);
                         }
                         let (r_now, _) = self.evaluate_poll(proc, frame)?;

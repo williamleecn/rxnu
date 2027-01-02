@@ -295,3 +295,7 @@ pub const fn decode_mfi_osp0(osp0: u32) -> (u32, u16, u8) {
 #[path = "consts_wire_p64.rs"]
 mod consts_wire_p64;
 pub use consts_wire_p64::*;
+
+#[path = "consts_spec_w28.rs"]
+mod consts_spec_w28;
+pub use self::consts_spec_w28::*;

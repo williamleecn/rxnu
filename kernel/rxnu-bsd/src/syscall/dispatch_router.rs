@@ -196,10 +196,13 @@ impl XnuSyscallRouter {
                     );
                 }
                 let active_tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
-                let disp_opt = proc
-                    .signals
-                    .lock()
-                    .take_next_disposition_for_thread(proc.pid, active_tid);
+                let disp_opt = if proc.may_have_deliverable_signal_lockfree() {
+                    proc.signals
+                        .lock()
+                        .take_next_disposition_for_thread(proc.pid, active_tid)
+                } else {
+                    None
+                };
                 if let Some(disp) = disp_opt {
                     match disp {
                         crate::signal::SignalDisposition::TerminateDefault { sig } => {

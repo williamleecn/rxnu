@@ -15,6 +15,8 @@ mod hw;
 mod driver_p65;
 pub use self::driver_p65::VirtioBalloonDriver;
 pub use consts::*;
+pub mod consts_v12;
+pub use consts_v12::*;
 
 use crate::hw::{kfail, read_initial_balloon_cfg, SplitVirtqueueDma, VirtioBalloonHwState};
 use alloc::format;

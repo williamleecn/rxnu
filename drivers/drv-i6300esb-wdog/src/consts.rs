@@ -244,3 +244,53 @@ impl EsbSupervisorHeartbeatRecord {
         })
     }
 }
+
+// === WAVE 28 TRACK 3 (PHASE 170) SPEC PARITY ===
+/// Canonical Intel `6300ESB` Watchdog PCI Vendor ID alias (`0x8086`).
+pub const ESB_PCI_VENDOR_ID: u16 = INTEL_VENDOR_ID;
+
+/// Canonical Intel `6300ESB` Watchdog PCI Device ID alias (`0x25AB`).
+pub const ESB_PCI_DEVICE_ID: u16 = I6300ESB_WDOG_DEV_ID;
+
+/// `ESB_CONFIG_REG` (`0x60`) stage-1 action/interrupt select mask (`bits 1:0`).
+pub const ESB_WDT_ACT_MASK: u16 = ESB_WDT_INT_TYPE_MASK;
+
+/// `ESB_CONFIG_REG` (`0x60`) reboot/reset output enable bit (`bit 2`).
+pub const ESB_WDT_REBOOT: u16 = ESB_WDT_OUTPUT_EN;
+
+/// `ESB_CONFIG_REG` (`0x60`) stage-1 interrupt mode encodings (`bits 1:0`).
+pub const ESB_WDT_INT_IRQ: u16 = 0x0000;
+pub const ESB_WDT_INT_SMI: u16 = 0x0002;
+pub const ESB_WDT_INT_NONE: u16 = 0x0003;
+
+/// `ESB_CONFIG_REG` (`0x60`) `WDT_FUNC` bit (`bit 4`): `0` = reboot, `1` = free-running.
+pub const ESB_WDT_FUNC_REBOOT: u16 = 0x0000;
+pub const ESB_WDT_FUNC_FREE_RUN: u16 = 1 << 4;
+
+/// Prescaled 1 MHz clock frequency (`1_000_000` ticks/second, ~1 us per tick).
+pub const ESB_STAGE_TICKS_PER_SEC_1MHZ: u32 = 1_000_000;
+
+/// Converts `secs` to a 20-bit Intel `6300ESB` stage preload tick count at the default 1 kHz prescaler.
+/// Returns `None` if `secs == 0 || secs > MAX_WDOG_TIMEOUT_SECS`.
+#[inline]
+pub const fn esb_seconds_to_preload_ticks(secs: u32) -> Option<u32> {
+    seconds_to_esb_preload(secs)
+}
+
+/// Converts `secs` to a 20-bit Intel `6300ESB` stage preload tick count for either 1 kHz (`use_1khz = true`)
+/// or 1 MHz (`use_1khz = false`) prescaling. Returns `None` if `secs == 0` or the tick count overflows 20 bits.
+#[inline]
+pub const fn esb_seconds_to_preload_ticks_prescaled(secs: u32, use_1khz: bool) -> Option<u32> {
+    if secs == 0 {
+        return None;
+    }
+    let rate = if use_1khz {
+        ESB_STAGE_TICKS_PER_SEC
+    } else {
+        ESB_STAGE_TICKS_PER_SEC_1MHZ
+    };
+    match secs.checked_mul(rate) {
+        Some(ticks) if ticks <= ESB_TIMER_PRELOAD_MASK => Some(ticks),
+        _ => None,
+    }
+}

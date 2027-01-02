@@ -348,3 +348,227 @@ impl SdhciTelemetry {
         }
     }
 }
+
+// === WAVE 28 TRACK 3 (PHASE 170) SPEC PARITY ===
+// SD Host Controller Simplified Spec v4.20 standard register offsets (0x00..=0xFE)
+
+/// BAR0 `0x3C` (`u16`): Auto CMD Error Status register.
+pub const SDHCI_AUTO_CMD_STATUS: usize = 0x3C;
+
+/// BAR0 `0x3E` (`u16`): Host Control 2 register (UHS-I/UHS-II/V4/64-bit ADMA).
+pub const SDHCI_HOST_CONTROL2: usize = 0x3E;
+
+/// BAR0 `0x48` (`u32`): Maximum Current Capabilities low register.
+pub const SDHCI_MAX_CURRENT: usize = 0x48;
+
+/// BAR0 `0x4C` (`u32`): Maximum Current Capabilities high register.
+pub const SDHCI_MAX_CURRENT_HI: usize = 0x4C;
+
+/// BAR0 `0x50` (`u16`): Force Event Register for Auto CMD Error Status.
+pub const SDHCI_FORCE_EVENT_AUTO_CMD_ERR: usize = 0x50;
+
+/// BAR0 `0x52` (`u16`): Force Event Register for Error Interrupt Status.
+pub const SDHCI_FORCE_EVENT_ERR_INT: usize = 0x52;
+
+/// BAR0 `0x54` (`u8`): ADMA Error Status register.
+pub const SDHCI_ADMA_ERR: usize = 0x54;
+
+/// BAR0 `0x58` (`u32`): ADMA System Address Low (`[31:0]`).
+pub const SDHCI_ADMA_ADDRESS: usize = 0x58;
+
+/// BAR0 `0x5C` (`u32`): ADMA System Address High (`[63:32]`).
+pub const SDHCI_ADMA_ADDRESS_HI: usize = 0x5C;
+
+/// BAR0 `0x60..=0x6E` (`u16` each): Preset Value registers for Init..DDR50.
+pub const SDHCI_PRESET_FOR_INIT: usize = 0x60;
+pub const SDHCI_PRESET_FOR_DS: usize = 0x62;
+pub const SDHCI_PRESET_FOR_HS: usize = 0x64;
+pub const SDHCI_PRESET_FOR_SDR12: usize = 0x66;
+pub const SDHCI_PRESET_FOR_SDR25: usize = 0x68;
+pub const SDHCI_PRESET_FOR_SDR50: usize = 0x6A;
+pub const SDHCI_PRESET_FOR_SDR104: usize = 0x6C;
+pub const SDHCI_PRESET_FOR_DDR50: usize = 0x6E;
+
+/// BAR0 `0xFC` (`u16`): Slot Interrupt Status register.
+pub const SDHCI_SLOT_INT_STATUS: usize = 0xFC;
+
+/// BAR0 `0xFE` (`u16`): Host Controller Version register.
+pub const SDHCI_HOST_VERSION: usize = 0xFE;
+
+// HOST_CONTROL2 (0x3E) UHS-I / UHS-II / V4 / 64-bit ADMA bits
+pub const SDHCI_CTRL_UHS_MASK: u16 = 0x0007;
+pub const SDHCI_CTRL_UHS_SDR12: u16 = 0x0000;
+pub const SDHCI_CTRL_UHS_SDR25: u16 = 0x0001;
+pub const SDHCI_CTRL_UHS_SDR50: u16 = 0x0002;
+pub const SDHCI_CTRL_UHS_SDR104: u16 = 0x0003;
+pub const SDHCI_CTRL_UHS_DDR50: u16 = 0x0004;
+pub const SDHCI_CTRL_UHS_HS400: u16 = 0x0005;
+pub const SDHCI_CTRL_UHS_UHS2: u16 = 0x0007;
+pub const SDHCI_CTRL_VDD_180: u16 = 0x0008;
+pub const SDHCI_CTRL_DRV_TYPE_MASK: u16 = 0x0030;
+pub const SDHCI_CTRL_EXEC_TUNING: u16 = 0x0040;
+pub const SDHCI_CTRL_TUNED_CLK: u16 = 0x0080;
+pub const SDHCI_CTRL_UHS2_IF_EN: u16 = 0x0100;
+pub const SDHCI_CTRL_ADMA2_LEN_26BIT: u16 = 0x0400;
+pub const SDHCI_CTRL_V4_MODE: u16 = 0x1000;
+pub const SDHCI_CTRL_64BIT_ADDR: u16 = 0x2000;
+pub const SDHCI_CTRL_ASYNC_INT_EN: u16 = 0x4000;
+pub const SDHCI_CTRL_PRESET_VAL_ENABLE: u16 = 0x8000;
+
+// ADMA2 descriptor attribute bits (SDHCI v4.20 Table 1-11)
+pub const SDHCI_ADMA2_ATTR_VALID: u16 = 0x01;
+pub const SDHCI_ADMA2_ATTR_END: u16 = 0x02;
+pub const SDHCI_ADMA2_ATTR_INT: u16 = 0x04;
+pub const SDHCI_ADMA2_ATTR_ACT_NOP: u16 = 0x00;
+pub const SDHCI_ADMA2_ATTR_ACT_TRAN: u16 = 0x20;
+pub const SDHCI_ADMA2_ATTR_ACT_LINK: u16 = 0x30;
+pub const SDHCI_ADMA2_ATTR_ACT_MASK: u16 = 0x30;
+
+/// 8-byte 32-bit SDHCI v4.20 ADMA2 descriptor wire codec (LE).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SdhciAdma2Desc32Wire {
+    pub attr: u16,
+    pub length: u16,
+    pub addr32: u32,
+}
+
+impl SdhciAdma2Desc32Wire {
+    pub const SIZE: usize = 8;
+
+    #[inline]
+    pub const fn new(attr: u16, length: u16, addr32: u32) -> Self {
+        Self { attr, length, addr32 }
+    }
+
+    #[inline]
+    pub const fn single_sector(addr32: u32) -> Self {
+        Self {
+            attr: SDHCI_ADMA2_ATTR_VALID | SDHCI_ADMA2_ATTR_END | SDHCI_ADMA2_ATTR_ACT_TRAN,
+            length: SDHCI_SECTOR_SIZE as u16,
+            addr32,
+        }
+    }
+
+    #[inline]
+    pub const fn link(next_table_addr: u32) -> Self {
+        Self {
+            attr: SDHCI_ADMA2_ATTR_VALID | SDHCI_ADMA2_ATTR_ACT_LINK,
+            length: 0,
+            addr32: next_table_addr,
+        }
+    }
+
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        (self.attr & SDHCI_ADMA2_ATTR_VALID) != 0
+    }
+
+    #[inline]
+    pub const fn is_end(&self) -> bool {
+        (self.attr & SDHCI_ADMA2_ATTR_END) != 0
+    }
+
+    #[inline]
+    pub const fn action(&self) -> u16 {
+        self.attr & SDHCI_ADMA2_ATTR_ACT_MASK
+    }
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..2].copy_from_slice(&self.attr.to_le_bytes());
+        out[2..4].copy_from_slice(&self.length.to_le_bytes());
+        out[4..8].copy_from_slice(&self.addr32.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            attr: u16::from_le_bytes([raw[0], raw[1]]),
+            length: u16::from_le_bytes([raw[2], raw[3]]),
+            addr32: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        })
+    }
+}
+
+/// 12-byte 64-bit SDHCI v3/v4.20 ADMA2 descriptor wire codec (LE).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SdhciAdma2Desc64Wire {
+    pub attr: u16,
+    pub length: u16,
+    pub addr64: u64,
+}
+
+impl SdhciAdma2Desc64Wire {
+    pub const SIZE: usize = 12;
+
+    #[inline]
+    pub const fn new(attr: u16, length: u16, addr64: u64) -> Self {
+        Self { attr, length, addr64 }
+    }
+
+    #[inline]
+    pub const fn single_sector(addr64: u64) -> Self {
+        Self {
+            attr: SDHCI_ADMA2_ATTR_VALID | SDHCI_ADMA2_ATTR_END | SDHCI_ADMA2_ATTR_ACT_TRAN,
+            length: SDHCI_SECTOR_SIZE as u16,
+            addr64,
+        }
+    }
+
+    #[inline]
+    pub const fn link(next_table_addr: u64) -> Self {
+        Self {
+            attr: SDHCI_ADMA2_ATTR_VALID | SDHCI_ADMA2_ATTR_ACT_LINK,
+            length: 0,
+            addr64: next_table_addr,
+        }
+    }
+
+    #[inline]
+    pub const fn nop() -> Self {
+        Self {
+            attr: SDHCI_ADMA2_ATTR_VALID | SDHCI_ADMA2_ATTR_ACT_NOP,
+            length: 0,
+            addr64: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        (self.attr & SDHCI_ADMA2_ATTR_VALID) != 0
+    }
+
+    #[inline]
+    pub const fn is_end(&self) -> bool {
+        (self.attr & SDHCI_ADMA2_ATTR_END) != 0
+    }
+
+    #[inline]
+    pub const fn action(&self) -> u16 {
+        self.attr & SDHCI_ADMA2_ATTR_ACT_MASK
+    }
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..2].copy_from_slice(&self.attr.to_le_bytes());
+        out[2..4].copy_from_slice(&self.length.to_le_bytes());
+        out[4..12].copy_from_slice(&self.addr64.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            attr: u16::from_le_bytes([raw[0], raw[1]]),
+            length: u16::from_le_bytes([raw[2], raw[3]]),
+            addr64: u64::from_le_bytes([
+                raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+            ]),
+        })
+    }
+}

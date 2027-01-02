@@ -79,6 +79,7 @@ impl BsdProcess {
         let cloned_ustack = self.user_stack_top.load(Ordering::Acquire);
         let mut cloned_sig_tbl = self.signals.lock().clone();
         cloned_sig_tbl.reset_for_fork(caller_tid);
+        let cloned_sig_pending_mirror = cloned_sig_tbl.pending_mirror();
         let cloned_sigs = Arc::new(IrqSpinLock::new(cloned_sig_tbl));
         let child_euid = Arc::new(AtomicU32::new(cur_uid));
         let child_gid = Arc::new(AtomicU32::new(cur_gid));
@@ -145,6 +146,7 @@ impl BsdProcess {
             nonmain_sigmask_epoch: AtomicU64::new(0),
             user_stack_top: AtomicU64::new(cloned_ustack),
             signals: cloned_sigs,
+            sig_pending_mirror: cloned_sig_pending_mirror,
             next_tid: AtomicU64::new(((child_pid as u64) << 16) | 2),
             host_self_port: hp,
             task_self_port: tp,

@@ -287,3 +287,53 @@ impl IpsecEspSeqWire {
         })
     }
 }
+
+// --- Wave 28 Track 7 (Phase 174): Apple XNU xnu-12377.121.6 if_bond_var.h / lacp.h ---
+
+// `if_bond_req.ibr_op` operations (`xnu/bsd/net/if_bond_var.h`).
+pub const IF_BOND_OP_ADD_INTERFACE: u32 = 1;
+pub const IF_BOND_OP_REMOVE_INTERFACE: u32 = 2;
+pub const IF_BOND_OP_GET_STATUS: u32 = 3;
+pub const IF_BOND_OP_SET_VERBOSE: u32 = 4;
+pub const IF_BOND_OP_SET_MODE: u32 = 5;
+
+// `if_bond` aggregation modes (`xnu/bsd/net/if_bond_var.h`).
+pub const IF_BOND_MODE_LACP: u8 = 0;
+pub const IF_BOND_MODE_STATIC: u8 = 1;
+
+// `if_bond_status.ibs_selected_state` values (`xnu/bsd/net/if_bond_var.h`).
+pub const IF_BOND_STATUS_SELECTED_STATE_UNSELECTED: u8 = 0;
+pub const IF_BOND_STATUS_SELECTED_STATE_SELECTED: u8 = 1;
+pub const IF_BOND_STATUS_SELECTED_STATE_STANDBY: u8 = 2;
+
+// `if_bond_status_req.ibsr_version` (`xnu/bsd/net/if_bond_var.h`).
+pub const IF_BOND_STATUS_REQ_VERSION: i32 = 1;
+
+// IEEE 802.3ad LACPDU header & TLV constants (`xnu/bsd/net/lacp.h`).
+pub const LACPDU_VERSION_1: u8 = 1;
+pub const LACPDU_TLV_TYPE_TERMINATOR: u8 = 0x00;
+pub const LACPDU_TLV_TYPE_ACTOR: u8 = 0x01;
+pub const LACPDU_TLV_TYPE_PARTNER: u8 = 0x02;
+pub const LACPDU_TLV_TYPE_COLLECTOR: u8 = 0x03;
+pub const LACPDU_ACTOR_TLV_LENGTH: u8 = 20;
+pub const LACPDU_PARTNER_TLV_LENGTH: u8 = 20;
+pub const LACPDU_COLLECTOR_TLV_LENGTH: u8 = 16;
+
+// IEEE 802.3ad LACP actor/partner state bits (`xnu/bsd/net/lacp.h`).
+pub const LACP_ACTOR_PARTNER_STATE_LACP_ACTIVITY: u8 = 0x01;
+pub const LACP_ACTOR_PARTNER_STATE_LACP_TIMEOUT: u8 = 0x02;
+pub const LACP_ACTOR_PARTNER_STATE_AGGREGATION: u8 = 0x04;
+pub const LACP_ACTOR_PARTNER_STATE_SYNCHRONIZATION: u8 = 0x08;
+pub const LACP_ACTOR_PARTNER_STATE_COLLECTING: u8 = 0x10;
+pub const LACP_ACTOR_PARTNER_STATE_DISTRIBUTING: u8 = 0x20;
+pub const LACP_ACTOR_PARTNER_STATE_DEFAULTED: u8 = 0x40;
+pub const LACP_ACTOR_PARTNER_STATE_EXPIRED: u8 = 0x80;
+
+/// Returns `true` when an LACP port is in sync, collecting, and distributing.
+#[inline]
+pub const fn lacp_state_is_forwarding(state: u8) -> bool {
+    const MASK: u8 = LACP_ACTOR_PARTNER_STATE_SYNCHRONIZATION
+        | LACP_ACTOR_PARTNER_STATE_COLLECTING
+        | LACP_ACTOR_PARTNER_STATE_DISTRIBUTING;
+    (state & MASK) == MASK
+}

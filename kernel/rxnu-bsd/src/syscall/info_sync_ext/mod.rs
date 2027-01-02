@@ -398,7 +398,7 @@ impl XnuSyscallRouter {
             SYS_SIGPENDING => {
                 sig_poll_iov_p70::precheck_sigpending(frame.arg0_rdi)?;
                 if frame.arg0_rdi != 0 {
-                    let p = proc.signals.lock().pending_mask;
+                    let p = proc.pending_sigmask_lockfree();
                     proc.task
                         .vm
                         .lock()

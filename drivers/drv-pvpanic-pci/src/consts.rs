@@ -141,3 +141,32 @@ impl PvPanicDmaScratchRecord {
         })
     }
 }
+
+// === WAVE 28 TRACK 3 (PHASE 170) SPEC PARITY ===
+/// Canonical QEMU PVPanic PCI Vendor ID alias (`0x1B36`).
+pub const PVPANIC_PCI_VENDOR_ID: u16 = REDHAT_QEMU_VENDOR_ID;
+
+/// QEMU PVPanic ACPI Hardware ID (`QEMU0001`).
+pub const PVPANIC_ACPI_HID: &str = "QEMU0001";
+
+/// Alias for `PVPANIC_CRASH_LOADED` (`1 << 1`, QEMU `GUEST_PVPANIC_CRASHLOADED`).
+pub const PVPANIC_CRASHLOADED: u8 = PVPANIC_CRASH_LOADED;
+
+/// Guest pause/shutdown event bit (`1 << 2 = 0x04`).
+pub const PVPANIC_SHUTDOWN: u8 = 1 << 2;
+
+/// Mask of all extended PVPanic event bits (`PANICKED | CRASHLOADED | SHUTDOWN = 0x07`).
+pub const PVPANIC_EXTENDED_EVENTS_MASK: u8 =
+    PVPANIC_PANICKED | PVPANIC_CRASHLOADED | PVPANIC_SHUTDOWN;
+
+/// Computes the negotiated PVPanic event bitmask supported by both host and guest.
+#[inline]
+pub const fn negotiate_pvpanic_events(supported: u8, requested: u8) -> u8 {
+    supported & requested & PVPANIC_EXTENDED_EVENTS_MASK
+}
+
+/// Computes the negotiated non-fatal PVPanic event bitmask (never enables `PVPANIC_PANICKED`).
+#[inline]
+pub const fn negotiate_nonfatal_pvpanic_events(supported: u8, requested: u8) -> u8 {
+    negotiate_pvpanic_events(supported, requested) & !PVPANIC_PANICKED
+}

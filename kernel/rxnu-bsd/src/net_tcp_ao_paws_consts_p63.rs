@@ -126,3 +126,117 @@ impl TcpAoSegmentVerifyWire {
         })
     }
 }
+
+// --- Wave 28 Track 7 (Phase 174): Apple XNU xnu-12377.121.6 tcp.h / tcp_var.h / in_pcb.h ---
+
+// `tcp_connection_info.tcpi_flags` (`xnu/bsd/netinet/tcp.h`).
+pub const TCPCI_FLAG_LOSSRECOVERY: u32 = 0x0000_0001;
+pub const TCPCI_FLAG_REORDERING_DETECTED: u32 = 0x0000_0002;
+
+// `struct tcpcb.t_flags` (`xnu/bsd/netinet/tcp_var.h`, lines 431-461).
+pub const TF_ACKNOW: u32 = 0x0000_0001;
+pub const TF_DELACK: u32 = 0x0000_0002;
+pub const TF_NODELAY: u32 = 0x0000_0004;
+pub const TF_NOOPT: u32 = 0x0000_0008;
+pub const TF_SENTFIN: u32 = 0x0000_0010;
+pub const TF_REQ_SCALE: u32 = 0x0000_0020;
+pub const TF_RCVD_SCALE: u32 = 0x0000_0040;
+pub const TF_REQ_TSTMP: u32 = 0x0000_0080;
+pub const TF_RCVD_TSTMP: u32 = 0x0000_0100;
+pub const TF_SACK_PERMIT: u32 = 0x0000_0200;
+pub const TF_NEEDSYN: u32 = 0x0000_0400;
+pub const TF_NEEDFIN: u32 = 0x0000_0800;
+pub const TF_NOPUSH: u32 = 0x0000_1000;
+pub const TF_MORETOCOME: u32 = 0x0001_0000;
+pub const TF_LOCAL: u32 = 0x0002_0000;
+pub const TF_RXWIN0SENT: u32 = 0x0004_0000;
+pub const TF_SLOWLINK: u32 = 0x0008_0000;
+pub const TF_LASTIDLE: u32 = 0x0010_0000;
+pub const TF_FASTRECOVERY: u32 = 0x0020_0000;
+pub const TF_WASFRECOVERY: u32 = 0x0040_0000;
+pub const TF_SIGNATURE: u32 = 0x0080_0000;
+pub const TF_MAXSEGSNT: u32 = 0x0100_0000;
+pub const TF_PMTUD: u32 = 0x0400_0000;
+pub const TF_CLOSING: u32 = 0x0800_0000;
+pub const TF_TSO: u32 = 0x1000_0000;
+pub const TF_BLACKHOLE: u32 = 0x2000_0000;
+pub const TF_TIMER_ONLIST: u32 = 0x4000_0000;
+
+// `struct tcpcb.t_flagsext` (`xnu/bsd/netinet/tcp_var.h`, lines 671-700).
+pub const TF_RXTFINDROP: u32 = 0x0000_0001;
+pub const TF_SACK_ENABLE: u32 = 0x0000_0020;
+pub const TF_QUICKACK: u32 = 0x0000_0200;
+pub const TF_SYN_COOKIE_ENABLED: u32 = 0x0000_0400;
+pub const TF_NOTIMEWAIT: u32 = 0x0000_0800;
+pub const TF_SENT_TLPROBE: u32 = 0x0000_1000;
+pub const TF_PKTS_REORDERED: u32 = 0x0000_2000;
+pub const TF_DELAY_RECOVERY: u32 = 0x0000_4000;
+pub const TF_FORCE: u32 = 0x0000_8000;
+pub const TF_RESCUE_RXT: u32 = 0x0008_0000;
+pub const TF_CWND_NONVALIDATED: u32 = 0x0010_0000;
+pub const TF_IF_PROBING: u32 = 0x0020_0000;
+pub const TF_FASTOPEN: u32 = 0x0040_0000;
+pub const TF_REASS_INPROG: u32 = 0x0080_0000;
+pub const TF_FASTOPEN_FORCE_ENABLE: u32 = 0x0100_0000;
+pub const TF_L4S_ENABLED: u32 = 0x0800_0000;
+pub const TF_L4S_DISABLED: u32 = 0x1000_0000;
+pub const TF_RACK_ENABLED: u32 = 0x2000_0000;
+pub const TF_TLP_IS_RETRANS: u32 = 0x4000_0000;
+
+// `struct tcpcb.t_ecn_flags` (`xnu/bsd/netinet/tcp_var.h`, lines 567-596).
+pub const TE_SETUPSENT: u32 = 0x0000_0001;
+pub const TE_SETUPRECEIVED: u32 = 0x0000_0002;
+pub const TE_SENDIPECT: u32 = 0x0000_0004;
+pub const TE_SENDCWR: u32 = 0x0000_0008;
+pub const TE_SENDECE: u32 = 0x0000_0010;
+pub const TE_INRECOVERY: u32 = 0x0000_0020;
+pub const TE_RECV_ECN_CE: u32 = 0x0000_0040;
+pub const TE_RECV_ECN_ECE: u32 = 0x0000_0080;
+pub const TE_ECN_MODE_ENABLE: u32 = 0x0000_0400;
+pub const TE_ECN_MODE_DISABLE: u32 = 0x0000_0800;
+pub const TE_ENABLE_ECN: u32 = 0x0000_1000;
+pub const TE_ECN_ON: u32 = TE_SETUPSENT | TE_SETUPRECEIVED;
+pub const TE_ACE_SETUPSENT: u32 = 0x0010_0000;
+pub const TE_ACE_SETUPRECEIVED: u32 = 0x0020_0000;
+pub const TE_ACC_ECN_ON: u32 = TE_ACE_SETUPSENT | TE_ACE_SETUPRECEIVED;
+
+// `struct inpcb.inp_vflag` (`xnu/bsd/netinet/in_pcb.h`, lines 584-586).
+pub const INP_IPV4: u8 = 0x01;
+pub const INP_IPV6: u8 = 0x02;
+pub const INP_V4MAPPEDV6: u8 = 0x04;
+
+// `struct inpcb.inp_flags` (`xnu/bsd/netinet/in_pcb.h`, lines 789-834).
+pub const INP_RECVOPTS: u32 = 0x0000_0001;
+pub const INP_RECVRETOPTS: u32 = 0x0000_0002;
+pub const INP_RECVDSTADDR: u32 = 0x0000_0004;
+pub const INP_HDRINCL: u32 = 0x0000_0008;
+pub const INP_HIGHPORT: u32 = 0x0000_0010;
+pub const INP_LOWPORT: u32 = 0x0000_0020;
+pub const INP_ANONPORT: u32 = 0x0000_0040;
+pub const INP_RECVIF: u32 = 0x0000_0080;
+pub const INP_MTUDISC: u32 = 0x0000_0100;
+pub const INP_STRIPHDR: u32 = 0x0000_0200;
+pub const INP_RECV_ANYIF: u32 = 0x0000_0400;
+pub const INP_INADDR_ANY: u32 = 0x0000_0800;
+pub const INP_IN6ADDR_ANY: u32 = INP_INADDR_ANY;
+pub const INP_RECVTTL: u32 = 0x0000_1000;
+pub const INP_UDP_NOCKSUM: u32 = 0x0000_2000;
+pub const INP_BOUND_IF: u32 = 0x0000_4000;
+pub const IN6P_IPV6_V6ONLY: u32 = 0x0000_8000;
+pub const IN6P_PKTINFO: u32 = 0x0001_0000;
+pub const IN6P_HOPLIMIT: u32 = 0x0002_0000;
+pub const IN6P_HOPOPTS: u32 = 0x0004_0000;
+pub const IN6P_DSTOPTS: u32 = 0x0008_0000;
+pub const IN6P_RTHDR: u32 = 0x0010_0000;
+pub const IN6P_RTHDRDSTOPTS: u32 = 0x0020_0000;
+pub const IN6P_TCLASS: u32 = 0x0040_0000;
+pub const INP_RECVTOS: u32 = IN6P_TCLASS;
+pub const IN6P_AUTOFLOWLABEL: u32 = 0x0080_0000;
+pub const IN6P_BINDV6ONLY: u32 = 0x0100_0000;
+pub const IN6P_RFC2292: u32 = 0x0200_0000;
+pub const IN6P_MTU: u32 = 0x0400_0000;
+pub const INP_PKTINFO: u32 = 0x0800_0000;
+pub const INP_FLOW_SUSPENDED: u32 = 0x1000_0000;
+pub const INP_NO_IFT_CELLULAR: u32 = 0x2000_0000;
+pub const INP_FLOW_CONTROLLED: u32 = 0x4000_0000;
+pub const INP_FC_FEEDBACK: u32 = 0x8000_0000;

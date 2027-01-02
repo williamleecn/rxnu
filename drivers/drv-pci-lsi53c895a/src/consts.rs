@@ -304,3 +304,7 @@ pub const LSI_SCRIPTS_DBC_MASK: u32 = 0x00FF_FFFF;
 #[path = "consts_p65.rs"]
 mod consts_p65;
 pub use self::consts_p65::*;
+
+#[path = "consts_spec_w28.rs"]
+mod consts_spec_w28;
+pub use self::consts_spec_w28::*;
