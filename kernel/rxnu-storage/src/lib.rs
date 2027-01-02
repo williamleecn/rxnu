@@ -26,6 +26,7 @@ pub mod pbzx_cpio_odc_payload_spec;
 pub mod udif_adc_blkx_chunk_spec;
 pub mod lzvn_lzfse_bvx_stream_spec;
 pub mod deflate_zlib_udzo_stream_spec;
+pub mod gzip_udbz_bwt_mtf_stream_spec;
 
 use alloc::sync::Arc;
 use alloc::vec;

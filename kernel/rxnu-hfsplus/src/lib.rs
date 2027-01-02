@@ -28,6 +28,7 @@ pub mod mdb_wrapper_fsck_spec;
 mod path_io;
 pub mod unicode;
 pub mod unicode_decomp_keycmp_spec;
+pub mod symlink_alias_filesec_acl_spec;
 mod volume_io;
 pub mod xattr_decmpfs;
 pub mod decmpfs_hfs_transparent_spec;

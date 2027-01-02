@@ -33,7 +33,7 @@ pub(in crate::vm) struct CachedPageEntry {
     pub(in crate::vm) hw_frame: Option<Arc<SharedCowFrame>>,
     pub(in crate::vm) sim_bytes: Option<Arc<[u8; PAGE_SIZE]>>,
     pub(in crate::vm) referenced: AtomicBool,
-    pub(in crate::vm) pinned: bool,
+    pub(in crate::vm) pinned: AtomicBool,
     pub(in crate::vm) is_eof_page: bool,
 }
 
@@ -42,6 +42,13 @@ impl CachedPageEntry {
     pub(in crate::vm) fn mark_referenced(&self) {
         if !self.referenced.load(Ordering::Relaxed) {
             self.referenced.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(in crate::vm) fn mark_pinned(&self) {
+        if !self.pinned.load(Ordering::Relaxed) {
+            self.pinned.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -87,7 +94,7 @@ impl SharedFilePageCache {
                 }
                 continue;
             };
-            if ent.pinned || ent.cached_ro_phys != 0 || ent.sim_ro_phys != 0 {
+            if ent.pinned.load(Ordering::Relaxed) || ent.cached_ro_phys != 0 || ent.sim_ro_phys != 0 {
                 self.clock_hand = (self.clock_hand + 1) % self.clock_ring.len();
                 continue;
             }
@@ -153,28 +160,32 @@ impl SharedFilePageCache {
         Some(slot)
     }
 
-    pub(in crate::vm) fn lookup_hw_slot(&mut self, key: &PageCacheKey, pin: bool) -> Option<CachedClusterSlot> {
-        let ent = self.entries.get_mut(key)?;
+    pub(in crate::vm) fn lookup_hw_slot(&self, key: &PageCacheKey, pin: bool) -> Option<CachedClusterSlot> {
+        let ent = self.entries.get(key)?;
         let slot = if ent.cached_ro_phys != 0 {
             CachedClusterSlot::BorrowedRo(ent.cached_ro_phys)
         } else {
             CachedClusterSlot::SharedHw(Arc::clone(ent.hw_frame.as_ref()?))
         };
         ent.mark_referenced();
-        ent.pinned |= pin;
+        if pin {
+            ent.mark_pinned();
+        }
         GLOBAL_PAGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         Some(slot)
     }
 
-    pub(in crate::vm) fn lookup_sim_slot(&mut self, key: &PageCacheKey, pin: bool) -> Option<CachedClusterSlot> {
-        let ent = self.entries.get_mut(key)?;
+    pub(in crate::vm) fn lookup_sim_slot(&self, key: &PageCacheKey, pin: bool) -> Option<CachedClusterSlot> {
+        let ent = self.entries.get(key)?;
         let slot = if ent.sim_ro_phys != 0 {
             CachedClusterSlot::BorrowedRo(ent.sim_ro_phys)
         } else {
             CachedClusterSlot::SharedSim(Arc::clone(ent.sim_bytes.as_ref()?))
         };
         ent.mark_referenced();
-        ent.pinned |= pin;
+        if pin {
+            ent.mark_pinned();
+        }
         GLOBAL_PAGE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         Some(slot)
     }
@@ -202,11 +213,13 @@ impl SharedFilePageCache {
             hw_frame: None,
             sim_bytes: None,
             referenced: AtomicBool::new(true),
-            pinned: pin,
+            pinned: AtomicBool::new(pin),
             is_eof_page: is_eof,
         });
         ent.mark_referenced();
-        ent.pinned |= pin;
+        if pin {
+            ent.mark_pinned();
+        }
         ent.is_eof_page |= is_eof;
         if is_new {
             self.clock_ring.push(key);
@@ -270,7 +283,7 @@ impl SharedFilePageCache {
                 hw_frame: None,
                 sim_bytes: None,
                 referenced: AtomicBool::new(true),
-                pinned: false,
+                pinned: AtomicBool::new(false),
                 is_eof_page: is_eof,
             });
             ent.mark_referenced();
@@ -311,12 +324,14 @@ impl SharedFilePageCache {
             hw_frame: None,
             sim_bytes: None,
             referenced: AtomicBool::new(true),
-            pinned: pin,
+            pinned: AtomicBool::new(pin),
             is_eof_page: is_eof,
         });
         ent.sim_bytes = Some(Arc::clone(new_bytes));
         ent.mark_referenced();
-        ent.pinned |= pin;
+        if pin {
+            ent.mark_pinned();
+        }
         ent.is_eof_page |= is_eof;
         if is_new {
             self.clock_ring.push(key);
@@ -411,7 +426,7 @@ pub fn is_global_page_cached(cache_id: u64, file_page_offset: u64) -> (bool, boo
         .range((cache_id, file_page_offset, 0)..=(cache_id, file_page_offset, PAGE_SIZE as u16))
         .next_back()
     {
-        (true, ent.pinned)
+        (true, ent.pinned.load(Ordering::Relaxed))
     } else {
         (false, false)
     }

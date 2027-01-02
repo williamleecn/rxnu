@@ -25,6 +25,7 @@ pub mod dyld_shared_cache_slide_spec;
 pub mod dyld_subcache_chained_matrix_spec;
 pub mod universal2_arch_grading_spec;
 pub mod dyld_kernel_fixups_ndr_darwin25;
+pub mod kern_machhdr_ptrauth_migerr_darwin25;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

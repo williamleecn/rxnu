@@ -179,11 +179,20 @@ impl IoPmRootDomainService {
 
     /// Prunes dead (`!port.is_active()`) notification ports and returns how many were reclaimed.
     pub fn prune_inactive_notify_ports(&self) -> usize {
+        if !self.core.state.read().notify_ports.iter().any(|(_, port, _)| !port.is_active()) {
+            return 0;
+        }
         self.core.state.write().prune_inactive_notify_ports()
     }
 
     /// Prunes inactive notification ports and returns the active notification port count.
     pub fn notify_port_count(&self) -> usize {
+        {
+            let st = self.core.state.read();
+            if !st.notify_ports.iter().any(|(_, port, _)| !port.is_active()) {
+                return st.notify_ports.len();
+            }
+        }
         let mut st = self.core.state.write();
         st.prune_inactive_notify_ports();
         st.notify_ports.len()
@@ -244,7 +253,9 @@ impl ServiceInstance for IoPmRootDomainService {
         connect_type: u32,
         _init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
-        self.core.state.write().prune_inactive_notify_ports();
+        if self.core.state.read().notify_ports.iter().any(|(_, port, _)| !port.is_active()) {
+            self.core.state.write().prune_inactive_notify_ports();
+        }
         self.core.open_clients.fetch_add(1, Ordering::AcqRel);
         Ok(Arc::new(IoPmRootDomainUserClient {
             core: Arc::clone(&self.core),
@@ -373,6 +384,8 @@ impl UserClient for IoPmRootDomainUserClient {
                 }
             }
         }
-        self.core.state.write().prune_inactive_notify_ports();
+        if self.core.state.read().notify_ports.iter().any(|(_, port, _)| !port.is_active()) {
+            self.core.state.write().prune_inactive_notify_ports();
+        }
     }
 }

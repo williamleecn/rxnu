@@ -7,7 +7,7 @@ use super::*;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rio_kit::{SharedMemDescriptor, UserClient};
 use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KObjectOps;
@@ -66,9 +66,16 @@ static IOSURFACE_TASK_VA_CACHE: [IrqRwLock<BTreeMap<(u32, u32), IoSurfaceVaCache
     IrqRwLock::new(BTreeMap::new()),
 ];
 
+/// Exact global entry count across all 16 `IOSURFACE_TASK_VA_CACHE` shards.
+/// Enables 0-lock fast-path return when no `IOSurface` mappings are cached.
+static IOSURFACE_TASK_VA_TOTAL_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
 /// Lock-free-reader lookup in the `(pid, sid)` `IrqRwLock` shard.
 #[inline]
 pub(crate) fn iosurface_va_cache_get(pid: u32, sid: u32) -> Option<IoSurfaceVaCacheEntry> {
+    if IOSURFACE_TASK_VA_TOTAL_ENTRIES.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     IOSURFACE_TASK_VA_CACHE[iosurface_va_shard_idx(pid, sid)]
         .read()
         .get(&(pid, sid))
@@ -82,24 +89,45 @@ pub(crate) fn iosurface_va_cache_insert(
     entry: IoSurfaceVaCacheEntry,
 ) {
     let mut cache = IOSURFACE_TASK_VA_CACHE[iosurface_va_shard_idx(pid, sid)].write();
+    let mut evicted = false;
     if !cache.contains_key(&(pid, sid)) && cache.len() >= MAX_IOSURFACE_VA_CACHE_PER_SHARD {
         if let Some(&first_k) = cache.keys().next() {
-            cache.remove(&first_k);
+            evicted = cache.remove(&first_k).is_some();
         }
     }
-    cache.insert((pid, sid), entry);
+    let inserted_new = cache.insert((pid, sid), entry).is_none();
+    if inserted_new && !evicted {
+        IOSURFACE_TASK_VA_TOTAL_ENTRIES.fetch_add(1, Ordering::Release);
+    } else if !inserted_new && evicted {
+        IOSURFACE_TASK_VA_TOTAL_ENTRIES.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Evicts all cached `((entry_pid, _), _)` `IOSurface` VA entries belonging to `pid` on process exit.
 /// Does not unmap `WindowServer`'s active VAs on other PIDs so `WindowServer` never faults mid-composite.
 pub fn cleanup_iosurface_va_cache_for_pid(pid: u32) {
+    if IOSURFACE_TASK_VA_TOTAL_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     for shard in &IOSURFACE_TASK_VA_CACHE {
-        shard.write().retain(|&(entry_pid, _), _| entry_pid != pid);
+        if !shard.read().keys().any(|&(entry_pid, _)| entry_pid == pid) {
+            continue;
+        }
+        let mut cache = shard.write();
+        let before = cache.len();
+        cache.retain(|&(entry_pid, _), _| entry_pid != pid);
+        let removed = before.saturating_sub(cache.len());
+        if removed > 0 {
+            IOSURFACE_TASK_VA_TOTAL_ENTRIES.fetch_sub(removed, Ordering::AcqRel);
+        }
     }
 }
 
 /// Returns the number of cached `(pid, surface_id)` VA entries currently recorded for `pid`.
 pub fn iosurface_va_cache_count_for_pid(pid: u32) -> usize {
+    if IOSURFACE_TASK_VA_TOTAL_ENTRIES.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
     IOSURFACE_TASK_VA_CACHE
         .iter()
         .map(|shard| {
@@ -113,33 +141,65 @@ pub fn iosurface_va_cache_count_for_pid(pid: u32) -> usize {
 }
 
 pub(crate) fn evict_iosurface_task_va(pid: u32, sid: u32) {
-    if sid != 0 {
-        IOSURFACE_TASK_VA_CACHE[iosurface_va_shard_idx(pid, sid)]
-            .write()
-            .remove(&(pid, sid));
+    if sid == 0 || IOSURFACE_TASK_VA_TOTAL_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let shard = &IOSURFACE_TASK_VA_CACHE[iosurface_va_shard_idx(pid, sid)];
+    if !shard.read().contains_key(&(pid, sid)) {
+        return;
+    }
+    if shard.write().remove(&(pid, sid)).is_some() {
+        IOSURFACE_TASK_VA_TOTAL_ENTRIES.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 fn evict_iosurface_recycled_sid(sid: u32) {
-    if sid != 0 {
-        for shard in &IOSURFACE_TASK_VA_CACHE {
-            shard.write().retain(|&(_, s), _| s != sid);
+    if sid == 0 || IOSURFACE_TASK_VA_TOTAL_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for shard in &IOSURFACE_TASK_VA_CACHE {
+        if !shard.read().keys().any(|&(_, s)| s == sid) {
+            continue;
+        }
+        let mut cache = shard.write();
+        let before = cache.len();
+        cache.retain(|&(_, s), _| s != sid);
+        let removed = before.saturating_sub(cache.len());
+        if removed > 0 {
+            IOSURFACE_TASK_VA_TOTAL_ENTRIES.fetch_sub(removed, Ordering::AcqRel);
         }
     }
 }
 
 pub(crate) fn evict_iosurface_task_va_by_addr(pid: u32, vaddr: u64) {
     let page_va = vaddr & !0xFFFu64;
-    if page_va != 0 {
-        for shard in &IOSURFACE_TASK_VA_CACHE {
-            shard
-                .write()
-                .retain(|&(p, _), &mut (pix_va, st_va, ts_va, _)| {
-                    p != pid
-                        || ((pix_va & !0xFFFu64) != page_va
-                            && (st_va & !0xFFFu64) != page_va
-                            && (ts_va & !0xFFFu64) != page_va)
-                });
+    if page_va == 0 || IOSURFACE_TASK_VA_TOTAL_ENTRIES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for shard in &IOSURFACE_TASK_VA_CACHE {
+        let has_match = shard
+            .read()
+            .iter()
+            .any(|(&(p, _), &(pix_va, st_va, ts_va, _))| {
+                p == pid
+                    && ((pix_va & !0xFFFu64) == page_va
+                        || (st_va & !0xFFFu64) == page_va
+                        || (ts_va & !0xFFFu64) == page_va)
+            });
+        if !has_match {
+            continue;
+        }
+        let mut cache = shard.write();
+        let before = cache.len();
+        cache.retain(|&(p, _), &mut (pix_va, st_va, ts_va, _)| {
+            p != pid
+                || ((pix_va & !0xFFFu64) != page_va
+                    && (st_va & !0xFFFu64) != page_va
+                    && (ts_va & !0xFFFu64) != page_va)
+        });
+        let removed = before.saturating_sub(cache.len());
+        if removed > 0 {
+            IOSURFACE_TASK_VA_TOTAL_ENTRIES.fetch_sub(removed, Ordering::AcqRel);
         }
     }
 }

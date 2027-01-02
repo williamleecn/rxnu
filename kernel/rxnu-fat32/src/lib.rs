@@ -21,6 +21,7 @@ pub mod lfn;
 pub mod udf_ecma167_spec;
 pub mod vfat_lfn_ucs2_shortname_spec;
 pub mod disktab_dkstat_appleraid_spec;
+pub mod ntfs_mft_runlist_readonly_spec;
 
 mod cluster_dir;
 

@@ -38,6 +38,7 @@ pub mod file_crypto_dirstats_finfo_spec;
 mod decmpfs_codecs;
 pub mod hash;
 pub mod integrity_seal_fext_spec;
+pub mod keyroll_clonefile_cow_tx_spec;
 mod legacy_read;
 pub mod native_btree;
 mod native_btree_build;

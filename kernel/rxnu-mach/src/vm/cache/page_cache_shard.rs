@@ -44,7 +44,7 @@ impl<'a> ShardedPageCacheWriteGuard<'a> {
         key: &PageCacheKey,
         pin: bool,
     ) -> Option<CachedClusterSlot> {
-        self.cache.shard_for_key(key).write().lookup_hw_slot(key, pin)
+        self.cache.shard_for_key(key).read().lookup_hw_slot(key, pin)
     }
 
     #[inline]
@@ -53,7 +53,7 @@ impl<'a> ShardedPageCacheWriteGuard<'a> {
         key: &PageCacheKey,
         pin: bool,
     ) -> Option<CachedClusterSlot> {
-        self.cache.shard_for_key(key).write().lookup_sim_slot(key, pin)
+        self.cache.shard_for_key(key).read().lookup_sim_slot(key, pin)
     }
 
     #[inline]
