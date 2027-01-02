@@ -232,7 +232,7 @@ impl SchedulerInner {
                     if t.tid != cur_tid {
                         if let Some(b) = self.workq_pool.remove(&t.tid) {
                             if let crate::sched::workq_sched::WorkqOwner::Workloop(kqid) = b.owner {
-                                if let Some(kq) = t.proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                                if let Some(kq) = t.proc.workloop_kqueues.read().get(&kqid).cloned() {
                                     kq.clear_bound_servicer_tid(t.tid);
                                 }
                             }

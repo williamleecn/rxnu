@@ -143,6 +143,7 @@ impl<'a> ImmutableRoSimPoolHandle<'a> {
 pub(crate) struct ShardedImmutableRoSimPool { shards: [ImmutableRoSimPoolShard; RO_SIM_POOL_SHARDS] }
 impl ShardedImmutableRoSimPool {
     const fn new() -> Self { Self { shards: [const { ImmutableRoSimPoolShard::new() }; RO_SIM_POOL_SHARDS] } }
+    #[inline] pub(crate) fn read(&self) -> ImmutableRoSimPoolHandle<'_> { ImmutableRoSimPoolHandle(self) }
     #[inline] pub(crate) fn lock(&self) -> ImmutableRoSimPoolHandle<'_> { ImmutableRoSimPoolHandle(self) }
 }
 

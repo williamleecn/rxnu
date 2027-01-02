@@ -108,7 +108,7 @@ impl KqueueInstance {
         wlh_id: u64,
         vm_read_u64: Option<&dyn Fn(u64) -> Option<u64>>,
     ) -> bool {
-        let g = self.notes.lock();
+        let g = self.notes.read();
         if let Some(read_fn) = vm_read_u64 {
             let mut wl_addr = self.wl_state_va.load(Ordering::Acquire);
             if wl_addr < 0x1000 {
@@ -144,7 +144,7 @@ impl KqueueInstance {
     }
 
     pub fn is_workloop_sync_wait_pending(&self, waiter_ident: u64) -> bool {
-        let g = self.notes.lock();
+        let g = self.notes.read();
         g.range((EVFILT_WORKLOOP, waiter_ident, 0)..=(EVFILT_WORKLOOP, waiter_ident, u64::MAX))
             .any(|(_, kn)| {
                 (kn.watch_fflags & NOTE_WL_SYNC_WAIT) != 0

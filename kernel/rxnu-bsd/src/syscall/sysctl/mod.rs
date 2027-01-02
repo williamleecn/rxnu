@@ -48,8 +48,15 @@ impl SysctlRwVec {
         self.0.write()
     }
 
+    /// Read-shared guard for sibling `net_hw_io.rs`.
+    #[inline]
+    pub(super) fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Vec<u8>> {
+        self.0.read()
+    }
+
     /// Read-shared compatibility wrapper for sibling `net_hw_io.rs`.
     #[inline]
+    #[allow(dead_code)]
     pub(super) fn lock(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Vec<u8>> {
         self.0.read()
     }

@@ -168,7 +168,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                     };
                     if t.proc.pid == proc.pid {
                         if let SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } = t.state {
-                            let woke = t.proc.workloop_kqueues.lock().get(&wl_id)
+                            let woke = t.proc.workloop_kqueues.read().get(&wl_id)
                                 .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
                             if woke {
                                 t.ctx.rax = 0;
@@ -477,7 +477,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                 })
             });
         if let Some(waiter_ident) = sync_wait_ident {
-            let pending = proc.workloop_kqueues.lock().get(&wl_id)
+            let pending = proc.workloop_kqueues.read().get(&wl_id)
                 .map_or(false, |kq| !kq.try_consume_workloop_sync_wake(waiter_ident));
             if pending {
                 let saved = frame.to_saved_ring3_context(0, proc.cr3_phys(), current_syscall_user_gs_base());
@@ -495,7 +495,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                             return sched.switch_to_next_ready_or_park_cpu(cur);
                         }
                         sched.tasks[cur].ctx = saved;
-                        let still_pend = proc.workloop_kqueues.lock().get(&wl_id)
+                        let still_pend = proc.workloop_kqueues.read().get(&wl_id)
                             .map_or(false, |kq| !kq.try_consume_workloop_sync_wake(waiter_ident));
                         if still_pend && (ap_preempt::is_ap_preempt_session_active() || sched.has_other_active_or_timed_peers(cur)) {
                             let st = SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident };

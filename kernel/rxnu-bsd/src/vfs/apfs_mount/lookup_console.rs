@@ -417,6 +417,6 @@ impl RamFs {
     }
 
     pub fn captured_console_output(&self) -> Vec<u8> {
-        self.console_capture.lock().clone()
+        self.console_capture.read().clone()
     }
 }

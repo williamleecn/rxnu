@@ -21,6 +21,7 @@ pub mod consts;
 pub mod curve25519;
 pub mod curve25519_x25519_ed25519;
 pub mod esp_chachapoly_md5;
+pub mod nist_drbg_hmac_ctr_kbkdf;
 pub mod p256_ecdsa_verify;
 pub mod p384_ecdsa_verify;
 pub mod pbkdf2_hkdf_cmac;

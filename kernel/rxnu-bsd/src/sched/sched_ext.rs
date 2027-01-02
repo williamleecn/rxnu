@@ -129,7 +129,7 @@ impl SchedulerInner {
                     }
                 }
                 SchedProcState::BlockedWorkloopSync { wl_id, waiter_ident } => {
-                    let woke = t.proc.workloop_kqueues.lock().get(&wl_id)
+                    let woke = t.proc.workloop_kqueues.read().get(&wl_id)
                         .map_or(true, |kq| kq.try_consume_workloop_sync_wake(waiter_ident));
                     if woke {
                         t.ctx.rax = 0;

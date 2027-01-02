@@ -34,6 +34,7 @@ pub mod ipv6_pfsystem;
 pub mod lacp_rstp_syncookie_pacing_darwin25;
 pub mod mptcp_isakmp_ecn_pflog_darwin25;
 pub mod nd6_mld6_igmp_darwin25;
+pub mod net_kev_ifstatus_iff_ecmp_darwin25;
 pub mod pf;
 pub mod pf_consts;
 pub mod pfkeyv2_nat464_ntstat_darwin25;

@@ -285,7 +285,7 @@ fn preempt_page_fault_bridge(fault_va: u64, error_code: u64, cr3_phys: u64) -> b
 fn preempt_timer_bridge(ctx: &SavedRing3Context) -> PreemptDecision {
     if current_cpu_slot() == 0 {
         pump_hw_network_io();
-        let vfs_opt = CACHED_PREEMPT_ROOT_VFS.lock().as_ref().cloned();
+        let vfs_opt = CACHED_PREEMPT_ROOT_VFS.read().as_ref().cloned();
         if let Some(vfs) = vfs_opt {
             if vfs.poll_console_serial_rx() > 0 {
                 exit_reap::note_cross_proc_signal_posted();

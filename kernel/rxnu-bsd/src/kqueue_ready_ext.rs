@@ -206,7 +206,7 @@ impl KqueueInstance {
         if cached >= 0x1000 && (!changes.is_empty() || self.has_triggered()) {
             push_unique_u64(&mut addrs, cached);
         }
-        let g = self.notes.lock();
+        let g = self.notes.read();
         if !g.polled_keys.is_empty() {
             for &key in &g.polled_keys {
                 if key.0 == EVFILT_WORKLOOP {
@@ -245,7 +245,7 @@ impl KqueueInstance {
                 _ => {}
             }
         }
-        let g = self.notes.lock();
+        let g = self.notes.read();
         for &key in &g.polled_keys {
             let Some(kn) = g.get(&key) else {
                 continue;

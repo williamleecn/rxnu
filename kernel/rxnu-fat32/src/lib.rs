@@ -16,6 +16,7 @@ pub mod exfat_path_walker_spec;
 pub mod iso9660_eltorito_spec;
 pub mod iso9660_joliet_rockridge_spec;
 pub mod iso_udf_hybrid_bridge_spec;
+pub mod gpt_hybrid_mbr_sync_spec;
 pub mod lfn;
 pub mod udf_ecma167_spec;
 pub mod vfat_lfn_ucs2_shortname_spec;

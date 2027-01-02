@@ -60,6 +60,12 @@ struct AmfiTrustCacheCompat {
 
 impl AmfiTrustCacheCompat {
     #[inline]
+    pub(crate) fn read(&self) -> &Self {
+        self
+    }
+
+    #[inline]
+    #[allow(dead_code)]
     pub(crate) fn lock(&self) -> &Self {
         self
     }

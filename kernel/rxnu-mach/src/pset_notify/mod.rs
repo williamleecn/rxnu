@@ -316,7 +316,7 @@ impl IpcPort {
     #[inline]
     pub fn no_senders_receiver_pid(&self) -> u32 {
         self.no_senders_notify
-            .lock()
+            .read()
             .as_ref()
             .map_or(0, |(np, _)| np.receiver_pid())
     }

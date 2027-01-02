@@ -343,7 +343,7 @@ pub fn evaluate_csops_syscall(
         }
         CS_OPS_IDENTITY | CS_OPS_TEAMID => {
             let s = {
-                let g = target_sig.lock();
+                let g = target_sig.read();
                 if ops == CS_OPS_TEAMID { g.team_id.clone() } else { g.identity.clone() }
             };
             if ops == CS_OPS_TEAMID && s.trim().is_empty() {

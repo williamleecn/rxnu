@@ -13,6 +13,7 @@ pub mod launch_events_stream_spec;
 pub mod xpc_pipe_mach_service_router;
 pub mod jetsam_spawn_policy_spec;
 pub mod socket_machservice_activation_spec;
+pub mod launch_constraints_lwcr_eval_spec;
 pub mod plist;
 pub mod xpc_wire;
 

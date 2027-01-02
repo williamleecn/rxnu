@@ -20,6 +20,7 @@ pub mod bank_atm_arcade_darwin25;
 pub mod exclaves_kpc_iotrace_darwin25;
 pub mod vm_fault_pageout_upl_darwin25;
 pub mod ipc_hash_kmsg_notify_right_darwin25;
+pub mod sched_clutch_amp_rt_hygiene_darwin25;
 pub mod types;
 pub mod vm;
 pub mod vm_compressor_wkdm_lz4_darwin25;

@@ -175,7 +175,7 @@ impl SchedulerInner {
     pub(crate) fn remove_workq_pool_binding(&mut self, proc: &BsdProcess, tid: u64) {
         if let Some(b) = self.workq_pool.remove(&tid) {
             if let WorkqOwner::Workloop(kqid) = b.owner {
-                if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                if let Some(kq) = proc.workloop_kqueues.read().get(&kqid).cloned() {
                     kq.clear_bound_servicer_tid(tid);
                     kq.retire_uncontested_in_flight_oneshots_for_tid(tid);
                 }
@@ -242,7 +242,7 @@ impl SchedulerInner {
                     best = Some(best.map_or(d, |cur| cur.min(d)));
                 }
             }
-            for (&kqid, kq) in proc.workloop_kqueues.lock().iter() {
+            for (&kqid, kq) in proc.workloop_kqueues.read().iter() {
                 if !owners.has_workloop(proc.pid, kqid) {
                     if let Some(d) = kq.earliest_timer_deadline_ns() {
                         best = Some(best.map_or(d, |cur| cur.min(d)));
@@ -546,13 +546,13 @@ impl SchedulerInner {
         let proc_ref = &self.tasks[task_idx].proc;
         if let WorkqOwner::Workloop(old_id) = prev_owner {
             if owner != WorkqOwner::Workloop(old_id) {
-                if let Some(kq) = proc_ref.workloop_kqueues.lock().get(&old_id).cloned() {
+                if let Some(kq) = proc_ref.workloop_kqueues.read().get(&old_id).cloned() {
                     kq.clear_bound_servicer_tid(tid);
                 }
             }
         }
         if let WorkqOwner::Workloop(new_id) = owner {
-            if let Some(kq) = proc_ref.workloop_kqueues.lock().get(&new_id).cloned() {
+            if let Some(kq) = proc_ref.workloop_kqueues.read().get(&new_id).cloned() {
                 kq.set_bound_servicer_tid(tid);
             }
         }

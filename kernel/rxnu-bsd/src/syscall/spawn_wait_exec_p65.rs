@@ -145,7 +145,7 @@ impl XnuSyscallRouter {
                     return Ok(0);
                 }
                 proc.vfs.shared_region_telemetry.record_check();
-                let local_sr = proc.shared_region.lock().clone();
+                let local_sr = proc.shared_region.read().clone();
                 if local_sr.mapped_start_address.is_some() {
                     let mut vm = proc.task.vm.lock();
                     local_sr.check_np(&mut vm, frame.arg0_rdi)?;
@@ -238,7 +238,7 @@ impl XnuSyscallRouter {
                     }
                     *proc.shared_region.lock() = installed_sr;
                 } else if is_native || proc.vfs.mounted_hfsplus_root().is_some() {
-                    let mut local_sr = proc.shared_region.lock().clone();
+                    let mut local_sr = proc.shared_region.read().clone();
                     {
                         let mut caller_vm = proc.task.vm.lock();
                         local_sr.map_and_slide_2_np_direct(

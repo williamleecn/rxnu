@@ -15,7 +15,7 @@ mod fs_ops_p62;
 #[inline]
 fn resolve_ctty_alias(proc: &BsdProcess, path: String) -> String {
     if path == "/dev/tty" {
-        if let Some(ctty) = proc.ctty_dev.lock().clone() {
+        if let Some(ctty) = proc.ctty_dev.read().clone() {
             return ctty;
         }
     }

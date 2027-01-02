@@ -166,7 +166,7 @@ impl UserClient for AppleMobileFileIntegrityUserClient {
             }
             K_AMFI_GET_TRUST_STATE => {
                 args.scalars_out
-                    .push(self.inner.trusted_cdhashes.lock().len() as u64);
+                    .push(self.inner.trusted_cdhashes.read().len() as u64);
                 args.scalars_out
                     .push(self.inner.verified_binaries.load(Ordering::Acquire));
                 args.scalars_out.push(HOST_AMFID_PORT as u64);
@@ -191,7 +191,7 @@ impl ServiceInstance for AppleMobileFileIntegrityService {
         out.insert("AMFIAllowNonPlatform", OsValue::Bool(true));
         out.insert(
             "TrustedCdHashes",
-            OsValue::u64(self.inner.trusted_cdhashes.lock().len() as u64),
+            OsValue::u64(self.inner.trusted_cdhashes.read().len() as u64),
         );
         out.insert(
             "VerifiedBinaries",

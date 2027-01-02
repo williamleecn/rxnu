@@ -154,7 +154,7 @@ pub(super) fn evaluate_non_kern_sysctl_mib(
         (6, 112) => Ok((1_000_000_000u64.to_le_bytes().to_vec(), true)),
         (6, 113) => Ok((0u32.to_le_bytes().to_vec(), true)),
         (6, 114) => {
-            let g = SYSCTL_HW_MEMPATH.lock();
+            let g = SYSCTL_HW_MEMPATH.read();
             if g.is_empty() {
                 Ok((b"\0".to_vec(), false))
             } else {

@@ -23,6 +23,7 @@ pub mod dyld_exports_trie_funcstarts;
 pub mod macho_lcnote_linkeropt_atom;
 pub mod dyld_shared_cache_slide_spec;
 pub mod dyld_subcache_chained_matrix_spec;
+pub mod universal2_arch_grading_spec;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

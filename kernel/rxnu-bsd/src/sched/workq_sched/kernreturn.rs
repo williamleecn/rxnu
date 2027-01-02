@@ -34,7 +34,7 @@ impl SchedulerInner {
         if wq_ready {
             return true;
         }
-        let wl = proc.workloop_kqueues.lock();
+        let wl = proc.workloop_kqueues.read();
         if wl.is_empty() {
             return false;
         }
@@ -224,7 +224,7 @@ impl SchedulerInner {
                 }
             }
             {
-                let wl = p.workloop_kqueues.lock();
+                let wl = p.workloop_kqueues.read();
                 for (&kqid, kq) in wl.iter() {
                     if kq.has_triggered() {
                         has_triggered = true;
@@ -471,7 +471,7 @@ impl SchedulerInner {
 
                 match prev_owner {
                     WorkqOwner::Workloop(kqid) => {
-                        if let Some(kq) = proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                        if let Some(kq) = proc.workloop_kqueues.read().get(&kqid).cloned() {
                             kq.clear_bound_servicer_tid(cur_tid);
                             kq.finish_upcall_in_flight_oneshots_for_tid(cur_tid);
                         }

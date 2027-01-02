@@ -541,7 +541,7 @@ impl SchedulerInner {
                         self.tasks[s.task_idx].state = SchedProcState::ParkedWorkq;
                         if let Some(b) = self.workq_pool.get_mut(&s.tid) {
                             if let crate::sched::workq_sched::WorkqOwner::Workloop(kqid) = b.owner {
-                                if let Some(kq) = self.tasks[s.task_idx].proc.workloop_kqueues.lock().get(&kqid).cloned() {
+                                if let Some(kq) = self.tasks[s.task_idx].proc.workloop_kqueues.read().get(&kqid).cloned() {
                                     kq.clear_bound_servicer_tid(s.tid);
                                 }
                             }

@@ -276,6 +276,11 @@ impl WorkloopKqueueTable {
     }
 
     #[inline]
+    pub fn read(&self) -> WorkloopKqueueGuard<'_> {
+        self.lock()
+    }
+
+    #[inline]
     pub fn lock(&self) -> WorkloopKqueueGuard<'_> {
         WorkloopKqueueGuard {
             table: self,

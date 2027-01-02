@@ -543,7 +543,7 @@ impl KqueueInstance {
         flags: u16,
         require_in_flight_oneshot: bool,
     ) -> Result<Option<(rxnu_mach::kmsg::QueuedKmsg, PortName, u64)>, ()> {
-        let g = self.notes.lock();
+        let g = self.notes.read();
         let is_udata_specific = (flags & EV_UDATA_SPECIFIC) != 0;
         let is_dispatch = (flags & EV_DISPATCH) != 0;
         let is_oneshot = (flags & EV_ONESHOT) != 0;

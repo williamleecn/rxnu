@@ -288,7 +288,7 @@ pub fn format_rxnu_sched_exit_summary_for_proc(
     };
     let mut out = alloc::format!("PID\tCOMM (procs={})\n", procs.len());
     for (pid, comm_lock) in procs {
-        let comm = comm_lock.lock().clone();
+        let comm = comm_lock.read().clone();
         let _ = writeln!(out, "{}\t{}", pid, comm);
     }
     let ((ring, total), stderr_snap) = snapshot_diag_rings();

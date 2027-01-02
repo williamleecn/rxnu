@@ -176,7 +176,7 @@ pub fn apply_darwin24_posix_spawn_to_child(
                 let cur_cwd = child.cwd.read().clone();
                 let mut abs = resolve_cwd_path(&cur_cwd, path)?;
                 if abs == "/dev/tty" {
-                    if let Some(ctty) = child.ctty_dev.lock().clone() {
+                    if let Some(ctty) = child.ctty_dev.read().clone() {
                         abs = ctty;
                     }
                 }

@@ -22,6 +22,7 @@ pub mod extents_overflow_spec;
 pub mod finder_info_posix_perm_spec;
 pub mod hardlink_private_dir_spec;
 pub mod hotfiles_journal_spec;
+pub mod hfsx_binary_casefold_catalog_spec;
 pub mod journal_replay_engine_spec;
 pub mod mdb_wrapper_fsck_spec;
 mod path_io;

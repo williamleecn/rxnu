@@ -196,7 +196,7 @@ impl RamFs {
         let gid = meta.gid.load(Ordering::Acquire);
         let fds_arc = meta.fds.upgrade().ok_or(Errno::Ebadf)?;
         let (pfi, vfs_entry, st_info, path_str, rdev) = {
-            let fg = fds_arc.lock();
+            let fg = fds_arc.read();
             let ent = fg.table.get(&fd).ok_or(Errno::Ebadf)?;
             let fdt = fdtype_for_entry(&ent.file.entry);
             let pfi = encode_proc_fileinfo(ent, fdt);

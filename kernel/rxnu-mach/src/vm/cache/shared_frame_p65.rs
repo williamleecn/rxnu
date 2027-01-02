@@ -117,7 +117,7 @@ pub(crate) fn try_promote_sim_bytes_to_immutable_pool(bytes: &Arc<[u8; PAGE_SIZE
 
 #[inline]
 pub(crate) fn copy_from_immutable_sim_frame(sim_pa: u64, in_page_off: usize, dst: &mut [u8]) -> bool {
-    let pool = IMMUTABLE_RO_SIM_POOL.lock();
+    let pool = IMMUTABLE_RO_SIM_POOL.read();
     let Some(bytes) = pool.get(&(sim_pa & !0xFFFu64)) else {
         return false;
     };
@@ -126,7 +126,7 @@ pub(crate) fn copy_from_immutable_sim_frame(sim_pa: u64, in_page_off: usize, dst
 }
 
 pub(crate) fn clone_immutable_sim_frame_box(sim_pa: u64) -> Option<Box<[u8; PAGE_SIZE]>> {
-    let pool = IMMUTABLE_RO_SIM_POOL.lock();
+    let pool = IMMUTABLE_RO_SIM_POOL.read();
     let bytes = pool.get(&(sim_pa & !0xFFFu64))?;
     Some(Box::new(**bytes))
 }
