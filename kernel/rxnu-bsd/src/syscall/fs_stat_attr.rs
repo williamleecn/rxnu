@@ -90,7 +90,7 @@ impl XnuSyscallRouter {
                 let norm = copyin_uncollapsed_cwd_path(proc, frame.arg0_rdi)?;
                 let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
                 let info = if let Some(target_fd) = crate::vfs::parse_dev_fd_path(&canon) {
-                    proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?
+                    proc.fds.read().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?
                 } else {
                     proc.vfs.stat_path_ex(&canon, false)?
                 };
@@ -125,7 +125,7 @@ impl XnuSyscallRouter {
                     (flag & (AT_SYMLINK_NOFOLLOW_DARWIN | AT_SYMLINK_NOFOLLOW_ANY_DARWIN)) == 0;
                 let canon = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
                 let info = if let Some(target_fd) = crate::vfs::parse_dev_fd_path(&canon) {
-                    proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?
+                    proc.fds.read().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?
                 } else {
                     proc.vfs.stat_path_ex(&canon, false)?
                 };
@@ -141,7 +141,7 @@ impl XnuSyscallRouter {
             SYS_FSTAT64 | SYS_FSTAT64_EXTENDED | SYS_FSTAT | SYS_FSTAT_EXTENDED => {
                 let fd = frame.arg0_rdi as i32;
                 let (mut info, fd_path_opt) = {
-                    let fds = proc.fds.lock();
+                    let fds = proc.fds.read();
                     (fds.stat_fd_ex(fd)?, fds.get_fd_path(fd).ok())
                 };
                 let canon_opt = fd_path_opt.as_deref().map(|p| {
@@ -198,7 +198,7 @@ impl XnuSyscallRouter {
             SYS_FSTATFS64 | SYS_FSTATFS => {
                 let fd = frame.arg0_rdi as i32;
                 let p = {
-                    let fds = proc.fds.lock();
+                    let fds = proc.fds.read();
                     let _ = fds.stat_fd_ex(fd)?;
                     fds.get_fd_path(fd).unwrap_or_else(|_| String::from("/"))
                 };
@@ -253,7 +253,7 @@ impl XnuSyscallRouter {
                 let (norm, alist_va, buf_va, buf_sz, opts) = if num == SYS_GETATTRLIST {
                     (copyin_cwd_path(proc, frame.arg0_rdi)?, frame.arg1_rsi, frame.arg2_rdx, frame.arg3_r10 as usize, frame.arg4_r8)
                 } else if num == SYS_FGETATTRLIST {
-                    (proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?, frame.arg1_rsi, frame.arg2_rdx, frame.arg3_r10 as usize, frame.arg4_r8)
+                    (proc.fds.read().get_fd_path(frame.arg0_rdi as i32)?, frame.arg1_rsi, frame.arg2_rdx, frame.arg3_r10 as usize, frame.arg4_r8)
                 } else {
                     (copyin_dirfd_path(proc, frame.arg0_rdi as i32, frame.arg1_rsi)?, frame.arg2_rdx, frame.arg3_r10, frame.arg4_r8 as usize, frame.arg5_r9)
                 };
@@ -282,7 +282,7 @@ impl XnuSyscallRouter {
             SYS_FSETATTRLIST => {
                 let fd = frame.arg0_rdi as i32;
                 let p_opt = {
-                    let fds = proc.fds.lock();
+                    let fds = proc.fds.read();
                     let _ = fds.stat_fd_ex(fd)?;
                     fds.get_fd_path(fd).ok()
                 };
@@ -307,7 +307,7 @@ impl XnuSyscallRouter {
                 let mut raw_al = [0u8; crate::vfs::attrlist::AttrListReq::SIZE];
                 proc.task.vm.lock().read_user_into(frame.arg1_rsi, &mut raw_al).map_err(Errno::from_kern_return)?;
                 let alp = crate::vfs::attrlist::AttrListReq::decode(&raw_al)?;
-                let (packed, count) = proc.fds.lock().read_getattrlistbulk(
+                let (packed, count) = proc.fds.read().read_getattrlistbulk(
                     frame.arg0_rdi as i32,
                     &alp,
                     frame.arg3_r10 as usize,
@@ -348,12 +348,12 @@ impl XnuSyscallRouter {
                     crate::fd_dup_close_range_p74::F_DUP2FD | crate::fd_dup_close_range_p74::F_DUP2FD_CLOEXEC => {
                         crate::fd_dup_close_range_p74::bsd_fcntl_dup2fd_p74(proc, fd, cmd, arg)
                     }
-                    F_GETFD => Ok(proc.fds.lock().get_cloexec_flags(fd)? as i64),
+                    F_GETFD => Ok(proc.fds.read().get_cloexec_flags(fd)? as i64),
                     F_SETFD => {
                         proc.fds.lock().set_cloexec_flags(fd, arg as u32)?;
                         Ok(0)
                     }
-                    F_GETFL => Ok(proc.fds.lock().get_fd_flags(fd)? as i64),
+                    F_GETFL => Ok(proc.fds.read().get_fd_flags(fd)? as i64),
                     F_SETFL => {
                         proc.fds.lock().set_fd_flags(fd, arg as i32)?;
                         Ok(0)
@@ -376,18 +376,18 @@ impl XnuSyscallRouter {
                     | F_GETPROTECTIONLEVEL
                     | F_ATTRIBUTION_TAG => handle_fcntl_dataprotect_or_attrtag(proc, fd, cmd, arg),
                     crate::macos_cli_go_py_consts::F_SETNOSIGPIPE_DARWIN => {
-                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        let _ = proc.fds.read().get_fd_flags(fd)?;
                         crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
                             .set_fd_nosigpipe(proc.pid, fd, (arg as i32) != 0);
                         Ok(0)
                     }
                     crate::macos_cli_go_py_consts::F_GETNOSIGPIPE_DARWIN => {
-                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        let _ = proc.fds.read().get_fd_flags(fd)?;
                         Ok(crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
                             .get_fd_nosigpipe(proc.pid, fd) as i64)
                     }
                     F_GETPATH | F_GETPATH_NOFIRMLINK => {
-                        let raw_p = proc.fds.lock().get_fd_path(fd)?;
+                        let raw_p = proc.fds.read().get_fd_path(fd)?;
                         let p = if cmd == F_GETPATH_NOFIRMLINK { proc.vfs.getpath_nofirmlink(&raw_p) } else { raw_p };
                         let mut bytes = p.into_bytes();
                         bytes.push(0);
@@ -402,7 +402,7 @@ impl XnuSyscallRouter {
                         super::fs_stat_attr_fcntl::handle_fcntl_addfilesigs(proc, fd, cmd, arg)
                     }
                     F_SPECULATIVE_READ => {
-                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        let _ = proc.fds.read().get_fd_flags(fd)?;
                         if arg == 0 {
                             return Err(Errno::Efault);
                         }
@@ -433,11 +433,11 @@ impl XnuSyscallRouter {
                     | F_NOCACHE
                     | F_GLOBAL_NOCACHE
                     | F_SINGLE_WRITER => {
-                        let _ = proc.fds.lock().get_fd_flags(fd)?;
+                        let _ = proc.fds.read().get_fd_flags(fd)?;
                         Ok(0)
                     }
                     F_FULLFSYNC | F_BARRIERFSYNC => {
-                        let disk_opt = proc.fds.lock().fsync_target(fd)?;
+                        let disk_opt = proc.fds.read().fsync_target(fd)?;
                         match disk_opt {
                             Some(disk) => disk.flush_backing()?,
                             None => proc.vfs.flush_mounted_volumes()?,

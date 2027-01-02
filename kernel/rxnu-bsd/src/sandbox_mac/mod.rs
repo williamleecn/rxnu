@@ -50,7 +50,7 @@ fn resolve_dirfd_user_path_for_mac(
     let base = if dirfd == -2 {
         proc.cwd.read().clone()
     } else {
-        proc.fds.lock().get_fd_path(dirfd).ok()?
+        proc.fds.read().get_fd_path(dirfd).ok()?
     };
     let abs = resolve_cwd_path(&base, &raw).ok()?;
     Some(canonicalize_seatbelt_path(&abs))

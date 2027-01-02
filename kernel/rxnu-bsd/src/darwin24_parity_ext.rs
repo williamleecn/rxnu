@@ -28,7 +28,7 @@ impl Darwin24ParitySubsystem {
         if name == MACH_PORT_NULL || name == MACH_PORT_DEAD || guard == 0 {
             return KernReturn::InvalidArgument.code() as i64;
         }
-        let port_obj = match proc.task.ipc.lock().lookup_receive_or_send(PortName(name)) {
+        let port_obj = match proc.task.ipc.read().lookup_receive_or_send(PortName(name)) {
             Ok(p) => p,
             Err(kr) => return kr.code() as i64,
         };
@@ -143,7 +143,7 @@ impl Darwin24ParitySubsystem {
     pub fn handle_trap_port_deallocate(&self, proc: &BsdProcess, frame: &SyscallFrame) -> i64 {
         let name = PortName(frame.arg1_rsi as u32);
         let (live_kuid, only_receive) = {
-            let ipc = proc.task.ipc.lock();
+            let ipc = proc.task.ipc.read();
             let kuid = ipc.lookup_any_port(name).ok().map(|p| p.kuid());
             let only_rcv = ipc.port_type_mask(name).ok() == Some(0x0002_0000);
             (kuid, only_rcv)
@@ -180,8 +180,7 @@ impl Darwin24ParitySubsystem {
         let guard = frame.arg3_r10;
         let live_kuid = proc
             .task
-            .ipc
-            .lock()
+            .ipc.read()
             .lookup_any_port(name)
             .ok()
             .map(|p| p.kuid());
@@ -209,7 +208,7 @@ impl Darwin24ParitySubsystem {
         }
         match self.unguard_port_raw(proc.pid, name, guard) {
             Ok(()) => {
-                if let Ok(port_obj) = proc.task.ipc.lock().lookup_receive_or_send(PortName(name)) {
+                if let Ok(port_obj) = proc.task.ipc.read().lookup_receive_or_send(PortName(name)) {
                     port_obj.set_context(0);
                     port_obj.clear_status_flags(0x02 | 0x04 | 0x40);
                 }

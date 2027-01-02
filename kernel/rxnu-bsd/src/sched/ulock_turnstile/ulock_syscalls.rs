@@ -66,7 +66,7 @@ fn resolve_unfair_lock_owner_tid(
     }
     let port_name = PortName(owner_word | 0x3);
     if owner_pid_hint == 0 || owner_pid_hint == proc.pid {
-        if let Ok(p) = proc.task.ipc.lock().lookup_receive_or_send(port_name) {
+        if let Ok(p) = proc.task.ipc.read().lookup_receive_or_send(port_name) {
             if let KernelObject::Thread { tid, .. } = p.kobject() {
                 if *tid != caller_tid {
                     return Some(*tid);
@@ -88,7 +88,7 @@ fn resolve_unfair_lock_owner_tid(
                     continue;
                 }
                 if checked_len < checked.len() { checked[checked_len] = p_pid; checked_len += 1; }
-                if let Ok(p) = t.proc.task.ipc.lock().lookup_receive_or_send(port_name) {
+                if let Ok(p) = t.proc.task.ipc.read().lookup_receive_or_send(port_name) {
                     if let KernelObject::Thread { tid, .. } = p.kobject() {
                         if *tid != caller_tid { return Some(*tid); }
                     }
@@ -386,7 +386,7 @@ pub(crate) fn handle_ulock_wake(frame: &SyscallFrame) -> SyscallAction {
         };
         let target_tid = if wake_thread_flag {
             let pname = PortName(frame.arg2_rdx as u32);
-            let resolved = proc.task.ipc.lock().lookup_receive_or_send(pname).ok().and_then(|p| match p.kobject() {
+            let resolved = proc.task.ipc.read().lookup_receive_or_send(pname).ok().and_then(|p| match p.kobject() {
                 KernelObject::Thread { tid, .. } => Some(*tid),
                 _ => None,
             });

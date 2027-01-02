@@ -86,7 +86,7 @@ pub fn lookup_voucher_port_in_task(
     task: &MachTaskContext,
     name: PortName,
 ) -> Result<Arc<IpcVoucherObject>, KernReturn> {
-    let port = task.ipc.lock().lookup_receive_or_send(name)?;
+    let port = task.ipc.read().lookup_receive_or_send(name)?;
     voucher_from_ipc_port(&port)
 }
 
@@ -152,7 +152,7 @@ pub fn extract_voucher_attr_recipe_trap(
     voucher_name: PortName,
     key: u32,
 ) -> Result<Vec<u8>, KernReturn> {
-    let port = task.ipc.lock().lookup_send(voucher_name)?;
+    let port = task.ipc.read().lookup_send(voucher_name)?;
     if let KernelObject::Voucher(ref raw) = *port.kobject() {
         GLOBAL_VOUCHER_TABLE.record_extract_op();
         return Ok(raw.as_ref().clone());

@@ -255,7 +255,7 @@ impl ConnectxSubsystem {
         proc: &BsdProcess,
         fd: i32,
     ) -> BsdResult<(ConnectxSocketTarget, bool)> {
-        let fg = proc.fds.lock();
+        let fg = proc.fds.read();
         if let Some(vid) = fg.get_vsock_id(fd) {
             return Ok((ConnectxSocketTarget::Vsock(vid), fg.is_fd_nonblocking(fd)));
         }

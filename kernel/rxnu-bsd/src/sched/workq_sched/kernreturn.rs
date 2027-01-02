@@ -26,7 +26,7 @@ impl SchedulerInner {
             let wq_kq = proc.workq_kqueue.read();
             match wq_kq.may_have_ready_events_lockfree(now_ns) {
                 Some(v) => v,
-                None => wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns),
+                None => wq_kq.may_have_ready_events(&proc.task.ipc.read(), now_ns),
             }
         } else {
             false
@@ -52,7 +52,7 @@ impl SchedulerInner {
         if !need_ipc {
             return false;
         }
-        let ipc = proc.task.ipc.lock();
+        let ipc = proc.task.ipc.read();
         wl.iter().any(|(&kqid, kq)| {
             !owners.has_workloop(proc.pid, kqid) && kq.may_have_ready_events(&ipc, now_ns)
         })
@@ -241,7 +241,7 @@ impl SchedulerInner {
             }
             min_wq_dl = min_wq_dl.min(p_min_dl);
             if pumped == 0 && !has_triggered && !owners.has_any_owner(p.pid) {
-                if let Some(mk_dl) = p.task.ipc.lock().next_mk_timer_deadline_ns() {
+                if let Some(mk_dl) = p.task.ipc.read().next_mk_timer_deadline_ns() {
                     p_min_dl = p_min_dl.min(mk_dl);
                     min_wq_dl = min_wq_dl.min(mk_dl);
                 }
@@ -395,7 +395,7 @@ impl SchedulerInner {
                         };
                         if let Some(kq) = target_kq {
                             let err_ready = {
-                                let fds_guard = proc.fds.lock();
+                                let fds_guard = proc.fds.read();
                                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                                 let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
                                 let vpath_cb =
@@ -404,7 +404,7 @@ impl SchedulerInner {
                                     proc.task.vm.lock().read_user_u64(uaddr).ok()
                                 };
                                 kq.process_qos_with_vnode_sock(
-                                    &proc.task.ipc.lock(),
+                                    &proc.task.ipc.read(),
                                     Some(&poll_cb),
                                     Some(&sock_cb),
                                     Some(&vpath_cb),

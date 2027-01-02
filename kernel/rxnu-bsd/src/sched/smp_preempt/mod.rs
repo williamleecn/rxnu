@@ -275,7 +275,7 @@ pub(in crate::sched) fn materialize_worker_machport_kevents(
                 }
                 Err((unconsumed_qmsg, needed_len)) => {
                     if (rcv_opts & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
-                        if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(member_port) {
+                        if let Ok(port) = proc.task.ipc.read().lookup_receive_or_send(member_port) {
                             port.requeue_kmsg_front(unconsumed_qmsg);
                         }
                     }

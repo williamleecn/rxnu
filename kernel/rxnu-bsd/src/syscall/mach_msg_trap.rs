@@ -139,8 +139,7 @@ impl XnuSyscallRouter {
                     let active_tid = self.current_active_tid().unwrap_or_else(|| proc.main_tid());
                     let explicit_voucher = if hdr.msgh_voucher_port != 0 {
                         proc.task
-                            .ipc
-                            .lock()
+                            .ipc.read()
                             .lookup_receive_or_send(rxnu_mach::PortName(hdr.msgh_voucher_port))
                             .ok()
                     } else {
@@ -148,7 +147,7 @@ impl XnuSyscallRouter {
                     };
                     let _ = rxnu_mach::voucher::propagate_kmsg_voucher(active_tid, explicit_voucher.as_ref());
 
-                    let dest_port_res = proc.task.ipc.lock().lookup_receive_or_send(hdr.msgh_remote_port);
+                    let dest_port_res = proc.task.ipc.read().lookup_receive_or_send(hdr.msgh_remote_port);
                     if is_native_ipc && dest_port_res.is_err() {
                         return 0x1000_0003i64; // MACH_SEND_INVALID_DEST
                     }
@@ -222,8 +221,7 @@ impl XnuSyscallRouter {
                                 if trailer_cap >= 60 {
                                     let pctx = proc
                                         .task
-                                        .ipc
-                                        .lock()
+                                        .ipc.read()
                                         .lookup_receive_or_send(rcv_port)
                                         .map_or(0, |p| p.context());
                                     trailer[52..60].copy_from_slice(&pctx.to_le_bytes());
@@ -262,7 +260,7 @@ impl XnuSyscallRouter {
                         Err((unconsumed_qmsg, needed_len)) => {
                             if is_native_ipc {
                                 if (options & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
-                                    if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(actual_member_port) {
+                                    if let Ok(port) = proc.task.ipc.read().lookup_receive_or_send(actual_member_port) {
                                         port.requeue_kmsg_front(unconsumed_qmsg);
                                     }
                                     let mut vm = proc.task.vm.lock();

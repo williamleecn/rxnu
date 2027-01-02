@@ -27,7 +27,7 @@ fn recvfrom_blocking_aware(
     is_native: bool,
     dontwait: bool,
 ) -> BsdResult<(usize, Option<SockAddrIn>)> {
-    let is_nb = dontwait || proc.fds.lock().is_fd_nonblocking(fd);
+    let is_nb = dontwait || proc.fds.read().is_fd_nonblocking(fd);
     match proc.vfs.net_stack.recvfrom(sid, kbuf) {
         Ok(res) => return Ok(res),
         Err(rxnu_net::NetError::WouldBlock)
@@ -55,7 +55,7 @@ pub(super) fn handle_sys_sendmsg(
 ) -> BsdResult<i64> {
     let fd = frame.arg0_rdi as i32;
     let msg_va = frame.arg1_rsi;
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     let is_v6 = proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid);
     let (payload, raw_name_opt, passed_fds) = {
         let mut vm = proc.task.vm.lock();
@@ -145,7 +145,7 @@ pub(super) fn handle_sys_sendmsg(
     };
     let open_files = if !passed_fds.is_empty() {
         let mut files = Vec::with_capacity(passed_fds.len());
-        let fg = proc.fds.lock();
+        let fg = proc.fds.read();
         for pfd in passed_fds {
             files.push(fg.clone_open_file_for_ipc(pfd)?);
         }
@@ -225,7 +225,7 @@ pub(super) fn handle_sys_recvfrom(
     let len = (frame.arg2_rdx as usize).min(65536);
     let from_va = frame.arg4_r8;
     let fromlen_va = frame.arg5_r9;
-    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+    let vid_opt = proc.fds.read().get_vsock_id(fd);
     if let Some(vid) = vid_opt {
         let mut kbuf = vec![0u8; len];
         let n = proc.vfs.vsock.recv_stream(vid, &mut kbuf)?;
@@ -238,7 +238,7 @@ pub(super) fn handle_sys_recvfrom(
         }
         return Ok(n as i64);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     let mut kbuf = vec![0u8; len];
     if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
         let (n, peer6_opt) = proc

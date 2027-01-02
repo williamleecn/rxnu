@@ -249,11 +249,11 @@ pub fn validate_bind_args_p68(frame: &SyscallFrame) -> BsdResult<usize> {
 pub fn handle_sys_listen_p68(proc: &Arc<BsdProcess>, frame: &SyscallFrame) -> BsdResult<i64> {
     let fd = frame.arg0_rdi as i32;
     let backlog = clamp_listen_backlog(frame.arg1_rsi as i32);
-    if let Some(vid) = proc.fds.lock().get_vsock_id(fd) {
+    if let Some(vid) = proc.fds.read().get_vsock_id(fd) {
         proc.vfs.vsock.listen(vid, backlog)?;
         return Ok(0);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     proc.vfs
         .net_stack
         .listen(sid)
@@ -270,12 +270,12 @@ pub fn handle_sys_getpeername_p68(proc: &Arc<BsdProcess>, frame: &SyscallFrame) 
     if addr_va == 0 || len_va == 0 || addr_va >= USER_VA_LIMIT || len_va >= USER_VA_LIMIT {
         return Err(Errno::Efault);
     }
-    if let Some(vid) = proc.fds.lock().get_vsock_id(fd) {
+    if let Some(vid) = proc.fds.read().get_vsock_id(fd) {
         let enc = proc.vfs.vsock.getpeername(vid)?;
         ConnectxSubsystem::write_clamped_sockaddr(proc, addr_va, len_va, &enc)?;
         return Ok(0);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     let wire = proc
         .vfs
         .net_stack

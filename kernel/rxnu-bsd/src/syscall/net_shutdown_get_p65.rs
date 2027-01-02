@@ -42,7 +42,7 @@ pub(crate) fn handle_sys_getsockopt(
     let optname = frame.arg2_rdx as i32;
     let optval_va = frame.arg3_r10;
     let optlen_va = frame.arg4_r8;
-    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+    let vid_opt = proc.fds.read().get_vsock_id(fd);
     if let Some(vid) = vid_opt {
         let (rd_avail, _) = proc.vfs.vsock.poll_readiness(vid);
         let nosig = crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
@@ -95,7 +95,7 @@ pub(crate) fn handle_sys_getsockopt(
         ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
         return Ok(0);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     if level == rxnu_net::SOL_SOCKET_DARWIN
         && crate::net_tracker_qos_consts::is_darwin_private_sockopt(optname)
     {
@@ -228,7 +228,7 @@ pub(crate) fn handle_sys_getsock_or_peer_name(
     let fd = frame.arg0_rdi as i32;
     let addr_va = frame.arg1_rsi;
     let len_va = frame.arg2_rdx;
-    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+    let vid_opt = proc.fds.read().get_vsock_id(fd);
     if let Some(vid) = vid_opt {
         let enc = if num == SYS_GETSOCKNAME {
             proc.vfs.vsock.getsockname(vid)?
@@ -238,7 +238,7 @@ pub(crate) fn handle_sys_getsock_or_peer_name(
         ConnectxSubsystem::write_clamped_sockaddr(proc, addr_va, len_va, &enc)?;
         return Ok(0);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     let wire = if num == SYS_GETSOCKNAME {
         proc.vfs.net_stack.getsockname_wire(sid)
     } else {
@@ -255,13 +255,13 @@ pub(crate) fn handle_sys_getsock_or_peer_name(
 pub(crate) fn handle_sys_shutdown(proc: &Arc<BsdProcess>, frame: &SyscallFrame) -> BsdResult<i64> {
     let fd = frame.arg0_rdi as i32;
     let how = frame.arg1_rsi as i32;
-    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+    let vid_opt = proc.fds.read().get_vsock_id(fd);
     if let Some(vid) = vid_opt {
         proc.vfs.vsock.shutdown(vid, how)?;
         crate::sched::note_sched_async_wake();
         return Ok(0);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     proc.vfs
         .net_stack
         .shutdown_how(sid, how)

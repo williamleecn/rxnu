@@ -15,7 +15,7 @@ mod block_dev_p65;
 use alloc::string::String;
 use alloc::sync::Arc;
 use bus_xhci::XhciController;
-use consts::*;
+pub use consts::*;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rio_kit::ServiceInstance;
 use rxnu_hal::sync::IrqRwLock;

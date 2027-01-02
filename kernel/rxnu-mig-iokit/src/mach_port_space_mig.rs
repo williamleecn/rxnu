@@ -23,7 +23,7 @@ impl IokitMigServer {
         let res = match req_hdr.msgh_id {
             // `mach_port_names` (`MIG 3200`)
             3200 => {
-                let (names, types) = target.ipc.lock().port_names_and_types();
+                let (names, types) = target.ipc.read().port_names_and_types();
                 let cnt = names.len() as u32;
                 let mut n_bytes = Vec::with_capacity(names.len() * 4);
                 let mut t_bytes = Vec::with_capacity(types.len() * 4);
@@ -168,7 +168,7 @@ impl IokitMigServer {
                         KernReturn::InvalidValue,
                     )));
                 }
-                let port = match target.ipc.lock().lookup_receive_only(name) {
+                let port = match target.ipc.read().lookup_receive_only(name) {
                     Ok(p) => p,
                     Err(kr) => return Some(Ok(encode_mig_error_reply(req_hdr, kr))),
                 };
@@ -228,7 +228,7 @@ impl IokitMigServer {
                         KernReturn::MigBadArguments,
                     )));
                 };
-                match target.ipc.lock().lookup_receive_only(PortName(raw_p)) {
+                match target.ipc.read().lookup_receive_only(PortName(raw_p)) {
                     Ok(p) => {
                         p.set_make_send_count(mscount);
                         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
@@ -241,7 +241,7 @@ impl IokitMigServer {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 r.skip_ndr()?;
                 let pset_name = PortName(r.read_u32()?);
-                let members = target.ipc.lock().get_pset_members(pset_name)?;
+                let members = target.ipc.read().get_pset_members(pset_name)?;
                 let cnt = members.len() as u32;
                 let mut raw = Vec::with_capacity(members.len() * 4);
                 for m in members {
@@ -286,7 +286,7 @@ impl IokitMigServer {
                     let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE + 16);
                     r.skip_ndr()?;
                     let desired_name = PortName(r.read_u32()?);
-                    target.ipc.lock().check_insert_right_target(desired_name, pd.name)?;
+                    target.ipc.read().check_insert_right_target(desired_name, pd.name)?;
                     let inflight = copyin_port_right(&mut caller.ipc.lock(), pd.name, pd.disposition)
                         .map_err(|_| KernReturn::InvalidRight)?;
                     if let Some(ir) = inflight {
@@ -351,7 +351,7 @@ impl IokitMigServer {
                         KernReturn::MigBadArguments,
                     )));
                 };
-                match target.ipc.lock().lookup_receive_only(PortName(raw_p)) {
+                match target.ipc.read().lookup_receive_only(PortName(raw_p)) {
                     Ok(p) => {
                         p.set_seqno(seqno);
                         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
@@ -400,7 +400,7 @@ impl IokitMigServer {
                 let Ok(raw) = r.read_u32() else {
                     return Some(Ok(encode_mig_error_reply(req_hdr, KernReturn::MigBadArguments)));
                 };
-                match target.ipc.lock().lookup_receive_or_send(PortName(raw)) {
+                match target.ipc.read().lookup_receive_or_send(PortName(raw)) {
                     Ok(p) => Ok(Self::encode_single_u64_reply(req_hdr, p.context())),
                     Err(kr) => Ok(encode_mig_error_reply(req_hdr, kr)),
                 }
@@ -409,7 +409,7 @@ impl IokitMigServer {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 if r.skip_ndr().is_ok() {
                     if let (Ok(raw), Ok(ctx)) = (r.read_u32(), r.read_u64()) {
-                        if let Ok(p) = target.ipc.lock().lookup_receive_or_send(PortName(raw)) {
+                        if let Ok(p) = target.ipc.read().lookup_receive_or_send(PortName(raw)) {
                             p.set_context(ctx);
                         }
                     }
@@ -420,7 +420,7 @@ impl IokitMigServer {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 if r.skip_ndr().is_ok() {
                     if let Ok(raw) = r.read_u32() {
-                        if let Ok(p) = target.ipc.lock().lookup_receive_or_send(PortName(raw)) {
+                        if let Ok(p) = target.ipc.read().lookup_receive_or_send(PortName(raw)) {
                             p.set_context(0);
                         }
                     }
@@ -433,7 +433,7 @@ impl IokitMigServer {
                     if let (Ok(raw), Ok(_old_g), Ok(new_g)) =
                         (r.read_u32(), r.read_u64(), r.read_u64())
                     {
-                        if let Ok(p) = target.ipc.lock().lookup_receive_or_send(PortName(raw)) {
+                        if let Ok(p) = target.ipc.read().lookup_receive_or_send(PortName(raw)) {
                             p.set_context(new_g);
                         }
                     }
@@ -504,7 +504,7 @@ impl IokitMigServer {
             }
             // `mach_port_space_basic_info` (`MIG 3235`)
             3235 => {
-                let inuse = target.ipc.lock().port_names_and_types().0.len() as u32;
+                let inuse = target.ipc.read().port_names_and_types().0.len() as u32;
                 let info_words = [0xFF00_0000u32, 1024, 2048, inuse, 0, 0];
                 let mut out = Vec::with_capacity(60);
                 MachMsgHeaderWire {

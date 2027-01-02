@@ -305,7 +305,7 @@ impl PosixAioSubsystem {
         cb: &Aiocb64Wire,
     ) -> BsdResult<()> {
         let nbytes = Self::validate_rw_aiocb(cb)?;
-        let _ = proc.fds.lock().get_fd_flags(cb.aio_fildes)?;
+        let _ = proc.fds.read().get_fd_flags(cb.aio_fildes)?;
         let buf = if nbytes > 0 {
             proc.task
                 .vm

@@ -131,7 +131,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
     child_proc.umask.store(proc.current_umask(), Ordering::Release);
     let fd_res: crate::errno::BsdResult<()> = (|| {
         if let Some(ref d24_desc) = spawn_desc {
-            *child_proc.fds.lock() = proc.fds.lock().clone_all_for_posix_spawn();
+            *child_proc.fds.lock() = proc.fds.read().clone_all_for_posix_spawn();
             child_proc.fds.lock().set_owner_pid(child_proc.pid);
             let parent_cwd = proc.cwd.read().clone();
             *child_proc.cwd.lock() = parent_cwd;
@@ -139,7 +139,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
                 &proc, &child_proc, d24_desc, proc.current_umask(),
             )?;
         } else if raw_rdx > 0 && raw_rdx < 256 {
-            let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;
+            let inherited = proc.fds.read().clone_fd_entry(raw_rdx as i32)?;
             child_proc.fds.lock().install_inherited_fd(1, inherited)?;
         } else {
             child_proc.fds.lock().close_cloexec_on_exec();

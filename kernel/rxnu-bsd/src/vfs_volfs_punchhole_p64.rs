@@ -130,7 +130,7 @@ pub fn handle_fcntl_sparse_block_op(
     cmd: i32,
     arg: u64,
 ) -> BsdResult<i64> {
-    let flags = proc.fds.lock().get_fd_flags(fd)?;
+    let flags = proc.fds.read().get_fd_flags(fd)?;
     if arg < 0x1000 {
         return Err(Errno::Efault);
     }

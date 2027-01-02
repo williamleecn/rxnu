@@ -136,7 +136,7 @@ impl XnuSyscallRouter {
 
                 child.umask.store(proc.current_umask(), Ordering::Release);
                 if let Some(ref d24_desc) = spawn_desc {
-                    *child.fds.lock() = proc.fds.lock().clone_all_for_posix_spawn();
+                    *child.fds.lock() = proc.fds.read().clone_all_for_posix_spawn();
                     child.fds.lock().set_owner_pid(child.pid);
                     let parent_cwd = proc.cwd.read().clone();
                     *child.cwd.lock() = parent_cwd;
@@ -147,7 +147,7 @@ impl XnuSyscallRouter {
                         proc.current_umask(),
                     )?;
                 } else if raw_rdx > 0 && raw_rdx < 256 {
-                    let inherited = proc.fds.lock().clone_fd_entry(raw_rdx as i32)?;
+                    let inherited = proc.fds.read().clone_fd_entry(raw_rdx as i32)?;
                     child.fds.lock().install_inherited_fd(1, inherited)?;
                 } else {
                     child.fds.lock().close_cloexec_on_exec();

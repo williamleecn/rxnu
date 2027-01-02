@@ -122,7 +122,7 @@ impl XnuSyscallRouter {
                 }
 
                 let posix_shm_opt = if (flags & MAP_ANON) == 0 {
-                    proc.fds.lock().get_posix_shm(fd)
+                    proc.fds.read().get_posix_shm(fd)
                 } else {
                     None
                 };
@@ -165,7 +165,7 @@ impl XnuSyscallRouter {
                         .map_err(Errno::from_kern_return)?
                 } else {
                     let (source, reg_backing_opt, fd_open_flags, fd_path_opt) = {
-                        let fds_g = proc.fds.lock();
+                        let fds_g = proc.fds.read();
                         let fl = fds_g.get_fd_flags(fd)?;
                         let rb = fds_g.get_regular_file_backing(fd);
                         let src = fds_g.get_file_page_source(fd)?;

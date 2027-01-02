@@ -211,7 +211,7 @@ pub(in crate::syscall) fn resolve_dirfd_path(
         let cwd = proc.cwd.read().clone();
         return resolve_cwd_path(&cwd, raw_path);
     }
-    let base = proc.fds.lock().get_fd_path(dirfd)?;
+    let base = proc.fds.read().get_fd_path(dirfd)?;
     resolve_cwd_path(&base, raw_path)
 }
 

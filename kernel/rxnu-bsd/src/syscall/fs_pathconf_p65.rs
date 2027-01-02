@@ -17,7 +17,7 @@ fn copyin_path_or_fd(proc: &BsdProcess, va_or_fd: u64, by_path: bool) -> BsdResu
         let cwd = proc.cwd.read().clone();
         resolve_cwd_path(&cwd, &raw)
     } else {
-        proc.fds.lock().get_fd_path(va_or_fd as i32)
+        proc.fds.read().get_fd_path(va_or_fd as i32)
     }
 }
 
@@ -35,7 +35,7 @@ pub(crate) fn try_handle_xattr_pathconf_dirent(
             let data = if num == SYS_GETXATTR {
                 proc.vfs.get_xattr_checked(&path, &attr_name, opts)?
             } else {
-                proc.vfs.fget_xattr_checked(&proc.fds.lock(), frame.arg0_rdi as i32, &attr_name, opts)?
+                proc.vfs.fget_xattr_checked(&proc.fds.read(), frame.arg0_rdi as i32, &attr_name, opts)?
             };
             let slice = if pos < data.len() { &data[pos..] } else { &[] };
             if val_va == 0 { return Ok(slice.len() as i64); }
@@ -71,7 +71,7 @@ pub(crate) fn try_handle_xattr_pathconf_dirent(
                     let rm_res = if num == SYS_SETXATTR {
                         proc.vfs.remove_xattr_checked(&path, &attr_name, rm_opts)
                     } else {
-                        proc.vfs.fremove_xattr_checked(&proc.fds.lock(), frame.arg0_rdi as i32, &attr_name, rm_opts)
+                        proc.vfs.fremove_xattr_checked(&proc.fds.read(), frame.arg0_rdi as i32, &attr_name, rm_opts)
                     };
                     return match rm_res { Ok(()) | Err(Errno::Enoattr) => Ok(0), Err(e) => Err(e) };
                 }
@@ -87,7 +87,7 @@ pub(crate) fn try_handle_xattr_pathconf_dirent(
             if num == SYS_SETXATTR {
                 proc.vfs.set_xattr_checked(&path, &attr_name, final_val, opts)?;
             } else {
-                proc.vfs.fset_xattr_checked(&proc.fds.lock(), frame.arg0_rdi as i32, &attr_name, final_val, opts)?;
+                proc.vfs.fset_xattr_checked(&proc.fds.read(), frame.arg0_rdi as i32, &attr_name, final_val, opts)?;
             }
             Ok(0)
         })(),
@@ -97,7 +97,7 @@ pub(crate) fn try_handle_xattr_pathconf_dirent(
             if num == SYS_REMOVEXATTR {
                 proc.vfs.remove_xattr_checked(&path, &attr_name, frame.arg2_rdx as i32)?;
             } else {
-                proc.vfs.fremove_xattr_checked(&proc.fds.lock(), frame.arg0_rdi as i32, &attr_name, frame.arg2_rdx as i32)?;
+                proc.vfs.fremove_xattr_checked(&proc.fds.read(), frame.arg0_rdi as i32, &attr_name, frame.arg2_rdx as i32)?;
             }
             Ok(0)
         })(),
@@ -107,7 +107,7 @@ pub(crate) fn try_handle_xattr_pathconf_dirent(
             let blob = if num == SYS_LISTXATTR {
                 proc.vfs.list_xattrs_checked(&path, opts)?
             } else {
-                proc.vfs.flist_xattrs_checked(&proc.fds.lock(), frame.arg0_rdi as i32, opts)?
+                proc.vfs.flist_xattrs_checked(&proc.fds.read(), frame.arg0_rdi as i32, opts)?
             };
             if buf_va == 0 { return Ok(blob.len() as i64); }
             if cap < blob.len() { return Err(Errno::Erange); }

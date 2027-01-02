@@ -75,7 +75,7 @@ impl SysvMsgSendfileSubsystem {
         }
 
         let sid_opt = {
-            let fg = proc.fds.lock();
+            let fg = proc.fds.read();
             fg.check_write_syscall_guard(s, None)?;
             if (fg.get_fd_flags(s)? & 0x3) == O_RDONLY {
                 return Err(Errno::Ebadf);
@@ -114,7 +114,7 @@ impl SysvMsgSendfileSubsystem {
         };
 
         let file_bytes = {
-            let fg = proc.fds.lock();
+            let fg = proc.fds.read();
             if (fg.get_fd_flags(fd)? & 0x3) == O_WRONLY {
                 return Err(Errno::Ebadf);
             }

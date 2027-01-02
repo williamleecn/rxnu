@@ -143,3 +143,61 @@ pub const HDA_RESET_POLL_SPINS: usize = 200_000;
 pub const HDA_RIRB_POLL_SPINS: usize = 250_000;
 /// Maximum real-time wait (`30 ms`) for QEMU virtual audio clock to fetch DMA PCM frames & advance `LPIB`.
 pub const HDA_DMA_LPIB_WAIT_NS: u64 = 30_000_000;
+
+// --- Wave 27 Track 2 (Phase 162): Azalia 1.0a Register/Verb/Parameter Parity ---
+pub const HDA_REG_OUTPAY: usize = 0x04;
+pub const HDA_REG_INPAY: usize = 0x06;
+pub const HDA_REG_WAKEEN: usize = REG_HDA_WAKEEN;
+pub const HDA_REG_GSTS: usize = 0x10;
+pub const HDA_REG_WALCLK: usize = 0x30;
+pub const HDA_REG_SSYNC: usize = REG_HDA_SSYNC;
+pub const HDA_REG_DPLBASE: usize = REG_HDA_DPLBASE;
+pub const HDA_REG_DPUBASE: usize = REG_HDA_DPUBASE;
+pub const HDA_SD_FIFOS: usize = SD_OFF_FIFOS;
+pub const HDA_SD_BDPL: usize = SD_OFF_BDLPL;
+pub const HDA_SD_BDPU: usize = SD_OFF_BDLPU;
+
+// Additional HDA Codec 12-bit & 4-bit Verbs (Intel HDA 1.0a Section 7.3.3)
+pub const AC_VERB_PARAMETERS: u16 = 0xF00;
+pub const AC_VERB_GET_CONNECT_SEL: u16 = 0xF01;
+pub const AC_VERB_GET_CONNECT_LIST: u16 = 0xF02;
+pub const AC_VERB_GET_POWER_STATE: u16 = 0xF05;
+pub const AC_VERB_GET_CONV: u16 = 0xF06;
+pub const AC_VERB_GET_PIN_WIDGET_CONTROL: u16 = 0xF07;
+pub const AC_VERB_GET_PIN_SENSE: u16 = 0xF09;
+pub const AC_VERB_GET_CONFIG_DEFAULT: u16 = 0xF1C;
+pub const AC_VERB_GET_STREAM_FORMAT: u8 = 0xA;
+pub const AC_VERB_SET_STREAM_FORMAT: u8 = 0x2;
+pub const AC_VERB_GET_AMP_GAIN_MUTE: u8 = 0xB;
+pub const AC_VERB_SET_AMP_GAIN_MUTE: u8 = 0x3;
+
+// Additional HDA Codec Parameters (Intel HDA 1.0a Section 7.3.4)
+pub const AC_PAR_SUBSYSTEM_ID: u8 = 0x01;
+pub const AC_PAR_REV_ID: u8 = 0x02;
+pub const AC_PAR_AUDIO_FG_CAP: u8 = 0x08;
+pub const AC_PAR_STREAM: u8 = 0x0B;
+pub const AC_PAR_AMP_IN_CAP: u8 = 0x0D;
+pub const AC_PAR_CONNLIST_LEN: u8 = 0x0E;
+pub const AC_PAR_POWER_STATE: u8 = 0x0F;
+pub const AC_PAR_AMP_OUT_CAP: u8 = 0x12;
+
+// Additional Audio Widget Types (Intel HDA 1.0a Section 7.3.4.6)
+pub const AC_WID_AUD_IN: u8 = 0x1;
+pub const AC_WID_AUD_MIX: u8 = 0x2;
+pub const AC_WID_AUD_SEL: u8 = 0x3;
+pub const AC_WID_POWER: u8 = 0x5;
+pub const AC_WID_VOL_KNB: u8 = 0x6;
+pub const AC_WID_BEEP: u8 = 0x7;
+pub const AC_WID_VENDOR: u8 = 0xF;
+
+// Additional Pin Widget Control bits (Intel HDA 1.0a Section 7.3.3.13)
+pub const AC_PINCTL_IN_EN: u8 = 0x20;
+
+/// Encodes a 12-bit HDA CORB command word (`cad[31:28] | nid[27:20] | verb12[19:8] | payload8[7:0]`).
+#[inline]
+pub const fn encode_hda_corb_verb_12(cad: u8, nid: u8, verb12: u16, payload8: u8) -> u32 {
+    (((cad & 0x0F) as u32) << 28)
+        | (((nid & 0x7F) as u32) << 20)
+        | (((verb12 & 0x0FFF) as u32) << 8)
+        | (payload8 as u32)
+}

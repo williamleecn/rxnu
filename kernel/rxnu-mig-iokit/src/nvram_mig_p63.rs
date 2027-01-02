@@ -63,7 +63,7 @@ impl IokitMigServer {
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
-        let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+        let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
         let KernelObject::IoUserClient(ref k_uc) = *port.kobject() else {
             return Err(KernReturn::InvalidRight);
         };
@@ -102,7 +102,7 @@ impl IokitMigServer {
         req_hdr: &MachMsgHeaderWire,
         body: &[u8],
     ) -> Result<Vec<u8>, KernReturn> {
-        let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+        let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
         let props = decode_set_properties_payload(task, req_hdr, body)?;
         let eff_uid = task.effective_uid();
         let creds = TaskCredentials {

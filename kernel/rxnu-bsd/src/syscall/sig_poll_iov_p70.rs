@@ -74,7 +74,7 @@ pub fn validate_open_fd(proc: &BsdProcess, fd: i32) -> BsdResult<()> {
     if fd < 0 {
         return Err(Errno::Ebadf);
     }
-    let _ = proc.fds.lock().get_fd_flags(fd)?;
+    let _ = proc.fds.read().get_fd_flags(fd)?;
     Ok(())
 }
 

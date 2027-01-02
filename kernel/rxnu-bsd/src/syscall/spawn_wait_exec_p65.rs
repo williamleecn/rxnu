@@ -187,7 +187,7 @@ impl XnuSyscallRouter {
             SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
                 // Flattened lock hierarchy: never hold shared_region* locks while locking
                 // proc.task.vm.lock() (or vice versa).
-                let fds = proc.fds.lock().clone_for_fork();
+                let fds = proc.fds.read().clone_for_fork();
                 let use_global_apfs_sr = proc.vfs.mounted_apfs_root().is_some();
                 if use_global_apfs_sr {
                     let existing = proc.vfs.shared_region_state.read().clone();

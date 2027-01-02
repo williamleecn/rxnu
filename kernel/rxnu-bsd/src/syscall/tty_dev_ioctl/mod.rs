@@ -65,7 +65,7 @@ pub(super) fn handle_sys_ioctl(
             if arg_uptr == 0 {
                 return Err(Errno::Efault);
             }
-            let dtype = proc.fds.lock().fiodtype_code(fd)?;
+            let dtype = proc.fds.read().fiodtype_code(fd)?;
             proc.task
                 .vm
                 .lock()
@@ -98,7 +98,7 @@ pub(super) fn handle_sys_ioctl(
             if arg_uptr == 0 {
                 return Err(Errno::Efault);
             }
-            let _ = proc.fds.lock().get_fd_flags(fd)?;
+            let _ = proc.fds.read().get_fd_flags(fd)?;
             let raw = proc
                 .task
                 .vm
@@ -113,7 +113,7 @@ pub(super) fn handle_sys_ioctl(
             if arg_uptr == 0 {
                 return Err(Errno::Efault);
             }
-            let _ = proc.fds.lock().get_fd_flags(fd)?;
+            let _ = proc.fds.read().get_fd_flags(fd)?;
             let owner = filio_get_owner(proc.pid, fd);
             proc.task
                 .vm
@@ -123,11 +123,11 @@ pub(super) fn handle_sys_ioctl(
             return Ok(0);
         }
         crate::ipc_tty::TIOCPTYGRANT | crate::ipc_tty::TIOCPTYUNLK => {
-            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            let _ = proc.fds.read().get_tty_pty(fd)?;
             return Ok(0);
         }
         crate::ipc_tty::TIOCPTYGNAME => {
-            let name128 = proc.fds.lock().ioctl_pty_slave_name_128(fd)?;
+            let name128 = proc.fds.read().ioctl_pty_slave_name_128(fd)?;
             if arg_uptr != 0 {
                 proc.task
                     .vm
@@ -153,7 +153,7 @@ pub(super) fn handle_sys_ioctl(
         }
         FIONREAD => {
             pump_hw_network_io();
-            let rd = proc.fds.lock().fionread_bytes(fd)?;
+            let rd = proc.fds.read().fionread_bytes(fd)?;
             if arg_uptr != 0 {
                 proc.task
                     .vm
@@ -165,7 +165,7 @@ pub(super) fn handle_sys_ioctl(
         }
         TIOCSCTTY => {
             let (pty_opt, dev_path) = {
-                let fg = proc.fds.lock();
+                let fg = proc.fds.read();
                 (fg.get_tty_pty(fd)?, fg.get_fd_path(fd).ok())
             };
             if let Some(pty) = pty_opt {
@@ -179,7 +179,7 @@ pub(super) fn handle_sys_ioctl(
             return Ok(0);
         }
         TIOCNOTTY => {
-            let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+            let pty_opt = proc.fds.read().get_tty_pty(fd)?;
             if let Some(pty) = pty_opt {
                 pty.clear_controlling_session(proc.sid.load(Ordering::Acquire));
             }
@@ -188,7 +188,7 @@ pub(super) fn handle_sys_ioctl(
             return Ok(0);
         }
         TIOCFLUSH => {
-            let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+            let pty_opt = proc.fds.read().get_tty_pty(fd)?;
             let rw = if arg_uptr != 0 {
                 let raw = proc
                     .task
@@ -206,11 +206,11 @@ pub(super) fn handle_sys_ioctl(
             return Ok(0);
         }
         TIOCDRAIN | TIOCSBRK | TIOCCBRK | TIOCSETD | TIOCPKT | TIOCSTART | TIOCSTOP | TIOCSTAT => {
-            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            let _ = proc.fds.read().get_tty_pty(fd)?;
             return Ok(0);
         }
         TIOCGETD => {
-            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            let _ = proc.fds.read().get_tty_pty(fd)?;
             if arg_uptr != 0 {
                 proc.task
                     .vm
@@ -221,7 +221,7 @@ pub(super) fn handle_sys_ioctl(
             return Ok(0);
         }
         TIOCOUTQ => {
-            let _ = proc.fds.lock().get_tty_pty(fd)?;
+            let _ = proc.fds.read().get_tty_pty(fd)?;
             if arg_uptr != 0 {
                 proc.task
                     .vm
@@ -238,7 +238,7 @@ pub(super) fn handle_sys_ioctl(
         }
     }
 
-    let pty_opt = proc.fds.lock().get_tty_pty(fd)?;
+    let pty_opt = proc.fds.read().get_tty_pty(fd)?;
     match cmd {
         TIOCGSID => {
             if arg_uptr == 0 {

@@ -101,7 +101,7 @@ pub fn wake_hid_mach_port(port: &Arc<rxnu_mach::IpcPort>) {
                     if matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020) {
                         let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
                         let (direct_match, ready) = {
-                            let ipc = t.proc.task.ipc.lock();
+                            let ipc = t.proc.task.ipc.read();
                             let direct = match ipc.lookup_receive_only(rp) {
                                 Ok(p) => p.kuid() == dst_kuid,
                                 Err(_) => false,
@@ -138,7 +138,7 @@ pub fn wake_hid_mach_port(port: &Arc<rxnu_mach::IpcPort>) {
             if matches!(t.ctx.rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020) {
                 let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
                 let ready = {
-                    let ipc = t.proc.task.ipc.lock();
+                    let ipc = t.proc.task.ipc.read();
                     !ipc.is_active_receive_or_pset(rp)
                         || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
                 };
@@ -220,7 +220,7 @@ pub fn format_rxnu_sched_dump() -> alloc::string::String {
             SchedProcState::SleepingUntilNs(_)
                 if !sleep_is_post && matches!(rax & 0xFFFF_FFFF, 0x0100_001F | 0x0100_0020) =>
             {
-                let gid = proc.task.ipc.lock().lookup_any_port(rxnu_mach::PortName(pn)).map(|p| p.kuid()).unwrap_or(0);
+                let gid = proc.task.ipc.read().lookup_any_port(rxnu_mach::PortName(pn)).map(|p| p.kuid()).unwrap_or(0);
                 alloc::format!("BlockedMachMsgRecv{{port_name=0x{:x},global_id={}}}", pn, gid)
             }
             SchedProcState::SleepingUntilNs(dl) if !sleep_is_post => {

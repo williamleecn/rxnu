@@ -69,7 +69,7 @@ pub fn validate_open_fd(proc: &BsdProcess, fd: i32) -> BsdResult<()> {
     if fd < 0 {
         return Err(Errno::Ebadf);
     }
-    let _ = proc.fds.lock().get_fd_flags(fd)?;
+    let _ = proc.fds.read().get_fd_flags(fd)?;
     Ok(())
 }
 
@@ -85,7 +85,7 @@ pub fn handle_sys_sync_p72(proc: &BsdProcess) -> BsdResult<i64> {
 pub fn handle_sys_fdatasync_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
     let fd = frame.arg0_rdi as i32;
     validate_open_fd(proc, fd)?;
-    let disk_opt = proc.fds.lock().fsync_target(fd)?;
+    let disk_opt = proc.fds.read().fsync_target(fd)?;
     match disk_opt {
         Some(disk) => disk.flush_backing()?,
         None => proc.vfs.flush_mounted_volumes()?,
@@ -117,12 +117,12 @@ pub fn handle_sys_chmod_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResul
 pub fn handle_sys_fchmod_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
     let fd = frame.arg0_rdi as i32;
     validate_open_fd(proc, fd)?;
-    let st_opt = proc.fds.lock().stat_fd_ex(fd).ok();
+    let st_opt = proc.fds.read().stat_fd_ex(fd).ok();
     let raw_mode = frame.arg1_rsi as i32;
     if raw_mode == -1 {
         return Ok(0);
     }
-    if let Ok(path) = proc.fds.lock().get_fd_path(fd) {
+    if let Ok(path) = proc.fds.read().get_fd_path(fd) {
         let mode = (raw_mode as u16) & DARWIN_MODE_MASK;
         proc.vfs.chmod_path(&path, mode, false)?;
         if st_opt.map_or(false, |s| (s.mode & DARWIN_S_IFMT) == DARWIN_S_IFDIR) {

@@ -46,7 +46,7 @@ pub fn mig_thread_policy_ops_count() -> u64 {
 }
 
 fn resolve_remote_thread_tid(caller: &MachTaskContext, remote_port: PortName) -> Result<u64, KernReturn> {
-    let port = caller.ipc.lock().lookup_receive_or_send(remote_port)?;
+    let port = caller.ipc.read().lookup_receive_or_send(remote_port)?;
     match *port.kobject() {
         KernelObject::Thread { tid, .. } => Ok(tid),
         _ => Err(KernReturn::InvalidArgument),
@@ -59,7 +59,7 @@ impl IokitMigServer {
         caller: &Arc<MachTaskContext>,
         remote_port: PortName,
     ) -> Result<(Arc<MachTaskContext>, u64), KernReturn> {
-        let port = caller.ipc.lock().lookup_receive_or_send(remote_port)?;
+        let port = caller.ipc.read().lookup_receive_or_send(remote_port)?;
         match *port.kobject() {
             KernelObject::Thread { pid, tid } => {
                 let task = if pid == caller.pid {

@@ -364,7 +364,7 @@ impl RamFs {
     pub fn set_registered_fds_and_cwd(
         &self,
         pid: u32,
-        fds: &Arc<IrqSpinLock<FdTable>>,
+        fds: &Arc<crate::proc::ProcRwField<FdTable>>,
         cwd: &Arc<crate::proc::ProcRwField<String>>,
     ) {
         if let Some(m) = self.proc_signals.lock().get_mut(&pid) {

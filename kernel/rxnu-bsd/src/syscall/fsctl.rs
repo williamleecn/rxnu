@@ -153,7 +153,7 @@ pub(super) fn handle_fsctl_or_ffsctl(
     is_fd: bool,
 ) -> BsdResult<i64> {
     let target_path = if is_fd {
-        proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?
+        proc.fds.read().get_fd_path(frame.arg0_rdi as i32)?
     } else {
         let raw_path = proc
             .task

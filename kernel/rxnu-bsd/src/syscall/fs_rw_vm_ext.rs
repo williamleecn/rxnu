@@ -28,7 +28,7 @@ fn stream_fd_pwrite_from_user(
         };
         let pwr_res = proc
             .fds
-            .lock()
+            .read()
             .pwrite(fd, &kbuf, start_off.saturating_add(written));
         let n = match pwr_res {
             Ok(v) => v,
@@ -132,7 +132,7 @@ impl XnuSyscallRouter {
                 let len = (frame.arg2_rdx as usize).min(MAX_RW_TOTAL_BYTES);
                 let off = sig_poll_iov_p70::precheck_pread_pwrite(proc, fd, ubuf, len, frame.arg3_r10 as i64)?;
                 if len == 0 {
-                    let _ = { proc.fds.lock().pread(fd, &mut [], off) }?;
+                    let _ = { proc.fds.read().pread(fd, &mut [], off) }?;
                     return Ok(0);
                 }
                 let mut kchunk = [0u8; 4096];
@@ -141,7 +141,7 @@ impl XnuSyscallRouter {
                     let ask = (len - total).min(kchunk.len());
                     let prd_res = proc
                         .fds
-                        .lock()
+                        .read()
                         .pread(fd, &mut kchunk[..ask], off.saturating_add(total));
                     let n = match prd_res {
                         Ok(v) => v,
@@ -191,9 +191,9 @@ impl XnuSyscallRouter {
                     )
                 };
                 let off = sig_poll_iov_p70::precheck_pread_pwrite(proc, fd, ubuf, total_len, off as i64)?;
-                proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
+                proc.fds.read().check_write_syscall_guard(fd, guard_opt)?;
                 if total_len == 0 {
-                    let n = { proc.fds.lock().pwrite(fd, &[], off) }?;
+                    let n = { proc.fds.read().pwrite(fd, &[], off) }?;
                     return Ok(n as i64);
                 }
                 let (written, _) = stream_fd_pwrite_from_user(proc, fd, ubuf, total_len, off, 0)?;
@@ -229,7 +229,7 @@ impl XnuSyscallRouter {
                     let mut iov_done = 0usize;
                     while iov_done < ilen {
                         let ask = (ilen - iov_done).min(kchunk.len());
-                        let prd_res = proc.fds.lock().pread(fd, &mut kchunk[..ask], off);
+                        let prd_res = proc.fds.read().pread(fd, &mut kchunk[..ask], off);
                         let n = match prd_res {
                             Ok(v) => v,
                             Err(_) if total > 0 => break 'iov_loop,
@@ -257,13 +257,13 @@ impl XnuSyscallRouter {
                     }
                 }
                 if !saw_nonempty {
-                    let _ = { proc.fds.lock().pread(fd, &mut [], off) }?;
+                    let _ = { proc.fds.read().pread(fd, &mut [], off) }?;
                 }
                 Ok(total as i64)
             }
             SYS_PWRITEV | SYS_PWRITEV_NOCANCEL => {
                 let fd = frame.arg0_rdi as i32;
-                proc.fds.lock().check_write_syscall_guard(fd, None)?;
+                proc.fds.read().check_write_syscall_guard(fd, None)?;
                 let iov_va = frame.arg1_rsi;
                 let raw_iovcnt = frame.arg2_rdx as i32;
                 let raw_off = frame.arg3_r10 as i64;

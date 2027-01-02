@@ -157,7 +157,7 @@ pub(super) fn try_handle_socket_ioctl(
     cmd: u64,
     arg_uptr: u64,
 ) -> Option<BsdResult<i64>> {
-    let Ok(sid) = proc.fds.lock().get_socket_id(fd) else {
+    let Ok(sid) = proc.fds.read().get_socket_id(fd) else {
         return None;
     };
     let grp = ((cmd >> 8) & 0xFF) as u8;

@@ -232,8 +232,7 @@ impl WorkIntervalSubsystem {
         }
         let kuid = proc
             .task
-            .ipc
-            .lock()
+            .ipc.read()
             .lookup_receive_or_send(rxnu_mach::PortName(raw_port))
             .ok()
             .map(|p| p.kuid())?;

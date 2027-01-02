@@ -533,7 +533,7 @@ pub struct RegisteredProcMeta {
     pub start_usec: i32,
     pub sigs: Weak<IrqSpinLock<SignalTable>>,
     pub task: Weak<rxnu_mach::vm::MachTaskContext>,
-    pub fds: Weak<IrqSpinLock<FdTable>>,
+    pub fds: Weak<crate::proc::ProcRwField<FdTable>>,
     pub cwd: Weak<crate::proc::ProcRwField<String>>,
 }
 

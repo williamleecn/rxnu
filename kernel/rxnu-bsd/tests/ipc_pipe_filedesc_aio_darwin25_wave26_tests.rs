@@ -4,9 +4,9 @@
 //! `filedesc`, `ipc`/`shm`/`msg`, `aio`, and `signal` (`SIGEV_*`) parity tests.
 
 use rxnu_bsd::posix_aio_consts::{
-    is_valid_aio_lio_mode, is_valid_aio_lio_opcode, is_valid_darwin_sigev_notify, LIO_NOP,
-    LIO_NOWAIT, LIO_READ, LIO_WAIT, LIO_WRITE, SIGEV_KEVENT, SIGEV_NONE, SIGEV_SIGNAL,
-    SIGEV_THREAD,
+    is_valid_aio_lio_mode, is_valid_aio_lio_opcode, is_valid_darwin_sigev_notify, AIO_ALLDONE,
+    AIO_CANCELED, AIO_NOTCANCELED, LIO_NOP, LIO_NOWAIT, LIO_READ, LIO_WAIT, LIO_WRITE,
+    SIGEV_KEVENT, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD,
 };
 use rxnu_bsd::posix_sem_consts::{
     darwin_uf_survives_exec, darwin_uf_survives_fork, select_darwin_pipe_buffer_size,
@@ -202,6 +202,13 @@ fn w26_t7_aio_and_sigev_validators() {
     assert_eq!(SIGEV_SIGNAL, 1);
     assert_eq!(SIGEV_THREAD, 3);
     assert_eq!(SIGEV_KEVENT, 4);
+
+    assert_eq!(AIO_ALLDONE, 0x1);
+    assert_eq!(AIO_CANCELED, 0x2);
+    assert_eq!(AIO_NOTCANCELED, 0x4);
+    assert_eq!(LIO_NOP, 0x0);
+    assert_eq!(LIO_READ, 0x1);
+    assert_eq!(LIO_WRITE, 0x2);
 
     assert!(is_valid_aio_lio_opcode(LIO_NOP));
     assert!(is_valid_aio_lio_opcode(LIO_WRITE));

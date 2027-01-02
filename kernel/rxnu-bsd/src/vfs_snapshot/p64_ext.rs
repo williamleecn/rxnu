@@ -101,7 +101,7 @@ impl VfsSnapshotSubsystem {
             frame.arg4_r8,
             frame.arg5_r9 as u32,
         );
-        let dir_path = proc.fds.lock().get_fd_path(dirfd)?;
+        let dir_path = proc.fds.read().get_fd_path(dirfd)?;
         let caller_euid = proc.euid.load(Ordering::Acquire);
 
         match op {

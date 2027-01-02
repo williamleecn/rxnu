@@ -82,7 +82,7 @@ impl ProcFdInfoExtSubsystem {
 
     fn encode_task_fileports_raw(task: &MachTaskContext) -> Vec<u8> {
         let mut out = Vec::new();
-        let ipc = task.ipc.lock();
+        let ipc = task.ipc.read();
         let (names, _) = ipc.port_names_and_types();
         for raw_name in names {
             if let Ok(port) = ipc.lookup_receive_or_send(PortName(raw_name)) {
@@ -226,14 +226,14 @@ impl ProcFdInfoExtSubsystem {
     /// non-zero FNV-1a `guard_tag_hash` without leaking the raw secret `guard_id`.
     pub fn query_fd_guard_info(&self, proc: &BsdProcess, fd: i32) -> BsdResult<[u8; 24]> {
         self.fd_guard_queries.fetch_add(1, Ordering::Relaxed);
-        let ent = proc.fds.lock().clone_fd_entry(fd)?;
+        let ent = proc.fds.read().clone_fd_entry(fd)?;
         Ok(Self::encode_guard_info_from_entry(&ent))
     }
 
     /// Queries 24-byte `PROC_PIDFDCHANNELINFO` (`10`) state for a Skywalk channel or nexus `fd`.
     pub fn query_fd_channel_info(&self, proc: &BsdProcess, fd: i32) -> BsdResult<[u8; 24]> {
         self.fd_channel_queries.fetch_add(1, Ordering::Relaxed);
-        let ent = proc.fds.lock().clone_fd_entry(fd)?;
+        let ent = proc.fds.read().clone_fd_entry(fd)?;
         Self::encode_channel_info_from_entry(proc, Some(&proc.task), &ent)
     }
 

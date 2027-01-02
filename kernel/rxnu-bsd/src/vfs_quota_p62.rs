@@ -221,7 +221,7 @@ impl VfsQuotaSubsystem {
         }
 
         let (packed, actual_count) =
-            proc.fds.lock().read_getattrlistbulk(fd, &alp, attrbuf_sz, 0)?;
+            proc.fds.read().read_getattrlistbulk(fd, &alp, attrbuf_sz, 0)?;
 
         if !packed.is_empty() {
             proc.task

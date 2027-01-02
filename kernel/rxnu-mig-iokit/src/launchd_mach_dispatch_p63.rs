@@ -95,7 +95,7 @@ impl IokitMigServer {
                     let port_opt = if pd.name.raw() == 0 {
                         None
                     } else {
-                        caller.ipc.lock().lookup_receive_or_send(pd.name).ok()
+                        caller.ipc.read().lookup_receive_or_send(pd.name).ok()
                     };
                     self.set_host_special_port(which, port_opt);
                 }
@@ -173,7 +173,7 @@ impl IokitMigServer {
                     let port_opt = if pd.name.raw() == 0 {
                         None
                     } else {
-                        caller.ipc.lock().lookup_receive_or_send(pd.name).ok()
+                        caller.ipc.read().lookup_receive_or_send(pd.name).ok()
                     };
                     target.set_special_port(which, port_opt.clone());
                     if target.pid == 1 && which == TASK_BOOTSTRAP_PORT {
@@ -205,7 +205,7 @@ impl IokitMigServer {
                 if req_hdr.is_complex() && body.len() >= MachMsgHeaderWire::SIZE + 16 {
                     let pname =
                         PortName(u32::from_le_bytes([body[28], body[29], body[30], body[31]]));
-                    if let Ok(port) = target.ipc.lock().lookup_receive_or_send(pname) {
+                    if let Ok(port) = target.ipc.read().lookup_receive_or_send(pname) {
                         if let KernelObject::Semaphore(ref sem) = *port.kobject() {
                             sem.destroy();
                         }
@@ -330,14 +330,14 @@ impl IokitMigServer {
             4902 => self.srv_4902_memory_entry_ownership(caller, req_hdr, body),
             4903 => self.srv_4903_memory_entry_get_page_counts(caller, req_hdr, body),
             MIG_BOOTSTRAP_REGISTER => {
-                let p = caller.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let p = caller.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 if !matches!(*p.kobject(), KernelObject::Bootstrap(_)) {
                     return Err(KernReturn::InvalidRight);
                 }
                 self.srv_404_bootstrap_register(caller, req_hdr, body)
             }
             MIG_BOOTSTRAP_LOOK_UP | MIG_XPC_DOMAIN_BOOTSTRAP_LOOK_UP => {
-                let p = caller.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let p = caller.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 if !matches!(*p.kobject(), KernelObject::Bootstrap(_)) {
                     return Err(KernReturn::InvalidRight);
                 }

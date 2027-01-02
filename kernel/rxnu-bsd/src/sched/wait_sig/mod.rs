@@ -112,7 +112,7 @@ pub(crate) const fn is_mach_rcv_restart_num(raw_num: u64) -> bool {
 #[inline]
 pub(crate) fn mach_rcv_port_ready(proc: &BsdProcess, port_raw: u32) -> bool {
     let rp = rxnu_mach::PortName(port_raw);
-    let ipc = proc.task.ipc.lock();
+    let ipc = proc.task.ipc.read();
     !ipc.is_active_receive_or_pset(rp) || ipc.has_pending_messages_on_port_or_pset(rp)
 }
 

@@ -52,7 +52,7 @@ impl IokitMigServer {
         caller: &Arc<MachTaskContext>,
         remote_port: PortName,
     ) -> Arc<MachTaskContext> {
-        let port_opt = caller.ipc.lock().lookup_receive_or_send(remote_port).ok();
+        let port_opt = caller.ipc.read().lookup_receive_or_send(remote_port).ok();
         if let Some(p) = port_opt {
             match *p.kobject() {
                 KernelObject::Task { pid, .. } | KernelObject::Thread { pid, .. } => {

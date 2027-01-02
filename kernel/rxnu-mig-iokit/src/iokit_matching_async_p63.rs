@@ -11,7 +11,7 @@ impl IokitMigServer {
         task: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
-        let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+        let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
         let KernelObject::IoIterator(ref k_it) = *port.kobject() else {
             return Err(KernReturn::InvalidRight);
         };
@@ -32,7 +32,7 @@ impl IokitMigServer {
         task: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
-        let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+        let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
         let KernelObject::IoIterator(ref k_it) = *port.kobject() else {
             return Err(KernReturn::InvalidRight);
         };
@@ -203,7 +203,7 @@ impl IokitMigServer {
         };
 
         let (conn_port, wake_port_obj) = {
-            let ipc = task.ipc.lock();
+            let ipc = task.ipc.read();
             let cp = ipc.lookup_send(req_hdr.msgh_remote_port)?;
             let wp = ipc.lookup_receive_or_send(wake_port)?;
             (cp, wp)
@@ -288,7 +288,7 @@ impl IokitMigServer {
         task: &MachTaskContext,
         req_hdr: &MachMsgHeaderWire,
     ) -> Result<Vec<u8>, KernReturn> {
-        let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+        let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
         let props_bin = match *port.kobject() {
             KernelObject::IoService(ref k_svc) => {
                 let entry = k_svc

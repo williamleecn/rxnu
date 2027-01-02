@@ -41,7 +41,7 @@ pub(super) fn dispatch_and_post_process_syscall(
         )
     );
     let pre_close_targets = if is_fd_close {
-        proc.fds.lock().resolve_fd_peer_wake_pids(frame.arg0_rdi as i32, true)
+        proc.fds.read().resolve_fd_peer_wake_pids(frame.arg0_rdi as i32, true)
     } else {
         None
     };
@@ -64,7 +64,7 @@ pub(super) fn dispatch_and_post_process_syscall(
             let msgh_bits = bits_sz as u32;
             is_mach_complex = (msgh_bits & 0x8000_0000) != 0;
             let remote_pn = rxnu_mach::PortName(ports as u32);
-            if let Ok(port) = proc.task.ipc.lock().lookup_any_port(remote_pn) {
+            if let Ok(port) = proc.task.ipc.read().lookup_any_port(remote_pn) {
                 if !matches!(port.kobject(), rxnu_mach::KernelObject::None) {
                     is_cross_proc_kobj_mig = match port.kobject() {
                         rxnu_mach::KernelObject::Task { pid, .. }
@@ -107,7 +107,7 @@ pub(super) fn dispatch_and_post_process_syscall(
     ) && matches!(act, SyscallAction::ReturnToUser(0))
     {
         proc.invalidate_wq_clean_cache();
-        let (now, next_mk_dl) = (monotonic_ns(), proc.task.ipc.lock().next_mk_timer_deadline_ns());
+        let (now, next_mk_dl) = (monotonic_ns(), proc.task.ipc.read().next_mk_timer_deadline_ns());
         if next_mk_dl.is_some_and(|dl| dl <= now) {
             note_sched_async_wake();
         }
@@ -204,7 +204,7 @@ pub(super) fn dispatch_and_post_process_syscall(
         let fd_wake_targets = if is_fd_close {
             pre_close_targets
         } else if is_fd_write {
-            proc.fds.lock().resolve_fd_peer_wake_pids(frame.arg0_rdi as i32, false)
+            proc.fds.read().resolve_fd_peer_wake_pids(frame.arg0_rdi as i32, false)
         } else {
             None
         };
@@ -241,7 +241,7 @@ pub(super) fn dispatch_and_post_process_syscall(
                 if !has_timeout || timeout_ms > 0 {
                     let rcv_port = rxnu_mach::PortName(frame.arg4_r8 as u32);
                     let (active_rcv, next_mk_dl) = {
-                        let ipc = proc.task.ipc.lock();
+                        let ipc = proc.task.ipc.read();
                         let active = ipc.is_active_receive_or_pset(rcv_port);
                         let mk_dl = if active { ipc.next_mk_timer_deadline_ns() } else { None };
                         (active, mk_dl)

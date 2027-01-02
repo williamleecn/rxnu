@@ -17,7 +17,7 @@ fn validate_memory_entry_or_task_port(
     if remote_port == PortName::NULL {
         return Ok(());
     }
-    if let Ok(port) = caller.ipc.lock().lookup_receive_or_send(remote_port) {
+    if let Ok(port) = caller.ipc.read().lookup_receive_or_send(remote_port) {
         if matches!(
             *port.kobject(),
             KernelObject::NamedMemoryEntry(_)

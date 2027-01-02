@@ -171,7 +171,7 @@ static FS_FROZEN: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn ensure_vnode_fd(proc: &Arc<BsdProcess>, fd: i32) -> BsdResult<()> {
-    let st = proc.fds.lock().stat_fd_ex(fd)?;
+    let st = proc.fds.read().stat_fd_ex(fd)?;
     let ft = st.mode & 0o170000;
     if ft == 0o140000 || ft == 0o010000 {
         return Err(Errno::Ebadf);
@@ -216,7 +216,7 @@ pub(super) fn handle_extended_fcntl_cmd(
     cmd: i32,
     arg: u64,
 ) -> BsdResult<i64> {
-    let _ = proc.fds.lock().get_fd_flags(fd)?;
+    let _ = proc.fds.read().get_fd_flags(fd)?;
     match cmd {
         F_GETOWN => Ok(fd_meta_get(
             &FD_OWNER_PGID_MAP,
@@ -235,7 +235,7 @@ pub(super) fn handle_extended_fcntl_cmd(
             Ok(0)
         }
         F_FLUSH_DATA | F_BARRIERFSYNC => {
-            let disk_opt = proc.fds.lock().fsync_target(fd)?;
+            let disk_opt = proc.fds.read().fsync_target(fd)?;
             match disk_opt {
                 Some(disk) => disk.flush_backing()?,
                 None => proc.vfs.flush_mounted_volumes()?,
@@ -345,7 +345,7 @@ pub(super) fn handle_extended_fcntl_cmd(
             if arg == 0 {
                 return Err(Errno::Efault);
             }
-            let raw_p = proc.fds.lock().get_fd_path(fd)?;
+            let raw_p = proc.fds.read().get_fd_path(fd)?;
             let p = if cmd == F_GETPATH_NOFIRMLINK {
                 proc.vfs.getpath_nofirmlink(&raw_p)
             } else {
@@ -379,7 +379,7 @@ pub(super) fn handle_extended_fcntl_cmd(
             if arg == 0 {
                 return Err(Errno::Efault);
             }
-            let st = proc.fds.lock().stat_fd_ex(fd)?;
+            let st = proc.fds.read().stat_fd_ex(fd)?;
             let mut buf = [0u8; 20];
             let req_off = if cmd == F_LOG2PHYS_EXT {
                 proc.task.vm.lock().read_user_into(arg, &mut buf).map_err(Errno::from_kern_return)?;
@@ -400,7 +400,7 @@ pub(super) fn handle_extended_fcntl_cmd(
             if arg == 0 {
                 return Err(Errno::Efault);
             }
-            let fd_path = proc.fds.lock().get_fd_path(fd).unwrap_or_default();
+            let fd_path = proc.fds.read().get_fd_path(fd).unwrap_or_default();
             let extracted = (!fd_path.is_empty()).then(|| {
                 proc.vfs
                     .open_file_page_source(&fd_path)
@@ -459,7 +459,7 @@ pub(super) fn handle_extended_fcntl_cmd(
             }
             let mut fg = [0u8; 16];
             proc.task.vm.lock().read_user_into(arg, &mut fg).map_err(Errno::from_kern_return)?;
-            let fd_path = proc.fds.lock().get_fd_path(fd).unwrap_or_default();
+            let fd_path = proc.fds.read().get_fd_path(fd).unwrap_or_default();
             let sig_plat = (!fd_path.is_empty()).then(|| {
                 proc.vfs
                     .open_file_page_source(&fd_path)
@@ -498,9 +498,9 @@ pub(super) fn handle_fcntl_addfilesigs(
     if arg == 0 {
         return Err(Errno::Efault);
     }
-    let info = proc.fds.lock().stat_fd_ex(fd)?;
+    let info = proc.fds.read().stat_fd_ex(fd)?;
     let _ = proc.task.vm.lock().read_user_bytes(arg, 24).map_err(Errno::from_kern_return)?;
-    let fd_path = proc.fds.lock().get_fd_path(fd).unwrap_or_default();
+    let fd_path = proc.fds.read().get_fd_path(fd).unwrap_or_default();
     let extracted = if !fd_path.is_empty() {
         proc.vfs
             .open_file_page_source(&fd_path)

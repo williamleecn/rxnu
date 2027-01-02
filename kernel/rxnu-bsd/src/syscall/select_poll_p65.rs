@@ -87,7 +87,7 @@ impl XnuSyscallRouter {
         let mut total_bits = 0i64;
 
         {
-            let fds_guard = proc.fds.lock();
+            let fds_guard = proc.fds.read();
             for fd in 0..nfds {
                 let b_idx = fd / 8;
                 let bit = 1u8 << (fd % 8);
@@ -165,7 +165,7 @@ impl XnuSyscallRouter {
             .map_err(Errno::from_kern_return)?;
         let mut ready_cnt = 0i64;
         {
-            let fds_guard = proc.fds.lock();
+            let fds_guard = proc.fds.read();
             for chunk in raw.chunks_exact_mut(8) {
                 let fd = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let events = i16::from_le_bytes([chunk[4], chunk[5]]);

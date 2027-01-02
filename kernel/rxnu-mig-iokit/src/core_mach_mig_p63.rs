@@ -180,7 +180,7 @@ impl IokitMigServer {
         let svc_name =
             core::str::from_utf8(&raw_name[..end]).map_err(|_| KernReturn::InvalidArgument)?;
 
-        let shared_port = task.ipc.lock().lookup_receive_or_send(svc_desc.name)?;
+        let shared_port = task.ipc.read().lookup_receive_or_send(svc_desc.name)?;
         self.bootstrap.register_checked(svc_name, shared_port, task.uid)?;
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))
     }

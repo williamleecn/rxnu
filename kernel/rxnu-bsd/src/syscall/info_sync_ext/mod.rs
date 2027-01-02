@@ -301,7 +301,7 @@ impl XnuSyscallRouter {
                     return Ok(0);
                 }
                 let target_tid = {
-                    let ipc = proc.task.ipc.lock();
+                    let ipc = proc.task.ipc.read();
                     let p = ipc
                         .lookup_receive_or_send(PortName(port_raw))
                         .map_err(|_| Errno::Esrch)?;

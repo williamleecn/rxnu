@@ -279,7 +279,7 @@ impl IokitMigServer {
             return Err(KernReturn::InvalidArgument);
         }
 
-        let port_opt = caller.ipc.lock().lookup_receive_or_send(cand).ok();
+        let port_opt = caller.ipc.read().lookup_receive_or_send(cand).ok();
         if let Some(port) = port_opt {
             if let KernelObject::IoMemoryEntry(ref ko) = *port.kobject() {
                 if let Some(tok) = ko.as_any().downcast_ref::<TaskSuspensionTokenKObj>() {
@@ -365,7 +365,7 @@ impl IokitMigServer {
                 let mut vec_ports = Vec::with_capacity(take);
                 if addr != 0 && take > 0 {
                     if let Ok(raw) = caller.vm.lock().read_user_bytes(addr, take * 4) {
-                        let ipc = caller.ipc.lock();
+                        let ipc = caller.ipc.read();
                         for ch in raw.chunks_exact(4) {
                             let pn = PortName(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
                             vec_ports.push(ipc.lookup_receive_or_send(pn).ok());

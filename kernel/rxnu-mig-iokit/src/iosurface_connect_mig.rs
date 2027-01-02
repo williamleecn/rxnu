@@ -299,7 +299,7 @@ pub(crate) fn resolve_iosurface_lookup_inputs(
     };
 
     if let Some(pn) = cand_port {
-        if let Ok(port_obj) = task.ipc.lock().lookup_receive_or_send(pn) {
+        if let Ok(port_obj) = task.ipc.read().lookup_receive_or_send(pn) {
             if let Some(tok) = extract_iosurface_port_token(&port_obj) {
                 if scalars_in.is_empty() {
                     scalars_in.push(tok);

@@ -31,10 +31,10 @@ const FILE_MODE_0644: u64 = 0o644;
 const O_SYNC_DARWIN: u64 = 0x0080;
 
 const AIOCB64_WIRE_LEN: usize = 80;
-const LIO_WRITE: i32 = 1;
-const LIO_READ: i32 = 2;
+const LIO_READ: i32 = 1;
+const LIO_WRITE: i32 = 2;
 const LIO_WAIT: u64 = 2;
-const AIO_ALLDONE: i64 = 4;
+const AIO_ALLDONE: i64 = 1;
 
 const TEST_PATH_CSTR: &[u8] = b"/tmp/m96_test.bin\0";
 const CTL_KERN: i32 = 1;
@@ -172,8 +172,8 @@ fn test_m96_posix_aio_write_suspend_return_lio_listio_fsync_cancel_and_sysctl() 
         SyscallAction::ReturnBsdError(22)
     ));
 
-    // 4. Dispatch #320 (lio_listio, LIO_WAIT = 2, 2 entries: LIO_WRITE = 1 "@OK" at offset 12,
-    //    LIO_READ = 2 15 bytes at offset 0), consume both via #314, assert read == b"RXNU-AIO-96!@OK".
+    // 4. Dispatch #320 (lio_listio, LIO_WAIT = 2, 2 entries: LIO_WRITE = 2 "@OK" at offset 12,
+    //    LIO_READ = 1 15 bytes at offset 0), consume both via #314, assert read == b"RXNU-AIO-96!@OK".
     let payload1 = b"@OK";
     let lio_cb0 = encode_aiocb64_wire(fd, 12, wbuf1_va, payload1.len() as u64, 0, LIO_WRITE);
     let lio_cb1 = encode_aiocb64_wire(fd, 0, rbuf_va, 15, 0, LIO_READ);
@@ -210,7 +210,7 @@ fn test_m96_posix_aio_write_suspend_return_lio_listio_fsync_cancel_and_sysctl() 
     let read_back = proc.task.vm.lock().read_user_bytes(rbuf_va, 15).unwrap();
     assert_eq!(read_back.as_slice(), b"RXNU-AIO-96!@OK");
 
-    // 5. Test #313 (aio_fsync) and #316 (aio_cancel -> AIO_ALLDONE = 4).
+    // 5. Test #313 (aio_fsync) and #316 (aio_cancel -> AIO_ALLDONE = 1).
     let fsync_cb = encode_aiocb64_wire(fd, 0, 0, 0, 0, 0);
     proc.task
         .vm

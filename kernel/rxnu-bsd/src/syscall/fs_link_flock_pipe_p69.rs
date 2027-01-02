@@ -118,7 +118,7 @@ pub fn handle_sys_flock_p69(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResul
     let limit = proc.vfs.rlimit_ledger.effective_nofile_limit(proc.pid);
     let fd = validate_fd_bounds(frame.arg0_rdi as i32, limit)?;
     let op = validate_flock_operation(frame.arg1_rsi as i32)?;
-    proc.fds.lock().apply_flock_on_fd(fd, op)?;
+    proc.fds.read().apply_flock_on_fd(fd, op)?;
     Ok(0)
 }
 
@@ -127,7 +127,7 @@ pub fn handle_sys_flock_p69(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResul
 pub fn handle_sys_fsync_p69(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
     let limit = proc.vfs.rlimit_ledger.effective_nofile_limit(proc.pid);
     let fd = validate_fd_bounds(frame.arg0_rdi as i32, limit)?;
-    let disk_opt = proc.fds.lock().fsync_target(fd)?;
+    let disk_opt = proc.fds.read().fsync_target(fd)?;
     match disk_opt {
         Some(disk) => disk.flush_backing()?,
         None => proc.vfs.flush_mounted_volumes()?,

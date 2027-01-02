@@ -163,7 +163,7 @@ impl IokitMigServer {
                     .insert_send_right(Arc::clone(&iter_port))?;
                 if wake_port_name != PortName::NULL {
                     if let (Ok(wake_port), Some(dict)) = (
-                        task.ipc.lock().lookup_receive_or_send(wake_port_name),
+                        task.ipc.read().lookup_receive_or_send(wake_port_name),
                         dict_opt,
                     ) {
                         self.registry.register_matching_notification(
@@ -189,7 +189,7 @@ impl IokitMigServer {
             // (`_IORegisterForSystemPower` `"IOAppPowerStateInterest"` -> complex reply `2969` with non-null `io_object_t`)
             2822 | 2869 => (|| {
                 if req_hdr.msgh_remote_port.raw() != 0 {
-                    let _ = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                    let _ = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 }
                 if req_hdr.is_complex() {
                     let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);

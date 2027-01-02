@@ -28,7 +28,7 @@ fn resolve_at_path(proc: &BsdProcess, dirfd: i32, raw_path: &str) -> BsdResult<S
         let cwd = proc.cwd.read().clone();
         return resolve_cwd_path(&cwd, raw_path);
     }
-    let base = proc.fds.lock().get_fd_path(dirfd)?;
+    let base = proc.fds.read().get_fd_path(dirfd)?;
     match proc.vfs.lookup_ex(&base, true)? {
         VfsEntry::Directory(_) => resolve_cwd_path(&base, raw_path),
         _ => Err(Errno::Enotdir),
@@ -97,7 +97,7 @@ impl VfsCloneUsrctlSubsystem {
             return Err(Errno::Efault);
         }
 
-        let src_path = proc.fds.lock().get_fd_path(src_fd)?;
+        let src_path = proc.fds.read().get_fd_path(src_fd)?;
         let raw_dst = proc
             .task
             .vm

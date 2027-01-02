@@ -37,7 +37,7 @@ impl ProcFdInfoExtSubsystem {
         fd: i32,
     ) -> BsdResult<(FdEntry, Option<Arc<MachTaskContext>>)> {
         if target_pid == proc.pid {
-            let ent = proc.fds.lock().clone_fd_entry(fd)?;
+            let ent = proc.fds.read().clone_fd_entry(fd)?;
             return Ok((ent, None));
         }
         let (fds_arc, task_opt) = {
@@ -63,8 +63,7 @@ impl ProcFdInfoExtSubsystem {
         };
         let task_ref = task_opt.as_deref().unwrap_or(&proc.task);
         let port = task_ref
-            .ipc
-            .lock()
+            .ipc.read()
             .lookup_receive_or_send(PortName(port_raw))
             .map_err(|_| Errno::Ebadf)?;
         let KernelObject::IoService(ref kobj) = *port.kobject() else {
@@ -166,7 +165,7 @@ impl ProcFdInfoExtSubsystem {
             PROC_INFO_CALL_PIDINFO => match flavor {
                 PROC_PIDLISTFDS => {
                     let raw = if target_pid == proc.pid {
-                        Self::encode_fdtable_fds_raw(&proc.fds.lock())
+                        Self::encode_fdtable_fds_raw(&proc.fds.read())
                     } else {
                         let fds_arc = {
                             let g = proc.vfs.proc_signals.read();

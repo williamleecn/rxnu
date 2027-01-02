@@ -33,7 +33,7 @@ impl RamFs {
                     return Some(Ok((Vec::new(), SIZEOF_PROC_IPCTABLEINFO as i64)));
                 }
                 let active_ports = if let Some(task) = meta.task.upgrade() {
-                    let (names, _) = task.ipc.lock().port_names_and_types();
+                    let (names, _) = task.ipc.read().port_names_and_types();
                     names.len() as u32
                 } else {
                     3u32

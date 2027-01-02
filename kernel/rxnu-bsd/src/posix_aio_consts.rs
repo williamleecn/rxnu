@@ -36,15 +36,16 @@ pub const SYS_AIO_SUSPEND_NOCANCEL_NUM: u32 = 421;
 pub const KERN_POSIX_AIO_SUMMARY_OID: i32 = 177;
 pub const CTL_KERN_POSIX_AIO_SUMMARY: i32 = KERN_POSIX_AIO_SUMMARY_OID;
 
-/// `aio_cancel()` return values (`xnu/bsd/sys/aio.h`).
-pub const AIO_CANCELED: i32 = 0x1;
-pub const AIO_NOTCANCELED: i32 = 0x2;
-pub const AIO_ALLDONE: i32 = 0x4;
+/// `aio_cancel()` return values verbatim from `xnu-12377.121.6/bsd/sys/aio.h` (lines 123-132).
+pub const AIO_ALLDONE: i32 = 0x1;
+pub const AIO_CANCELED: i32 = 0x2;
+pub const AIO_NOTCANCELED: i32 = 0x4;
 
-/// `lio_listio()` element operation codes (`aiocb.aio_lio_opcode`, `xnu/bsd/sys/aio.h`).
+/// `lio_listio()` element operation codes (`aiocb.aio_lio_opcode`,
+/// verbatim from `xnu-12377.121.6/bsd/sys/aio.h` lines 139-141).
 pub const LIO_NOP: i32 = 0x0;
-pub const LIO_WRITE: i32 = 0x1;
-pub const LIO_READ: i32 = 0x2;
+pub const LIO_READ: i32 = 0x1;
+pub const LIO_WRITE: i32 = 0x2;
 
 /// `lio_listio()` synchronization modes (`xnu/bsd/sys/aio.h`).
 pub const LIO_NOWAIT: i32 = 0x1;

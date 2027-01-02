@@ -197,8 +197,8 @@ pub fn handle_sys_futimes_p71(proc: &BsdProcess, frame: &SyscallFrame) -> BsdRes
     if fd < 0 {
         return Err(Errno::Ebadf);
     }
-    let _ = proc.fds.lock().get_fd_flags(fd)?;
-    let path = proc.fds.lock().get_fd_path(fd)?;
+    let _ = proc.fds.read().get_fd_flags(fd)?;
+    let path = proc.fds.read().get_fd_path(fd)?;
     let (mtime_sec, mtime_nsec) = read_utimes_mtime_ns(proc, frame.arg1_rsi)?;
     proc.vfs
         .set_path_mtime_ns(&path, mtime_sec, mtime_nsec, false)?;

@@ -217,7 +217,7 @@ pub(super) fn handle_sys_bind(
     let fd = frame.arg0_rdi as i32;
     let addr_va = frame.arg1_rsi;
     let addr_len = crate::syscall::mem_fs_sock_p68::validate_bind_args_p68(frame)?;
-    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+    let vid_opt = proc.fds.read().get_vsock_id(fd);
     if let Some(vid) = vid_opt {
         let raw = proc
             .task
@@ -228,7 +228,7 @@ pub(super) fn handle_sys_bind(
         proc.vfs.vsock.bind(vid, &raw)?;
         return Ok(0);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     let raw = proc
         .task
         .vm
@@ -289,7 +289,7 @@ pub(super) fn handle_sys_accept(
     let fd = frame.arg0_rdi as i32;
     let addr_va = frame.arg1_rsi;
     let addrlen_va = frame.arg2_rdx;
-    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+    let vid_opt = proc.fds.read().get_vsock_id(fd);
     if let Some(vid) = vid_opt {
         let (peer_vid, peer_raw) = proc.vfs.vsock.accept(vid)?;
         proc.vfs.vsock.set_owner_pid(peer_vid, proc.pid);
@@ -299,7 +299,7 @@ pub(super) fn handle_sys_accept(
         }
         return Ok(new_fd as i64);
     }
-    let listen_sid = proc.fds.lock().get_socket_id(fd)?;
+    let listen_sid = proc.fds.read().get_socket_id(fd)?;
     let (peer_sid, peer_wire) = proc
         .vfs
         .net_stack
@@ -345,7 +345,7 @@ pub(crate) fn handle_sys_setsockopt(
     } else {
         0
     };
-    if let Some(vid) = proc.fds.lock().get_vsock_id(fd) {
+    if let Some(vid) = proc.fds.read().get_vsock_id(fd) {
         if (level, optname) == (0xFFFF, 0x1022) {
             crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.set_fd_nosigpipe(
                 proc.pid,
@@ -366,7 +366,7 @@ pub(crate) fn handle_sys_setsockopt(
         }
         return Ok(0);
     }
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     if level == rxnu_net::SOL_SOCKET_DARWIN
         && crate::net_tracker_qos_consts::is_darwin_private_sockopt(optname)
     {

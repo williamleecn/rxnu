@@ -238,3 +238,103 @@ impl VirtioVsockTelemetrySnapshot {
         }
     }
 }
+
+// === Wave 27 Track 3 (Phase 163): VirtIO 1.2 Spec & Wire Codec Parity ===
+
+/// Validates whether `type_` is a defined VirtIO 1.2 §5.10.6 socket type (`STREAM` or `SEQPACKET`).
+#[inline]
+pub const fn vsock_type_is_valid(type_: u16) -> bool {
+    type_ == VIRTIO_VSOCK_TYPE_STREAM || type_ == VIRTIO_VSOCK_TYPE_SEQPACKET
+}
+
+/// Validates whether `op` is a defined VirtIO 1.2 §5.10.6 packet operation (`REQUEST..=CREDIT_REQUEST`).
+#[inline]
+pub const fn vsock_op_is_valid(op: u16) -> bool {
+    op >= VIRTIO_VSOCK_OP_REQUEST && op <= VIRTIO_VSOCK_OP_CREDIT_REQUEST
+}
+
+/// Pure 44-byte little-endian VirtIO 1.2 §5.10.6 `VirtioVsockHdrWire` codec wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirtioVsockHdrWire {
+    pub src_cid: u64,
+    pub dst_cid: u64,
+    pub src_port: u32,
+    pub dst_port: u32,
+    pub len: u32,
+    pub type_: u16,
+    pub op: u16,
+    pub flags: u32,
+    pub buf_alloc: u32,
+    pub fwd_cnt: u32,
+}
+
+impl VirtioVsockHdrWire {
+    pub const SIZE: usize = VIRTIO_VSOCK_HDR_LEN;
+
+    #[inline]
+    pub const fn to_hdr(&self) -> VirtioVsockHdr {
+        VirtioVsockHdr {
+            src_cid: self.src_cid,
+            dst_cid: self.dst_cid,
+            src_port: self.src_port,
+            dst_port: self.dst_port,
+            len: self.len,
+            type_: self.type_,
+            op: self.op,
+            flags: self.flags,
+            buf_alloc: self.buf_alloc,
+            fwd_cnt: self.fwd_cnt,
+        }
+    }
+
+    #[inline]
+    pub const fn from_hdr(h: VirtioVsockHdr) -> Self {
+        Self {
+            src_cid: h.src_cid,
+            dst_cid: h.dst_cid,
+            src_port: h.src_port,
+            dst_port: h.dst_port,
+            len: h.len,
+            type_: h.type_,
+            op: h.op,
+            flags: h.flags,
+            buf_alloc: h.buf_alloc,
+            fwd_cnt: h.fwd_cnt,
+        }
+    }
+
+    #[inline]
+    pub const fn is_seqpacket_eom(&self) -> bool {
+        self.type_ == VIRTIO_VSOCK_TYPE_SEQPACKET && (self.flags & VIRTIO_VSOCK_SEQ_EOM) != 0
+    }
+
+    #[inline]
+    pub const fn is_seqpacket_eor(&self) -> bool {
+        self.type_ == VIRTIO_VSOCK_TYPE_SEQPACKET && (self.flags & VIRTIO_VSOCK_SEQ_EOR) != 0
+    }
+
+    #[inline]
+    pub fn encode(&self) -> [u8; VIRTIO_VSOCK_HDR_LEN] {
+        self.to_hdr().encode_44b()
+    }
+
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        VirtioVsockHdr::decode_44b(raw).map(Self::from_hdr)
+    }
+}
+
+/// Encodes a 4-byte little-endian VirtIO 1.2 §5.10.6.4 `struct virtio_vsock_event`.
+#[inline]
+pub fn encode_vsock_event(id: u32) -> [u8; VIRTIO_VSOCK_EVENT_LEN] {
+    id.to_le_bytes()
+}
+
+/// Decodes a 4-byte little-endian VirtIO 1.2 §5.10.6.4 `struct virtio_vsock_event`.
+#[inline]
+pub fn decode_vsock_event(raw: &[u8]) -> Option<u32> {
+    if raw.len() < VIRTIO_VSOCK_EVENT_LEN {
+        return None;
+    }
+    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}

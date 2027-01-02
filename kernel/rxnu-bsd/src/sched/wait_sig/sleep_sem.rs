@@ -176,7 +176,7 @@ pub(crate) fn try_park_post_syscall_retry(
         if matches!(*act, SyscallAction::ReturnToUser(0x1000_4003)) {
             let rcv_port = rxnu_mach::PortName(frame.arg4_r8 as u32);
             let (active_rcv, next_mk_dl) = {
-                let ipc = proc.task.ipc.lock();
+                let ipc = proc.task.ipc.read();
                 let active = ipc.is_active_receive_or_pset(rcv_port);
                 let mk_dl = if active { ipc.next_mk_timer_deadline_ns() } else { None };
                 (active, mk_dl)
@@ -295,7 +295,7 @@ pub(crate) fn try_park_post_syscall_retry(
         )
     ) && matches!(*act, SyscallAction::ReturnBsdError(code) if code == Errno::Eagain.code())
         && !msg_dontwait
-        && proc.fds.lock().is_blocking_stream_fd(frame.arg0_rdi as i32)
+        && proc.fds.read().is_blocking_stream_fd(frame.arg0_rdi as i32)
     {
         if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
             if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {

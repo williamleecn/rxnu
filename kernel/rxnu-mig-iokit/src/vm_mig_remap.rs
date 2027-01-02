@@ -83,7 +83,7 @@ impl IokitMigServer {
         if pname.raw() == 0 {
             return Ok(Arc::clone(target));
         }
-        let port_opt = caller.ipc.lock().lookup_receive_or_send(pname).ok();
+        let port_opt = caller.ipc.read().lookup_receive_or_send(pname).ok();
         if let Some(p) = port_opt {
             match *p.kobject() {
                 KernelObject::Task { pid, .. } => {
@@ -167,7 +167,7 @@ impl IokitMigServer {
                     u32::from_le_bytes([tail[12], tail[13], tail[14], tail[15]]);
                 cand.slot_index().is_some()
                     && copy_after <= 1
-                    && caller.ipc.lock().lookup_receive_or_send(cand).is_ok()
+                    && caller.ipc.read().lookup_receive_or_send(cand).is_ok()
             } else {
                 false
             };

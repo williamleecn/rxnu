@@ -74,7 +74,7 @@ impl XnuSyscallRouter {
                     if addr_len < 2 {
                         return Err(Errno::Einval);
                     }
-                    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                    let vid_opt = proc.fds.read().get_vsock_id(fd);
                     if let Some(vid) = vid_opt {
                         if addr_len < 12 {
                             return Err(Errno::Einval);
@@ -89,7 +89,7 @@ impl XnuSyscallRouter {
                         return Ok(0);
                     }
                     let (sid, is_nb) = {
-                        let fg = proc.fds.lock();
+                        let fg = proc.fds.read();
                         (fg.get_socket_id(fd)?, fg.is_fd_nonblocking(fd))
                     };
                     let raw = proc
@@ -180,7 +180,7 @@ impl XnuSyscallRouter {
                     let len = (frame.arg2_rdx as usize).min(65536);
                     let to_va = frame.arg4_r8;
                     let to_len = (frame.arg5_r9 as usize).min(128);
-                    let vid_opt = proc.fds.lock().get_vsock_id(fd);
+                    let vid_opt = proc.fds.read().get_vsock_id(fd);
                     if let Some(vid) = vid_opt {
                         let kbuf = proc
                             .task
@@ -191,7 +191,7 @@ impl XnuSyscallRouter {
                         let sent = proc.vfs.vsock.send_stream(vid, &kbuf)?;
                         return Ok(sent as i64);
                     }
-                    let sid = proc.fds.lock().get_socket_id(fd)?;
+                    let sid = proc.fds.read().get_socket_id(fd)?;
                     if proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid) {
                         let (kbuf, dst6_opt) = {
                             let mut vm = proc.task.vm.lock();

@@ -229,7 +229,7 @@ impl SchedulerInner {
         // 1. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`) FIRST: `EventManager` is serial (`<= 1` owner),
         //    while `WorkqKevent` (`want_mgr = false`, e.g. `launchd` `EVFILT_PROC`) is concurrent!
         let wq_kq = Arc::clone(&proc.workq_kqueue.read());
-        let wq_may_ready = if let Some(ipc_guard) = proc.task.ipc.try_lock() {
+        let wq_may_ready = if let Some(ipc_guard) = proc.task.ipc.try_read() {
             !wq_kq.is_empty() && wq_kq.may_have_ready_events(&ipc_guard, now_ns)
         } else {
             false
@@ -237,7 +237,7 @@ impl SchedulerInner {
         if wq_may_ready {
             if !owners.has_event_mgr(proc.pid) && self.can_acquire_or_spawn_workq_slot(proc) {
                 let mut ready = if let (Some(fds_guard), Some(ipc_guard)) =
-                    (proc.fds.try_lock(), proc.task.ipc.try_lock())
+                    (proc.fds.try_read(), proc.task.ipc.try_read())
                 {
                     let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                     let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
@@ -288,14 +288,14 @@ impl SchedulerInner {
             let still_ready = proc
                 .task
                 .ipc
-                .try_lock()
+                .try_read()
                 .is_some_and(|ipc| wq_kq.may_have_ready_events(&ipc, now_ns));
             if !owners.has_workq_kevent(proc.pid)
                 && still_ready
                 && self.can_acquire_or_spawn_workq_slot(proc)
             {
                 let mut ready = if let (Some(fds_guard), Some(ipc_guard)) =
-                    (proc.fds.try_lock(), proc.task.ipc.try_lock())
+                    (proc.fds.try_read(), proc.task.ipc.try_read())
                 {
                     let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                     let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
@@ -346,7 +346,7 @@ impl SchedulerInner {
         let mut workloops: Vec<(u64, Arc<KqueueInstance>)> = Vec::new();
         if let Some(wl_guard) = proc.workloop_kqueues.try_lock() {
             if !wl_guard.is_empty() {
-                if let Some(ipc_guard) = proc.task.ipc.try_lock() {
+                if let Some(ipc_guard) = proc.task.ipc.try_read() {
                     for (&id, kq) in wl_guard.iter() {
                         if !owners.has_workloop(proc.pid, id)
                             && kq.may_have_ready_events(&ipc_guard, now_ns)
@@ -364,7 +364,7 @@ impl SchedulerInner {
                 || proc
                     .task
                     .ipc
-                    .try_lock()
+                    .try_read()
                     .is_some_and(|ipc| kq.may_have_ready_events(&ipc, now_ns));
             if owners.has_workloop(proc.pid, kqid) || !wl_ready_now {
                 continue;
@@ -382,7 +382,7 @@ impl SchedulerInner {
                 break;
             }
             let mut ready = if let (Some(fds_guard), Some(ipc_guard)) =
-                (proc.fds.try_lock(), proc.task.ipc.try_lock())
+                (proc.fds.try_read(), proc.task.ipc.try_read())
             {
                 let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
                 let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);

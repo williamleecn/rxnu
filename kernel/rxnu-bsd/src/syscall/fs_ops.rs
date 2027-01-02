@@ -62,7 +62,7 @@ fn uncollapsed_dirfd_path(proc: &BsdProcess, dirfd: i32, raw: &str) -> BsdResult
     let base = if dirfd == AT_FDCWD_DARWIN {
         proc.cwd.read().clone()
     } else {
-        proc.fds.lock().get_fd_path(dirfd)?
+        proc.fds.read().get_fd_path(dirfd)?
     };
     if base == "/" {
         Ok(alloc::format!("/{}", raw))
@@ -117,7 +117,7 @@ fn parse_dprotected_mode_and_class(
 
 fn apply_dp_class_if_set(proc: &BsdProcess, fd: i32, dp_class: Option<i32>) {
     if let Some(cls) = dp_class {
-        if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) {
+        if let Ok(fd_p) = proc.fds.read().get_fd_path(fd) {
             let _ = proc.vfs.dataprotect_attrtag.set_protection_class_for_canon(&fd_p, cls);
         }
     }
@@ -157,7 +157,7 @@ impl XnuSyscallRouter {
                 let fd = proc.fds.lock().open_with_mode(&path, oflags, mode, proc.current_umask())?;
                 apply_dp_class_if_set(proc, fd, dp_class);
                 if !existed {
-                    if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) { record_creator_owner_if_nonroot(proc, &fd_p); }
+                    if let Ok(fd_p) = proc.fds.read().get_fd_path(fd) { record_creator_owner_if_nonroot(proc, &fd_p); }
                 }
                 if num == SYS_OPEN_EXTENDED {
                     proc.vfs.phase21.kauth_acl_ext.handle_sys_open_extended_xsec(proc, &path, frame)?;
@@ -197,7 +197,7 @@ impl XnuSyscallRouter {
                 let fd = proc.fds.lock().open_guarded_with_mode(&path, oflags, mode, proc.current_umask(), guard_id, frame.arg2_rdx as u32)?;
                 apply_dp_class_if_set(proc, fd, dp_class);
                 if !existed {
-                    if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) { record_creator_owner_if_nonroot(proc, &fd_p); }
+                    if let Ok(fd_p) = proc.fds.read().get_fd_path(fd) { record_creator_owner_if_nonroot(proc, &fd_p); }
                 }
                 Ok(fd as i64)
             }
@@ -231,7 +231,7 @@ impl XnuSyscallRouter {
                         Ok(raw_auth) => {
                             let authfd = i32::from_le_bytes([raw_auth[0], raw_auth[1], raw_auth[2], raw_auth[3]]);
                             if authfd != -1 && authfd != 0 {
-                                let _ = proc.fds.lock().get_cloexec_flags(authfd)?;
+                                let _ = proc.fds.read().get_cloexec_flags(authfd)?;
                             }
                         }
                         Err(_) if hw_pmap => return Err(Errno::Efault),
@@ -253,7 +253,7 @@ impl XnuSyscallRouter {
                 let fd = proc.fds.lock().open_with_mode(&path, oflags, mode, proc.current_umask())?;
                 apply_dp_class_if_set(proc, fd, dp_class);
                 if !existed {
-                    if let Ok(fd_p) = proc.fds.lock().get_fd_path(fd) {
+                    if let Ok(fd_p) = proc.fds.read().get_fd_path(fd) {
                         record_creator_owner_if_nonroot(proc, &fd_p);
                     }
                 }
@@ -290,7 +290,7 @@ impl XnuSyscallRouter {
                 Ok(copy_len as i64)
             }
             SYS_FREADLINK => {
-                let p = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
+                let p = proc.fds.read().get_fd_path(frame.arg0_rdi as i32)?;
                 let target = proc.vfs.readlink(&p)?;
                 let tb = target.as_bytes();
                 let copy_len = tb.len().min((frame.arg2_rdx as usize).min(4096));

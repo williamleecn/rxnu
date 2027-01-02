@@ -238,7 +238,7 @@ impl FileportMknodSubsystem {
     /// - Shares the live `Arc<OpenFile>` (`fileglob`) cursor/flags while stripping descriptor-local
     ///   `FD_CLOEXEC` and guard attributes on the stored `FdEntry`.
     pub fn makeport_for_proc(&self, proc: &BsdProcess, fd: i32) -> BsdResult<u32> {
-        let mut desc = proc.fds.lock().clone_fd_entry(fd)?;
+        let mut desc = proc.fds.read().clone_fd_entry(fd)?;
         proc.vfs.guarded_fd.check_fileport(proc.pid, fd, &desc)?;
         if matches!(desc.file.entry, VfsEntry::Kqueue(_)) {
             return Err(Errno::Einval);
@@ -275,8 +275,7 @@ impl FileportMknodSubsystem {
         }
         let port = proc
             .task
-            .ipc
-            .lock()
+            .ipc.read()
             .lookup_receive_or_send(PortName(port_raw))
             .map_err(|_| Errno::Einval)?;
         let KernelObject::IoService(ref kobj) = *port.kobject() else {

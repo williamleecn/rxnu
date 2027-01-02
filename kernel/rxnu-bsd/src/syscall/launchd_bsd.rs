@@ -247,7 +247,7 @@ impl XnuSyscallRouter {
             }
             SYS_NECP_CLIENT_ACTION => {
                 let fd = frame.arg0_rdi as i32;
-                let hid = proc.fds.lock().get_necp_handle(fd)?;
+                let hid = proc.fds.read().get_necp_handle(fd)?;
                 proc.vfs.necp.handle_client_action(proc, hid, frame)
             }
             SYS_NECP_SESSION_OPEN => {
@@ -262,7 +262,7 @@ impl XnuSyscallRouter {
             }
             SYS_NECP_SESSION_ACTION => {
                 let fd = frame.arg0_rdi as i32;
-                let hid = proc.fds.lock().get_necp_handle(fd)?;
+                let hid = proc.fds.read().get_necp_handle(fd)?;
                 proc.vfs.necp.handle_session_action(proc, hid, frame)
             }
 
@@ -288,7 +288,7 @@ impl XnuSyscallRouter {
                     return Err(Errno::Enosys);
                 }
                 let fd = frame.arg0_rdi as i32;
-                let hid = proc.fds.lock().get_skywalk_handle(fd)?;
+                let hid = proc.fds.read().get_skywalk_handle(fd)?;
                 proc.vfs.skywalk.dispatch_nexus_or_channel_syscall(proc, num, Some(hid), frame)
             }
 

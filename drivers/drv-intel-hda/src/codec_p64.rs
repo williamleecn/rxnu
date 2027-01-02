@@ -37,10 +37,10 @@ pub const fn encode_hda_verb4_payload16(cad: u8, nid: u8, verb4: u8, payload16: 
 }
 
 /// Encodes `(sample_rate_hz, bits_per_sample, channels)` into the 16-bit Intel HDA Stream Format word.
-/// Supports `48000`, `44100`, `96000`, `192000`, `24000`, `22050`, `16000`, `11025`, `8000` Hz,
-/// `8`/`16`/`20`/`24`/`32`-bit samples, and `1..=8` channels.
-pub fn encode_hda_pcm_format(sample_rate_hz: u32, bits_per_sample: u8, channels: u8) -> Option<u16> {
-    if !(1..=8).contains(&channels) {
+/// Supports `48000`, `44100`, `88200`, `96000`, `144000`, `176400`, `192000`, `24000`, `22050`,
+/// `16000`, `12000`, `11025`, `8000` Hz, `8`/`16`/`20`/`24`/`32`-bit samples, and `1..=16` channels.
+pub const fn encode_hda_pcm_format(sample_rate_hz: u32, bits_per_sample: u8, channels: u8) -> Option<u16> {
+    if channels == 0 || channels > 16 {
         return None;
     }
     let (base_44k, mult, div): (u16, u16, u16) = match sample_rate_hz {

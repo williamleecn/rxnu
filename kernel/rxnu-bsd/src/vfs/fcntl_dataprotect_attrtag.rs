@@ -308,7 +308,7 @@ impl VfsDataProtectAttrTagEngine {
 
 fn resolve_canonical_vnode_fd_path(proc: &BsdProcess, fd: i32) -> BsdResult<String> {
     let (mode, raw_path_opt) = {
-        let fds = proc.fds.lock();
+        let fds = proc.fds.read();
         let st = fds.stat_fd_ex(fd)?;
         (st.mode, fds.get_fd_path(fd).ok())
     };
@@ -331,7 +331,7 @@ pub fn handle_fcntl_dataprotect_or_attrtag(
 ) -> BsdResult<i64> {
     match cmd {
         F_GETPROTECTIONLEVEL => {
-            let _ = proc.fds.lock().stat_fd_ex(fd)?;
+            let _ = proc.fds.read().stat_fd_ex(fd)?;
             Ok(i64::from(PROTECTION_LEVEL_TIER2))
         }
         F_GETPROTECTIONCLASS => {

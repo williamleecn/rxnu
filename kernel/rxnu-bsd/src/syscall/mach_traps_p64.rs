@@ -145,7 +145,7 @@ impl XnuSyscallRouter {
             | MACH_TRAP_SEMAPHORE_SIGNAL_ALL
             | MACH_TRAP_SEMAPHORE_SIGNAL_THREAD => {
                 let pname = PortName(frame.arg0_rdi as u32);
-                let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) else {
+                let Ok(port) = proc.task.ipc.read().lookup_receive_or_send(pname) else {
                     return KernReturn::InvalidName.code() as i64;
                 };
                 let KernelObject::Semaphore(ref sem) = *port.kobject() else {
@@ -162,8 +162,7 @@ impl XnuSyscallRouter {
             | MACH_TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL => {
                 let Ok(port) = proc
                     .task
-                    .ipc
-                    .lock()
+                    .ipc.read()
                     .lookup_receive_or_send(PortName(frame.arg0_rdi as u32))
                 else {
                     return KernReturn::InvalidName.code() as i64;
@@ -176,8 +175,7 @@ impl XnuSyscallRouter {
                 {
                     let Ok(sport) = proc
                         .task
-                        .ipc
-                        .lock()
+                        .ipc.read()
                         .lookup_receive_or_send(PortName(frame.arg1_rsi as u32))
                     else {
                         return KernReturn::InvalidName.code() as i64;
@@ -281,8 +279,7 @@ impl XnuSyscallRouter {
             MACH_TRAP_PID_FOR_TASK => {
                 let resolved_pid = proc
                     .task
-                    .ipc
-                    .lock()
+                    .ipc.read()
                     .lookup_receive_or_send(PortName(frame.arg0_rdi as u32))
                     .ok()
                     .and_then(|p| match *p.kobject() {
@@ -329,8 +326,7 @@ impl XnuSyscallRouter {
                 };
                 let res = proc
                     .task
-                    .ipc
-                    .lock()
+                    .ipc.read()
                     .lookup_receive_only(PortName(frame.arg0_rdi as u32))
                     .and_then(|port| port.arm_mk_timer(expire_time));
                 match res {
@@ -341,8 +337,7 @@ impl XnuSyscallRouter {
             MACH_TRAP_MK_TIMER_CANCEL => {
                 let armed_res = proc
                     .task
-                    .ipc
-                    .lock()
+                    .ipc.read()
                     .lookup_receive_only(PortName(frame.arg0_rdi as u32))
                     .and_then(|port| port.cancel_mk_timer());
                 match armed_res {
@@ -397,7 +392,7 @@ impl XnuSyscallRouter {
             58 => KernReturn::Success.code() as i64,
             63 => {
                 let tp = PortName(frame.arg0_rdi as u32);
-                if tp.raw() != 0 && proc.task.ipc.lock().lookup_send(tp).is_err() {
+                if tp.raw() != 0 && proc.task.ipc.read().lookup_send(tp).is_err() {
                     return KernReturn::InvalidName.code() as i64;
                 }
                 KernReturn::Success.code() as i64
@@ -542,8 +537,7 @@ impl XnuSyscallRouter {
         }
         if proc
             .task
-            .ipc
-            .lock()
+            .ipc.read()
             .lookup_receive_or_send(target_tport)
             .is_err()
         {

@@ -78,7 +78,7 @@ fn resolve_target_thread_tid(
     task: &MachTaskContext,
     remote_port: PortName,
 ) -> Result<u64, KernReturn> {
-    if let Ok(port) = task.ipc.lock().lookup_receive_or_send(remote_port) {
+    if let Ok(port) = task.ipc.read().lookup_receive_or_send(remote_port) {
         return match *port.kobject() {
             KernelObject::Thread { tid, .. } => Ok(tid),
             _ => Ok(((task.pid as u64) << 32) | (remote_port.raw() as u64)),

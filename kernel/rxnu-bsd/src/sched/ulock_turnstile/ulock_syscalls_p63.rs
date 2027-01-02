@@ -66,7 +66,7 @@ pub fn handle_sys_bsdthread_ctl(
             return caller_tid;
         }
         let pname = PortName(port_or_zero as u32);
-        if let Ok(p) = proc.task.ipc.lock().lookup_receive_or_send(pname) {
+        if let Ok(p) = proc.task.ipc.read().lookup_receive_or_send(pname) {
             if let KernelObject::Thread { tid, .. } = p.kobject() {
                 return *tid;
             }

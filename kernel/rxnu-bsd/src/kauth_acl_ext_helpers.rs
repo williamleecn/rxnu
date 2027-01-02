@@ -180,7 +180,7 @@ impl KauthAclExtSubsystem {
 
     /// Handles `#283 fchmod_extended(int fd, uid_t uid, gid_t gid, int mode, user_addr_t xsecurity)`.
     pub fn handle_sys_fchmod_extended(&self, proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult<i64> {
-        let fd_path = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
+        let fd_path = proc.fds.read().get_fd_path(frame.arg0_rdi as i32)?;
         let norm_path = proc.vfs.resolve_path_with_symlinks(&fd_path, false).unwrap_or(fd_path);
         self.apply_chmod_extended_on_path(proc, &norm_path, frame.arg1_rsi as u32, frame.arg2_rdx as u32, frame.arg3_r10 as i32, frame.arg4_r8, false)?;
         Ok(0)

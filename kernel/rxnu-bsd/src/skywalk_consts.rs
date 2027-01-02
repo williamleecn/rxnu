@@ -8,6 +8,10 @@
 mod skywalk_consts_p64;
 pub use self::skywalk_consts_p64::*;
 
+#[path = "skywalk_pf_darwin25.rs"]
+mod skywalk_pf_darwin25;
+pub use self::skywalk_pf_darwin25::*;
+
 /// Darwin XNU BSD syscall numbers (`xnu/bsd/kern/syscalls.master` `#503..#514`).
 pub const SYS_NEXUS_OPEN: u32 = 503;
 pub const SYS_NEXUS_REGISTER: u32 = 504;

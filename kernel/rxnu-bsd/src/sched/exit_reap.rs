@@ -51,7 +51,7 @@ pub(crate) fn notify_proc_all_kqueues_exit(
     exited_pid: u32,
     enc_status: i32,
 ) {
-    target.fds.lock().notify_kqueues_proc_exit(exited_pid, enc_status);
+    target.fds.read().notify_kqueues_proc_exit(exited_pid, enc_status);
     target.workq_kqueue.read().notify_proc_exit(exited_pid, enc_status);
     let workloops: Vec<Arc<crate::kqueue::KqueueInstance>> =
         target.workloop_kqueues.lock().values().cloned().collect();
@@ -80,7 +80,7 @@ impl SchedulerInner {
             }
             let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
             let ready = {
-                let ipc = t.proc.task.ipc.lock();
+                let ipc = t.proc.task.ipc.read();
                 !ipc.is_active_receive_or_pset(rp)
                     || ipc.pending_messages_on_port_or_pset(rp).unwrap_or(0) > 0
             };

@@ -411,7 +411,7 @@ pub struct BsdProcess {
     pub slot: u64,
     pub task: Arc<MachTaskContext>,
     pub vfs: Arc<RamFs>,
-    pub fds: Arc<IrqSpinLock<FdTable>>,
+    pub fds: Arc<ProcRwField<FdTable>>,
     pub cwd: Arc<ProcRwField<String>>,
     pub comm: Arc<ProcRwField<String>>,
     pub exec_path: Arc<ProcRwField<String>>,
@@ -507,7 +507,7 @@ impl BsdProcess {
         }
         let mut fdt = FdTable::new_with_stdio(Arc::clone(&vfs));
         fdt.set_owner_pid(pid);
-        let init_fds = Arc::new(IrqSpinLock::new(fdt));
+        let init_fds = Arc::new(ProcRwField::new(fdt));
         let init_cwd = Arc::new(ProcRwField::new(String::from("/")));
         vfs.set_registered_fds_and_cwd(pid, &init_fds, &init_cwd);
         let init_cr3 = task.vm.lock().cr3_phys();

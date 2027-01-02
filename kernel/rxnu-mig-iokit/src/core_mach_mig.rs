@@ -157,7 +157,7 @@ impl IokitMigServer {
             };
             return Ok(Self::encode_single_u32_reply(req_hdr, p.raw()));
         }
-        let ptype = task.ipc.lock().port_type_mask(PortName(arg0)).unwrap_or(0);
+        let ptype = task.ipc.read().port_type_mask(PortName(arg0)).unwrap_or(0);
         Ok(Self::encode_single_u32_reply(req_hdr, ptype))
     }
 
@@ -172,7 +172,7 @@ impl IokitMigServer {
         let name = PortName(r.read_u32()?);
         let flavor = r.read_u32()? as i32;
         let cnt = (r.read_u32()? as usize).min(17);
-        match target.ipc.lock().get_port_attributes(name, flavor, cnt) {
+        match target.ipc.read().get_port_attributes(name, flavor, cnt) {
             Ok(words) => Ok(Self::encode_simple_word_array_reply(req_hdr, &words)),
             Err(kr) => Ok(encode_mig_error_reply(req_hdr, kr)),
         }

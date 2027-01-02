@@ -249,7 +249,7 @@ impl SockBatchNetagentSubsystem {
     }
 
     fn resolve_send_endpoint(proc: &BsdProcess, fd: i32) -> BsdResult<SendEndpoint> {
-        let fg = proc.fds.lock();
+        let fg = proc.fds.read();
         fg.check_write_syscall_guard(fd, None)?;
         let ent = fg.clone_fd_entry(fd)?;
         if (ent.file.flags() & 0x3) == O_RDONLY {
@@ -265,7 +265,7 @@ impl SockBatchNetagentSubsystem {
     }
 
     fn resolve_recv_endpoint(proc: &BsdProcess, fd: i32) -> BsdResult<RecvEndpoint> {
-        let fg = proc.fds.lock();
+        let fg = proc.fds.read();
         let ent = fg.clone_fd_entry(fd)?;
         if (ent.file.flags() & 0x3) == O_WRONLY {
             return Err(Errno::Ebadf);

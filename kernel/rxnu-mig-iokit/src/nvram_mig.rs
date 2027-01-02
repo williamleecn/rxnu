@@ -106,7 +106,7 @@ fn lookup_entry_from_send_port(
     task: &MachTaskContext,
     port_name: PortName,
 ) -> Result<Arc<RegistryEntry>, KernReturn> {
-    let port = task.ipc.lock().lookup_send(port_name)?;
+    let port = task.ipc.read().lookup_send(port_name)?;
     let KernelObject::IoService(ref k_svc) = *port.kobject() else {
         return Err(KernReturn::InvalidRight);
     };

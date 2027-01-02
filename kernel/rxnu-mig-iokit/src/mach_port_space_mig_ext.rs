@@ -16,7 +16,7 @@ impl IokitMigServer {
     ) -> Result<Vec<u8>, KernReturn> {
         const IPC_INFO_NAME_BYTES: usize = 28; // 7 * sizeof(natural_t)
         let entries: Vec<(u32, u32, u32)> = {
-            let ipc = target.ipc.lock();
+            let ipc = target.ipc.read();
             let (names, types) = ipc.port_names_and_types();
             let mut list = Vec::with_capacity(names.len());
             for (&raw_name, &ptype) in names.iter().zip(types.iter()) {
@@ -111,7 +111,7 @@ impl IokitMigServer {
         let Ok(raw_name) = r.read_u32() else {
             return Ok(encode_mig_error_reply(req_hdr, KernReturn::MigBadArguments));
         };
-        let used = match target.ipc.lock().lookup_any_port(PortName(raw_name)) {
+        let used = match target.ipc.read().lookup_any_port(PortName(raw_name)) {
             Ok(port) => port.dead_name_watcher_count() as u32,
             Err(kr) => return Ok(encode_mig_error_reply(req_hdr, kr)),
         };
@@ -212,7 +212,7 @@ impl IokitMigServer {
         let mut kaddr = 0u64;
         if r.skip_ndr().is_ok() {
             if let Ok(raw) = r.read_u32() {
-                if let Ok(p) = target.ipc.lock().lookup_receive_or_send(PortName(raw)) {
+                if let Ok(p) = target.ipc.read().lookup_receive_or_send(PortName(raw)) {
                     match p.kobject() {
                         KernelObject::None => {}
                         KernelObject::Task { pid, .. } => {

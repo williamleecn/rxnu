@@ -170,7 +170,7 @@ pub(super) fn evaluate_darwin24_container_selector(
                 .read_user_bytes(arg_uptr, 8)
                 .map_err(Errno::from_kern_return)?;
             let fd = i64::from_le_bytes(raw[0..8].try_into().unwrap()) as i32;
-            let Some(vpath) = proc.fds.lock().canonical_vnode_path_for_fd(fd) else {
+            let Some(vpath) = proc.fds.read().canonical_vnode_path_for_fd(fd) else {
                 return Err(Errno::Ebadf);
             };
             let canon = canonicalize_seatbelt_path(&vpath);
@@ -194,7 +194,7 @@ pub(super) fn evaluate_darwin24_container_selector(
                 .map_err(Errno::from_kern_return)?;
             let fd = i64::from_le_bytes(raw[0..8].try_into().unwrap()) as i32;
             let out_ptr = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-            let Some(vpath) = proc.fds.lock().canonical_vnode_path_for_fd(fd) else {
+            let Some(vpath) = proc.fds.read().canonical_vnode_path_for_fd(fd) else {
                 return Err(Errno::Ebadf);
             };
             let canon = canonicalize_seatbelt_path(&vpath);
@@ -236,7 +236,7 @@ pub(super) fn evaluate_darwin24_container_selector(
             if storage_class.is_empty() {
                 return Err(Errno::Einval);
             }
-            let path = proc.fds.lock().get_fd_path(fd)?;
+            let path = proc.fds.read().get_fd_path(fd)?;
             proc.vfs
                 .set_xattr(&path, XATTR_APPLE_ROOTLESS, storage_class.into_bytes(), 0)?;
             Ok(0)

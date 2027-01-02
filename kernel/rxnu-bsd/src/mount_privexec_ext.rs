@@ -62,7 +62,7 @@ impl MountPrivexecSubsystem {
 
     fn resolve_open_dir_fd_path(proc: &BsdProcess, fd: i32) -> BsdResult<String> {
         let dir_path = {
-            let fds = proc.fds.lock();
+            let fds = proc.fds.read();
             let (is_dir, _) = fds.stat_fd(fd)?;
             if !is_dir {
                 return Err(Errno::Enotdir);

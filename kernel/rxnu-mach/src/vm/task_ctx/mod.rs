@@ -18,6 +18,49 @@ pub fn fast_exclusive_cr3_drop_count() -> u64 {
     FAST_EXCLUSIVE_CR3_DROPS.load(Ordering::Acquire)
 }
 
+/// Reader/writer lock wrapper for a task's `IpcSpace`, matching Apple XNU
+/// `is_read_lock(space)` / `is_write_lock(space)` (`osfmk/ipc/ipc_space.h`).
+///
+/// Mutating callers retain `.lock()` as an alias for `.write()` for compatibility.
+pub struct TaskIpcLock(IrqRwLock<crate::IpcSpace>);
+
+impl TaskIpcLock {
+    #[inline]
+    pub const fn new(space: crate::IpcSpace) -> Self {
+        Self(IrqRwLock::new(space))
+    }
+
+    #[inline]
+    pub fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, crate::IpcSpace> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub fn write(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, crate::IpcSpace> {
+        self.0.write()
+    }
+
+    #[inline]
+    pub fn try_read(&self) -> Option<rxnu_hal::sync::IrqRwReadGuard<'_, crate::IpcSpace>> {
+        self.0.try_read()
+    }
+
+    #[inline]
+    pub fn try_write(&self) -> Option<rxnu_hal::sync::IrqRwWriteGuard<'_, crate::IpcSpace>> {
+        self.0.try_write()
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<rxnu_hal::sync::IrqRwWriteGuard<'_, crate::IpcSpace>> {
+        self.0.try_write()
+    }
+
+    #[inline]
+    pub fn lock(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, crate::IpcSpace> {
+        self.0.write()
+    }
+}
+
 /// Bundled user/kernel `MachTask` context combining `IpcSpace` + `TaskVmSpace` + credentials.
 pub struct MachTaskContext {
     pub pid: u32,
@@ -25,7 +68,7 @@ pub struct MachTaskContext {
     euid: AtomicU32,
     pub audit_token: crate::AuditToken,
     audit_live: IrqRwLock<crate::AuditToken>,
-    pub ipc: IrqSpinLock<crate::IpcSpace>,
+    pub ipc: TaskIpcLock,
     pub vm: IrqSpinLock<TaskVmSpace>,
     is_isolated_cr3_cached: bool,
     mig_registered: AtomicBool,
@@ -58,7 +101,7 @@ impl MachTaskContext {
             euid: AtomicU32::new(uid),
             audit_token: tok,
             audit_live: IrqRwLock::new(tok),
-            ipc: IrqSpinLock::new(crate::IpcSpace::new(pid)),
+            ipc: TaskIpcLock::new(crate::IpcSpace::new(pid)),
             vm: IrqSpinLock::new(vm),
             is_isolated_cr3_cached: is_iso,
             mig_registered: AtomicBool::new(false),
@@ -117,7 +160,7 @@ impl MachTaskContext {
             euid: AtomicU32::new(cur_euid),
             audit_token: child_tok,
             audit_live: IrqRwLock::new(child_tok),
-            ipc: IrqSpinLock::new(crate::IpcSpace::new(child_pid)),
+            ipc: TaskIpcLock::new(crate::IpcSpace::new(child_pid)),
             vm: IrqSpinLock::new(child_vm),
             is_isolated_cr3_cached: is_iso,
             mig_registered: AtomicBool::new(false),

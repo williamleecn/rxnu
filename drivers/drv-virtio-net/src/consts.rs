@@ -116,3 +116,130 @@ impl VirtioNetTelemetrySnapshot {
         }
     }
 }
+
+// === Wave 27 Track 3 (Phase 163): VirtIO 1.2 Spec & Wire Codec Parity ===
+
+/// Remaining VirtIO 1.2 §5.1.3 Network Device feature bits (bank 0 `0..31`).
+pub const VIRTIO_NET_F_GUEST_CSUM: u32 = 1 << 1;
+pub const VIRTIO_NET_F_CTRL_GUEST_OFFLOADS: u32 = 1 << 2;
+pub const VIRTIO_NET_F_GSO: u32 = 1 << 6;
+pub const VIRTIO_NET_F_GUEST_TSO4: u32 = 1 << 7;
+pub const VIRTIO_NET_F_GUEST_TSO6: u32 = 1 << 8;
+pub const VIRTIO_NET_F_GUEST_ECN: u32 = 1 << 9;
+pub const VIRTIO_NET_F_GUEST_UFO: u32 = 1 << 10;
+pub const VIRTIO_NET_F_HOST_TSO4: u32 = 1 << 11;
+pub const VIRTIO_NET_F_HOST_TSO6: u32 = 1 << 12;
+pub const VIRTIO_NET_F_HOST_ECN: u32 = 1 << 13;
+pub const VIRTIO_NET_F_HOST_UFO: u32 = 1 << 14;
+pub const VIRTIO_NET_F_CTRL_VQ: u32 = 1 << 17;
+pub const VIRTIO_NET_F_CTRL_RX: u32 = 1 << 18;
+pub const VIRTIO_NET_F_CTRL_VLAN: u32 = 1 << 19;
+pub const VIRTIO_NET_F_CTRL_RX_EXTRA: u32 = 1 << 20;
+pub const VIRTIO_NET_F_GUEST_ANNOUNCE: u32 = 1 << 21;
+pub const VIRTIO_NET_F_CTRL_MAC_ADDR: u32 = 1 << 23;
+
+/// VirtIO 1.2 §5.1.3 Network Device feature bits (bank 1 `32..63`, shifted by 32).
+pub const VIRTIO_NET_F_HASH_REPORT_HI: u32 = 1 << (57 - 32);
+pub const VIRTIO_NET_F_GUEST_HDRLEN_HI: u32 = 1 << (59 - 32);
+pub const VIRTIO_NET_F_RSS_HI: u32 = 1 << (60 - 32);
+pub const VIRTIO_NET_F_RSC_EXT_HI: u32 = 1 << (61 - 32);
+pub const VIRTIO_NET_F_STANDBY_HI: u32 = 1 << (62 - 32);
+pub const VIRTIO_NET_F_SPEED_DUPLEX_HI: u32 = 1 << (63 - 32);
+
+/// VirtIO 1.2 §5.1.6 `struct virtio_net_hdr_v1` flags.
+pub const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+pub const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 2;
+pub const VIRTIO_NET_HDR_F_RSC_INFO: u8 = 4;
+
+/// VirtIO 1.2 §5.1.6 `struct virtio_net_hdr_v1` GSO types & ECN flag.
+pub const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+pub const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+pub const VIRTIO_NET_HDR_GSO_UDP: u8 = 3;
+pub const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+pub const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
+pub const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+
+/// VirtIO 1.2 §5.1.4 Link status bit (`VIRTIO_NET_S_LINK_UP = 1` defined above).
+pub const VIRTIO_NET_S_ANNOUNCE: u16 = 2;
+
+/// VirtIO 1.2 §5.1.6.5 Control virtqueue classes & ack values.
+pub const VIRTIO_NET_CTRL_RX: u8 = 0;
+pub const VIRTIO_NET_CTRL_MAC: u8 = 1;
+pub const VIRTIO_NET_CTRL_VLAN: u8 = 2;
+pub const VIRTIO_NET_CTRL_ANNOUNCE: u8 = 3;
+pub const VIRTIO_NET_CTRL_MQ: u8 = 4;
+pub const VIRTIO_NET_CTRL_GUEST_OFFLOADS: u8 = 5;
+pub const VIRTIO_NET_OK: u8 = 0;
+pub const VIRTIO_NET_ERR: u8 = 1;
+
+pub const VIRTIO_NET_CTRL_RX_PROMISC: u8 = 0;
+pub const VIRTIO_NET_CTRL_RX_ALLMULTI: u8 = 1;
+pub const VIRTIO_NET_CTRL_MAC_TABLE_SET: u8 = 0;
+pub const VIRTIO_NET_CTRL_MAC_ADDR_SET: u8 = 1;
+pub const VIRTIO_NET_CTRL_VLAN_ADD: u8 = 0;
+pub const VIRTIO_NET_CTRL_VLAN_DEL: u8 = 1;
+pub const VIRTIO_NET_CTRL_ANNOUNCE_ACK: u8 = 0;
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET: u8 = 0;
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MIN: u16 = 1;
+pub const VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MAX: u16 = 0x8000;
+pub const VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET: u8 = 0;
+
+/// Pure 12-byte little-endian VirtIO 1.2 §5.1.6 `struct virtio_net_hdr_v1` wire codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirtioNetHdrV1Wire {
+    pub flags: u8,
+    pub gso_type: u8,
+    pub hdr_len: u16,
+    pub gso_size: u16,
+    pub csum_start: u16,
+    pub csum_offset: u16,
+    pub num_buffers: u16,
+}
+
+impl VirtioNetHdrV1Wire {
+    pub const SIZE: usize = VIRTIO_NET_HDR_V1_LEN;
+
+    #[inline]
+    pub const fn needs_csum(&self) -> bool {
+        (self.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0
+    }
+
+    #[inline]
+    pub const fn has_ecn(&self) -> bool {
+        (self.gso_type & VIRTIO_NET_HDR_GSO_ECN) != 0
+    }
+
+    #[inline]
+    pub const fn gso_proto(&self) -> u8 {
+        self.gso_type & !VIRTIO_NET_HDR_GSO_ECN
+    }
+
+    #[inline]
+    pub fn encode(&self) -> [u8; VIRTIO_NET_HDR_V1_LEN] {
+        let mut out = [0u8; VIRTIO_NET_HDR_V1_LEN];
+        out[0] = self.flags;
+        out[1] = self.gso_type;
+        out[2..4].copy_from_slice(&self.hdr_len.to_le_bytes());
+        out[4..6].copy_from_slice(&self.gso_size.to_le_bytes());
+        out[6..8].copy_from_slice(&self.csum_start.to_le_bytes());
+        out[8..10].copy_from_slice(&self.csum_offset.to_le_bytes());
+        out[10..12].copy_from_slice(&self.num_buffers.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < VIRTIO_NET_HDR_V1_LEN {
+            return None;
+        }
+        Some(Self {
+            flags: raw[0],
+            gso_type: raw[1],
+            hdr_len: u16::from_le_bytes([raw[2], raw[3]]),
+            gso_size: u16::from_le_bytes([raw[4], raw[5]]),
+            csum_start: u16::from_le_bytes([raw[6], raw[7]]),
+            csum_offset: u16::from_le_bytes([raw[8], raw[9]]),
+            num_buffers: u16::from_le_bytes([raw[10], raw[11]]),
+        })
+    }
+}

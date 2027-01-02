@@ -241,8 +241,7 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
             let target_tid = if !broadcast && (frame.arg3_r10 as u32) != 0 {
                 let pname = PortName((frame.arg3_r10 as u32) | 0x3);
                 proc.task
-                    .ipc
-                    .lock()
+                    .ipc.read()
                     .lookup_receive_or_send(pname)
                     .ok()
                     .and_then(|p| match p.kobject() {

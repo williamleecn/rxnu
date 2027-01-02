@@ -218,7 +218,7 @@ pub(crate) fn evaluate_quarantine_mac_syscall(
                 .read_user_bytes(arg_uptr, 24)
                 .map_err(Errno::from_kern_return)?;
             let fd = i64::from_le_bytes(raw[0..8].try_into().unwrap()) as i32;
-            let _ = proc.fds.lock().get_fd_path(fd)?;
+            let _ = proc.fds.read().get_fd_path(fd)?;
             Err(Errno::Enoattr)
         }
         QTN_SYSCALL_GETINFO_PATH | QTN_SYSCALL_GETINFO_MNT => {

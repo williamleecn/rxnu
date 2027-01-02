@@ -23,7 +23,7 @@ fn recvfrom_cmsg_blocking_aware(
     is_native: bool,
     dontwait: bool,
 ) -> BsdResult<(usize, Option<SockAddrIn>, usize, bool)> {
-    let is_nb = dontwait || proc.fds.lock().is_fd_nonblocking(fd);
+    let is_nb = dontwait || proc.fds.read().is_fd_nonblocking(fd);
     match proc.vfs.net_stack.recvfrom_cmsg_aware(sid, kbuf) {
         Ok(res) => return Ok(res),
         Err(rxnu_net::NetError::WouldBlock)
@@ -53,7 +53,7 @@ pub(in crate::syscall) fn handle_sys_recvmsg(
     pump_hw_network_io();
     let fd = frame.arg0_rdi as i32;
     let msg_va = frame.arg1_rsi;
-    let sid = proc.fds.lock().get_socket_id(fd)?;
+    let sid = proc.fds.read().get_socket_id(fd)?;
     let is_v6 = proc.vfs.net_stack.is_ipv6_or_icmp6_socket(sid);
     let (name_va, namelen, ctrl_va, ctrllen, iovs) = {
         let mut vm = proc.task.vm.lock();

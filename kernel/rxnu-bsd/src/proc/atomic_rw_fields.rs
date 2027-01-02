@@ -95,6 +95,21 @@ impl<T> ProcRwField<T> {
         self.0.write()
     }
 
+    #[inline]
+    pub fn try_read(&self) -> Option<IrqRwReadGuard<'_, T>> {
+        self.0.try_read()
+    }
+
+    #[inline]
+    pub fn try_write(&self) -> Option<IrqRwWriteGuard<'_, T>> {
+        self.0.try_write()
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> Option<IrqRwWriteGuard<'_, T>> {
+        self.0.try_write()
+    }
+
     /// Backwards-compatible alias for [`Self::write`].
     #[inline]
     pub fn lock(&self) -> IrqRwWriteGuard<'_, T> {

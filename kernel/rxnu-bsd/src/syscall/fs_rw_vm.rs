@@ -9,7 +9,7 @@ const MAX_RW_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const RW_CHUNK_BYTES: usize = 65_536;
 
 fn post_write_sigpipe_if_needed(proc: &BsdProcess, fd: i32) {
-    let so_nsp = { proc.fds.lock().get_socket_id(fd) }
+    let so_nsp = { proc.fds.read().get_socket_id(fd) }
         .is_ok_and(|sid| proc.vfs.net_stack.socket_nosigpipe(sid));
     if crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY.get_fd_nosigpipe(proc.pid, fd) == 0
         && !so_nsp
@@ -290,7 +290,7 @@ impl XnuSyscallRouter {
                         (frame.arg2_rdx as usize).min(MAX_RW_TOTAL_BYTES),
                     )
                 };
-                proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
+                proc.fds.read().check_write_syscall_guard(fd, guard_opt)?;
                 if total_len == 0 {
                     let wr_res = proc.fds.lock().write(fd, &[]);
                     let n = match wr_res {
@@ -335,7 +335,7 @@ impl XnuSyscallRouter {
                 } else {
                     (None, frame.arg1_rsi, sig_poll_iov_p70::precheck_readv_writev(proc, fd, frame.arg1_rsi, frame.arg2_rdx as i32)?.min(64))
                 };
-                proc.fds.lock().check_write_syscall_guard(fd, guard_opt)?;
+                proc.fds.read().check_write_syscall_guard(fd, guard_opt)?;
                 let raw_iov = proc
                     .task
                     .vm

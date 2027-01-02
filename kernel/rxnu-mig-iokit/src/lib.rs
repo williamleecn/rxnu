@@ -425,7 +425,7 @@ impl IokitMigServer {
                 self.srv_2815_map_shared_memory(task, &req_hdr, body)
             }
             MIG_IOKIT_REGISTRY_ENTRY_GET_CHILD_ITERATOR => (|| {
-                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 let KernelObject::IoService(ref k_svc) = *port.kobject() else {
                     return Err(KernReturn::InvalidRight);
                 };
@@ -440,7 +440,7 @@ impl IokitMigServer {
                 Ok(Self::encode_single_port_complex_reply(&req_hdr, name, None))
             })(),
             MIG_IOKIT_REGISTRY_ENTRY_GET_PARENT_ITERATOR => (|| {
-                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 let KernelObject::IoService(ref k_svc) = *port.kobject() else {
                     return Err(KernReturn::InvalidRight);
                 };
@@ -466,7 +466,7 @@ impl IokitMigServer {
                 Ok(encode_mig_error_reply(&req_hdr, KernReturn::Success))
             }
             MIG_IOKIT_SERVICE_REQUEST_PROBE => (|| {
-                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 if !matches!(*port.kobject(), KernelObject::IoService(_)) {
                     Err(KernReturn::InvalidRight)
                 } else {
@@ -533,7 +533,7 @@ impl IokitMigServer {
         p5: u64,
         p6: u64,
     ) -> Result<u64, KernReturn> {
-        let port = task.ipc.lock().lookup_send(user_client_port)?;
+        let port = task.ipc.read().lookup_send(user_client_port)?;
         let KernelObject::IoUserClient(ref k_uc) = *port.kobject() else {
             return Err(KernReturn::InvalidRight);
         };

@@ -44,7 +44,7 @@ impl SchedulerInner {
                     };
                     let (mach_rcv_ready, next_mk_dl) = if !sig_ready && is_mach_rcv {
                         let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
-                        let ipc = t.proc.task.ipc.lock();
+                        let ipc = t.proc.task.ipc.read();
                         let ready = !ipc.is_active_receive_or_pset(rp)
                             || ipc.has_pending_messages_on_port_or_pset(rp);
                         let mk_dl = if !ready && expired { ipc.next_mk_timer_deadline_ns() } else { None };

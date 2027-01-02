@@ -240,7 +240,7 @@ pub(super) fn handle_mwl_v7(
     }
     let info = MwlLinkInfoV7::parse(raw_fixups)?;
     let first_fd = i32::from_le_bytes(raw_regions[0..4].try_into().unwrap());
-    let backing_src = proc.fds.lock().get_file_page_source(first_fd)?;
+    let backing_src = proc.fds.read().get_file_page_source(first_fd)?;
     let mut mwl_regs = Vec::with_capacity(region_count);
     for chunk in raw_regions.chunks_exact(32) {
         let fd = i32::from_le_bytes(chunk[0..4].try_into().unwrap());

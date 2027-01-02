@@ -21,7 +21,7 @@ pub fn apply_posix_spawn_desc_to_child(
                 let p_opt: Option<Arc<IpcPort>> = if new_port.raw() == 0 {
                     None
                 } else {
-                    parent.task.ipc.lock().lookup_receive_or_send(new_port).ok()
+                    parent.task.ipc.read().lookup_receive_or_send(new_port).ok()
                 };
                 child.task.set_special_port(which, p_opt);
             }
@@ -34,7 +34,7 @@ pub fn apply_posix_spawn_desc_to_child(
                 let p_opt = if new_port.raw() == 0 {
                     None
                 } else {
-                    parent.task.ipc.lock().lookup_receive_or_send(new_port).ok()
+                    parent.task.ipc.read().lookup_receive_or_send(new_port).ok()
                 };
                 child.task.set_exception_port(mask, p_opt, behavior, flavor);
             }
@@ -43,7 +43,7 @@ pub fn apply_posix_spawn_desc_to_child(
                 let p_opt = if new_port.raw() == 0 {
                     None
                 } else {
-                    parent.task.ipc.lock().lookup_receive_or_send(new_port).ok()
+                    parent.task.ipc.read().lookup_receive_or_send(new_port).ok()
                 };
                 reg_override.push(p_opt);
             }
@@ -116,8 +116,7 @@ pub fn apply_posix_spawn_desc_to_child(
             PosixSpawnFileAction::FileportDup2 { fileport, new_fd } => {
                 let port = parent
                     .task
-                    .ipc
-                    .lock()
+                    .ipc.read()
                     .lookup_receive_or_send(*fileport)
                     .map_err(|_| Errno::Ebadf)?;
                 let rxnu_mach::KernelObject::IoService(ref kobj) = *port.kobject() else {
@@ -148,7 +147,7 @@ pub fn apply_posix_spawn_desc_to_child(
                 *child.cwd.lock() = abs;
             }
             PosixSpawnFileAction::Fchdir { fd } => {
-                let p = child.fds.lock().get_fd_path(*fd)?;
+                let p = child.fds.read().get_fd_path(*fd)?;
                 *child.cwd.lock() = p;
             }
         }

@@ -40,7 +40,7 @@ impl XnuSyscallRouter {
             }
             SYS_FCHDIR => {
                 sig_poll_iov_p70::precheck_fchdir(proc, frame.arg0_rdi as i32)?;
-                let p = proc.fds.lock().get_fd_path(frame.arg0_rdi as i32)?;
+                let p = proc.fds.read().get_fd_path(frame.arg0_rdi as i32)?;
                 let resolved = proc.vfs.resolve_path_with_symlinks(&p, true)?;
                 match proc.vfs.lookup_ex(&resolved, false)? {
                     VfsEntry::Directory(_) => {
@@ -62,7 +62,7 @@ impl XnuSyscallRouter {
                             if amode < 0 || (amode & !0x07) != 0 {
                                 return Err(Errno::Einval);
                             }
-                            proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?;
+                            proc.fds.read().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?;
                             return Ok(0);
                         }
                     }
@@ -144,7 +144,7 @@ impl XnuSyscallRouter {
                             if amode < 0 || (amode & !0x07) != 0 {
                                 return Err(Errno::Einval);
                             }
-                            proc.fds.lock().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?;
+                            proc.fds.read().stat_fd_ex(target_fd).map_err(|_| Errno::Enoent)?;
                             return Ok(0);
                         }
                     }
@@ -207,8 +207,8 @@ impl XnuSyscallRouter {
             SYS_FCHMOD => super::sync_sig_p72::handle_sys_fchmod_p72(proc, frame),
             SYS_FCHOWN | SYS_FCHFLAGS => {
                 let fd = frame.arg0_rdi as i32;
-                let _ = proc.fds.lock().stat_fd_ex(fd)?;
-                if let Ok(p) = proc.fds.lock().get_fd_path(fd) {
+                let _ = proc.fds.read().stat_fd_ex(fd)?;
+                if let Ok(p) = proc.fds.read().get_fd_path(fd) {
                     let euid = proc.euid.load(Ordering::Acquire);
                     if num == SYS_FCHFLAGS {
                         let flags = frame.arg1_rsi as u32;

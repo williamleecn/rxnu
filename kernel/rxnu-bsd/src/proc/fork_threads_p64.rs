@@ -46,7 +46,7 @@ impl BsdProcess {
                 .unwrap();
             (h, t, th)
         };
-        let mut cloned_fds = self.fds.lock().clone_for_fork();
+        let mut cloned_fds = self.fds.read().clone_for_fork();
         cloned_fds.set_owner_pid(child_pid);
         self.vfs.posix_sem.clone_handles_for_fork(self.pid, child_pid);
         self.vfs.coalition_persona.inherit_on_fork(self.pid, child_pid);
@@ -104,7 +104,7 @@ impl BsdProcess {
             &cloned_sigs,
         );
         self.vfs.set_registered_task(child_pid, &child_task);
-        let child_fds = Arc::new(IrqSpinLock::new(cloned_fds));
+        let child_fds = Arc::new(ProcRwField::new(cloned_fds));
         let child_cwd = Arc::new(ProcRwField::new(cloned_cwd));
         self.vfs
             .set_registered_fds_and_cwd(child_pid, &child_fds, &child_cwd);

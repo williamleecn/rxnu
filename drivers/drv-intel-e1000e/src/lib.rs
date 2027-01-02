@@ -13,11 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use bus_pcie::{PciBdf, PciBus, PciDevice, PciMatchRule};
-pub use consts::{
-    is_intel_pch_lpt_i219, E1000E_82574L_DEV_ID, E1000E_IOVA_BASE, E1000E_MSIX_VECTOR,
-    E1000E_VTD_DOMAIN_ID, E1000_82540EM_DEV_ID, INTEL_VENDOR_ID,
-};
-use consts::*;
+pub use consts::*;
 use rio_kit::{Driver, ServiceInstance};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::{IntelVtdEngine, VtdDomain};

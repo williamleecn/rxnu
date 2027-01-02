@@ -34,7 +34,7 @@ impl XnuSyscallRouter {
             (raw_nevents as usize).min(64)
         };
 
-        let kq = proc.fds.lock().get_kqueue(kq_fd)?;
+        let kq = proc.fds.read().get_kqueue(kq_fd)?;
         let raw_wait_ns = if timeout_va == 0 {
             None
         } else {
@@ -69,12 +69,12 @@ impl XnuSyscallRouter {
             }
         }
         let mut ready = {
-            let fds_guard = proc.fds.lock();
+            let fds_guard = proc.fds.read();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
             let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
             kq.process_kevent_with_lowat_and_vm(
-                &proc.task.ipc.lock(),
+                &proc.task.ipc.read(),
                 Some(&poll_cb),
                 Some(&sock_cb),
                 Some(&vnode_cb),
@@ -95,12 +95,12 @@ impl XnuSyscallRouter {
             }
         }
         if late_proc && ready.len() < nevents {
-            let fds_guard = proc.fds.lock();
+            let fds_guard = proc.fds.read();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
             let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
             ready.extend(kq.process_kevent_with_lowat_and_vm(
-                &proc.task.ipc.lock(),
+                &proc.task.ipc.read(),
                 Some(&poll_cb),
                 Some(&sock_cb),
                 Some(&vnode_cb),
@@ -209,7 +209,7 @@ impl XnuSyscallRouter {
             proc.vfs.bind_proc_egid_and_workq(proc.pid, &proc.egid, &wk);
             wk
         } else {
-            proc.fds.lock().get_kqueue(kq_fd)?
+            proc.fds.read().get_kqueue(kq_fd)?
         };
         let mut changes = Vec::with_capacity(nchanges);
         if ch_ptr != 0 && nchanges > 0 {
@@ -224,12 +224,12 @@ impl XnuSyscallRouter {
             }
         }
         let mut ready = {
-            let fds_guard = proc.fds.lock();
+            let fds_guard = proc.fds.read();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
             let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
             kq.process_kevent64_with_lowat_and_vm(
-                &proc.task.ipc.lock(),
+                &proc.task.ipc.read(),
                 Some(&poll_cb),
                 Some(&sock_cb),
                 Some(&vnode_cb),
@@ -250,12 +250,12 @@ impl XnuSyscallRouter {
             }
         }
         if late_proc && ready.len() < nevents {
-            let fds_guard = proc.fds.lock();
+            let fds_guard = proc.fds.read();
             let poll_cb = |fd: i32| fds_guard.poll_fd_readiness(fd);
             let sock_cb = |fd: i32| fds_guard.poll_fd_sock_state(fd);
             let vnode_cb = |fd: i32| fds_guard.canonical_vnode_path_for_fd(fd);
             ready.extend(kq.process_kevent64_with_lowat_and_vm(
-                &proc.task.ipc.lock(),
+                &proc.task.ipc.read(),
                 Some(&poll_cb),
                 Some(&sock_cb),
                 Some(&vnode_cb),
@@ -313,8 +313,7 @@ impl XnuSyscallRouter {
                                         if (rcv_opts & rxnu_mach::kmsg::MACH_RCV_LARGE) != 0 {
                                             if let Ok(port) = proc
                                                 .task
-                                                .ipc
-                                                .lock()
+                                                .ipc.read()
                                                 .lookup_receive_or_send(member_port)
                                             {
                                                 port.requeue_kmsg_front(unconsumed_qmsg);

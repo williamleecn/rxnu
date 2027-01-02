@@ -47,7 +47,7 @@ impl PthreadCwdCancelSubsystem {
             return Err(Errno::Ebadf);
         }
         let dir_path = {
-            let fds = proc.fds.lock();
+            let fds = proc.fds.read();
             let (is_dir, _) = fds.stat_fd(fd)?;
             if !is_dir {
                 return Err(Errno::Enotdir);
@@ -126,8 +126,7 @@ impl PthreadCwdCancelSubsystem {
         } else if target_key <= (u32::MAX as u64) {
             let maybe_tid = proc
                 .task
-                .ipc
-                .lock()
+                .ipc.read()
                 .lookup_any_port(PortName(target_key as u32))
                 .ok()
                 .and_then(|port| match port.kobject() {

@@ -49,7 +49,7 @@ impl PosixAioSubsystem {
         if cb.aio_fildes < 0 {
             return Err(Errno::Ebadf);
         }
-        let _ = proc.fds.lock().get_fd_flags(cb.aio_fildes)?;
+        let _ = proc.fds.read().get_fd_flags(cb.aio_fildes)?;
         self.completions.write().insert(
             (proc.pid, aiocbp_va),
             AioCompletionRecord {

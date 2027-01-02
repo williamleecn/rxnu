@@ -12,8 +12,7 @@ fn lookup_proc_semaphore(
     let pname = rxnu_mach::PortName(raw_port);
     let port = proc
         .task
-        .ipc
-        .lock()
+        .ipc.read()
         .lookup_receive_or_send(pname)
         .map_err(|kr| kr.code() as i64)?;
     match port.kobject() {

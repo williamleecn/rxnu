@@ -109,7 +109,7 @@ impl IokitMigServer {
                     let p_opt = if !has_port {
                         None
                     } else {
-                        caller.ipc.lock().lookup_receive_or_send(pd.name).ok()
+                        caller.ipc.read().lookup_receive_or_send(pd.name).ok()
                     };
                     let mut g = self.host_exception_ports.lock();
                     g.retain(|(m, _, _, _)| (*m & mask) == 0);

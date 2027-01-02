@@ -17,7 +17,7 @@ fn is_remote_task_target(proc: &BsdProcess, target_port_raw: u32) -> bool {
     if target_port_raw == 0 || target_port_raw == proc.task_self_port.raw() {
         return false;
     }
-    match proc.task.ipc.lock().lookup_receive_or_send(PortName(target_port_raw)) {
+    match proc.task.ipc.read().lookup_receive_or_send(PortName(target_port_raw)) {
         Ok(port) => matches!(*port.kobject(), KernelObject::Task { pid, .. } if pid != proc.pid),
         Err(_) => false,
     }
@@ -212,7 +212,7 @@ impl XnuSyscallRouter {
                 if desired_name.raw() == 0 || poly_name.raw() == 0 {
                     return KernReturn::InvalidName.code() as i64;
                 }
-                if let Err(kr) = proc.task.ipc.lock().check_insert_right_target(desired_name, poly_name) {
+                if let Err(kr) = proc.task.ipc.read().check_insert_right_target(desired_name, poly_name) {
                     return kr.code() as i64;
                 }
                 let Ok(inflight) = rxnu_mach::kmsg::copyin_port_right(
@@ -247,7 +247,7 @@ impl XnuSyscallRouter {
                     }
                     u32::from_le_bytes(cnt_buf) as usize
                 };
-                let words = match proc.task.ipc.lock().get_port_attributes(pname, flavor, in_cnt) {
+                let words = match proc.task.ipc.read().get_port_attributes(pname, flavor, in_cnt) {
                     Ok(w) => w,
                     Err(kr) => return kr.code() as i64,
                 };
@@ -272,7 +272,7 @@ impl XnuSyscallRouter {
                 KernReturn::Success.code() as i64
             }
             MACH_TRAP_KERNELRPC_PORT_TYPE => {
-                let ptype = match proc.task.ipc.lock().port_type_mask(PortName(frame.arg1_rsi as u32)) {
+                let ptype = match proc.task.ipc.read().port_type_mask(PortName(frame.arg1_rsi as u32)) {
                     Ok(t) => t,
                     Err(kr) => return kr.code() as i64,
                 };

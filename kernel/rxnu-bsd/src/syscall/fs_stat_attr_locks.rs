@@ -39,7 +39,7 @@ enum LockOwner {
 struct AdvisoryByteLock {
     owner: LockOwner,
     owner_pid: u32,
-    owner_fds: Weak<IrqSpinLock<crate::vfs::FdTable>>,
+    owner_fds: Weak<crate::proc::ProcRwField<crate::vfs::FdTable>>,
     holders: Vec<Weak<crate::vfs::OpenFile>>,
     start: u64,
     end: u64,
@@ -222,7 +222,7 @@ pub(super) fn handle_fcntl_advisory_lock(
     arg: u64,
 ) -> BsdResult<i64> {
     let (desc, stat_info, fd_path_opt) = {
-        let fds = proc.fds.lock();
+        let fds = proc.fds.read();
         let d = fds.clone_fd_entry(fd)?;
         let st = fds.stat_fd_ex(fd)?;
         let p = fds.get_fd_path(fd).ok();

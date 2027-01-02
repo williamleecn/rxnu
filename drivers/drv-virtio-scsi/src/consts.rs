@@ -357,3 +357,86 @@ impl VirtioScsiTelemetry {
         }
     }
 }
+
+// === Wave 27 Track 3 (Phase 163): VirtIO 1.2 Spec & Wire Codec Parity ===
+/// VirtIO 1.2 §5.6.3 T10 PI feature bit & §5.6.6.1 SAM-5 task attributes.
+pub const VIRTIO_SCSI_F_T10_PI: u32 = 1 << 3;
+pub const VIRTIO_SCSI_S_ORDERED: u8 = 1;
+pub const VIRTIO_SCSI_S_HEAD: u8 = 2;
+pub const VIRTIO_SCSI_S_ACA: u8 = 3;
+/// VirtIO 1.2 §5.6.6.2 ControlQ command types & TMF subtypes.
+pub const VIRTIO_SCSI_T_TMF: u32 = 0;
+pub const VIRTIO_SCSI_T_AN_QUERY: u32 = 1;
+pub const VIRTIO_SCSI_T_AN_SUBSCRIBE: u32 = 2;
+pub const VIRTIO_SCSI_T_TMF_ABORT_TASK: u32 = 0;
+pub const VIRTIO_SCSI_T_TMF_ABORT_TASK_SET: u32 = 1;
+pub const VIRTIO_SCSI_T_TMF_CLEAR_ACA: u32 = 2;
+pub const VIRTIO_SCSI_T_TMF_CLEAR_TASK_SET: u32 = 3;
+pub const VIRTIO_SCSI_T_TMF_I_T_NEXUS_RESET: u32 = 4;
+pub const VIRTIO_SCSI_T_TMF_LOGICAL_UNIT_RESET: u32 = 5;
+pub const VIRTIO_SCSI_T_TMF_QUERY_TASK: u32 = 6;
+pub const VIRTIO_SCSI_T_TMF_QUERY_TASK_SET: u32 = 7;
+/// VirtIO 1.2 §5.6.6.2 Service Response codes & §5.6.6.3 Event bits.
+pub const VIRTIO_SCSI_S_FUNCTION_COMPLETE: u8 = 0;
+pub const VIRTIO_SCSI_S_FUNCTION_SUCCEEDED: u8 = 10;
+pub const VIRTIO_SCSI_S_FUNCTION_REJECTED: u8 = 11;
+pub const VIRTIO_SCSI_S_INCORRECT_LUN: u8 = 12;
+pub const VIRTIO_SCSI_T_EVENTS_MISSED: u32 = 0x8000_0000;
+pub const VIRTIO_SCSI_T_NO_EVENT: u32 = 0;
+pub const VIRTIO_SCSI_T_TRANSPORT_RESET: u32 = 1;
+pub const VIRTIO_SCSI_T_ASYNC_NOTIFY: u32 = 2;
+pub const VIRTIO_SCSI_T_PARAM_CHANGE: u32 = 3;
+pub const VIRTIO_SCSI_EVT_RESET_HARD: u32 = 0;
+pub const VIRTIO_SCSI_EVT_RESET_RESCAN: u32 = 1;
+pub const VIRTIO_SCSI_EVT_RESET_REMOVED: u32 = 2;
+/// Pure 24-byte LE VirtIO 1.2 §5.6.6.2 `struct virtio_scsi_ctrl_tmf_req`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirtioScsiCtrlTmfReqWire {
+    pub req_type: u32,
+    pub subtype: u32,
+    pub lun: [u8; 8],
+    pub tag: u64,
+}
+impl VirtioScsiCtrlTmfReqWire {
+    pub const SIZE: usize = 24;
+    #[inline]
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..4].copy_from_slice(&self.req_type.to_le_bytes());
+        out[4..8].copy_from_slice(&self.subtype.to_le_bytes());
+        out[8..16].copy_from_slice(&self.lun);
+        out[16..24].copy_from_slice(&self.tag.to_le_bytes());
+        out
+    }
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::SIZE { return None; }
+        let mut lun = [0u8; 8];
+        lun.copy_from_slice(&raw[8..16]);
+        Some(Self {
+            req_type: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            subtype: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            lun,
+            tag: u64::from_le_bytes(raw[16..24].try_into().ok()?),
+        })
+    }
+}
+/// Pure 16-byte LE VirtIO 1.2 §5.6.6.3 `struct virtio_scsi_event`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirtioScsiEventWire { pub event: u32, pub lun: [u8; 8], pub reason: u32 }
+impl VirtioScsiEventWire {
+    pub const SIZE: usize = 16;
+    #[inline] pub const fn events_missed(&self) -> bool { (self.event & VIRTIO_SCSI_T_EVENTS_MISSED) != 0 }
+    #[inline] pub const fn event_kind(&self) -> u32 { self.event & !VIRTIO_SCSI_T_EVENTS_MISSED }
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::SIZE { return None; }
+        let mut lun = [0u8; 8];
+        lun.copy_from_slice(&raw[4..12]);
+        Some(Self {
+            event: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            lun,
+            reason: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        })
+    }
+}

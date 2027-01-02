@@ -54,7 +54,7 @@ fn lookup_user_client_kobj(
     if let Some(entry) = server.lookup_connection(task.pid, port_name) {
         return Ok((entry.client, entry.service_entry));
     }
-    let port = task.ipc.lock().lookup_send(port_name)?;
+    let port = task.ipc.read().lookup_send(port_name)?;
     let KernelObject::IoUserClient(ref k_uc) = *port.kobject() else {
         return Err(KernReturn::InvalidRight);
     };
@@ -78,7 +78,7 @@ fn lookup_service_entry(
     task: &MachTaskContext,
     port_name: PortName,
 ) -> Result<Arc<RegistryEntry>, KernReturn> {
-    let port = task.ipc.lock().lookup_send(port_name)?;
+    let port = task.ipc.read().lookup_send(port_name)?;
     let KernelObject::IoService(ref k_svc) = *port.kobject() else {
         return Err(KernReturn::InvalidRight);
     };
@@ -371,7 +371,7 @@ impl IokitMigServer {
         let (uc, _) = lookup_user_client_kobj(self, task, req_hdr.msgh_remote_port)?;
         uc.register_notification_port(notification_type, port_desc.name, reference)?;
         if port_desc.name != PortName::NULL {
-            let notify_port = task.ipc.lock().lookup_receive_or_send(port_desc.name)?;
+            let notify_port = task.ipc.read().lookup_receive_or_send(port_desc.name)?;
             uc.register_notification_port_arc(notification_type, notify_port, reference)?;
         }
         Ok(encode_mig_error_reply(req_hdr, KernReturn::Success))

@@ -250,7 +250,7 @@ impl BsmAuditKauthSubsystem {
                 let pname = PortName(raw_arg);
                 let target_asid = if pname.raw() == 0 {
                     self.alloc_positive_asid()
-                } else if let Ok(port) = proc.task.ipc.lock().lookup_receive_or_send(pname) {
+                } else if let Ok(port) = proc.task.ipc.read().lookup_receive_or_send(pname) {
                     if let KernelObject::IoService(ref kobj) = *port.kobject() {
                         match kobj.as_any().downcast_ref::<AuditSessionKObject>() {
                             Some(s) if s.asid > 0 => s.asid,

@@ -76,3 +76,100 @@ pub const VIRTIO_BLK_MAX_BATCH_BYTES: usize = VIRTIO_BLK_BOUNCE_PAGES * VIRTIO_B
 pub const VIRTIO_BLK_MAX_BATCH_SECTORS: usize =
     VIRTIO_BLK_MAX_BATCH_BYTES / VIRTIO_BLK_SECTOR_BYTES;
 pub const VIRTIO_BLK_POLL_SPINS: usize = 500_000;
+
+// === Wave 27 Track 3 (Phase 163): VirtIO 1.2 Spec & Wire Codec Parity ===
+
+/// Remaining VirtIO 1.2 §5.2.3 Block Device feature bits (bank 0 `0..31`).
+pub const VIRTIO_BLK_F_GEOMETRY: u32 = 1 << 4;
+pub const VIRTIO_BLK_F_TOPOLOGY: u32 = 1 << 10;
+pub const VIRTIO_BLK_F_CONFIG_WCE: u32 = 1 << 11;
+pub const VIRTIO_BLK_F_MQ: u32 = 1 << 12;
+pub const VIRTIO_BLK_F_DISCARD: u32 = 1 << 13;
+pub const VIRTIO_BLK_F_WRITE_ZEROES: u32 = 1 << 14;
+pub const VIRTIO_BLK_F_LIFETIME: u32 = 1 << 15;
+pub const VIRTIO_BLK_F_SECURE_ERASE: u32 = 1 << 16;
+
+/// Remaining VirtIO 1.2 §5.2.6 Block Device request types & barrier bit.
+pub const VIRTIO_BLK_T_GET_LIFETIME: u32 = 10;
+pub const VIRTIO_BLK_T_DISCARD: u32 = 11;
+pub const VIRTIO_BLK_T_WRITE_ZEROES: u32 = 13;
+pub const VIRTIO_BLK_T_SECURE_ERASE: u32 = 14;
+pub const VIRTIO_BLK_T_BARRIER: u32 = 0x8000_0000;
+
+/// VirtIO 1.2 §5.2.6 `virtio_blk_discard_write_zeroes.flags` unmap bit.
+pub const VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP: u32 = 1;
+
+/// Pure 16-byte little-endian VirtIO 1.2 §5.2.6 `struct virtio_blk_req` header wire codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirtioBlkReqHeaderWire {
+    pub req_type: u32,
+    pub reserved: u32,
+    pub sector: u64,
+}
+
+impl VirtioBlkReqHeaderWire {
+    pub const SIZE: usize = VIRTIO_BLK_CTRL_HDR_BYTES;
+
+    #[inline]
+    pub fn encode(&self) -> [u8; VIRTIO_BLK_CTRL_HDR_BYTES] {
+        let mut out = [0u8; VIRTIO_BLK_CTRL_HDR_BYTES];
+        out[0..4].copy_from_slice(&self.req_type.to_le_bytes());
+        out[4..8].copy_from_slice(&self.reserved.to_le_bytes());
+        out[8..16].copy_from_slice(&self.sector.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < VIRTIO_BLK_CTRL_HDR_BYTES {
+            return None;
+        }
+        Some(Self {
+            req_type: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            reserved: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            sector: u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]),
+        })
+    }
+}
+
+/// Pure 16-byte little-endian VirtIO 1.2 §5.2.6 `struct virtio_blk_discard_write_zeroes` codec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirtioBlkDiscardWriteZeroesWire {
+    pub sector: u64,
+    pub num_sectors: u32,
+    pub flags: u32,
+}
+
+impl VirtioBlkDiscardWriteZeroesWire {
+    pub const SIZE: usize = 16;
+
+    #[inline]
+    pub const fn unmap(&self) -> bool {
+        (self.flags & VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP) != 0
+    }
+
+    #[inline]
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0..8].copy_from_slice(&self.sector.to_le_bytes());
+        out[8..12].copy_from_slice(&self.num_sectors.to_le_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            sector: u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]),
+            num_sectors: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            flags: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+        })
+    }
+}

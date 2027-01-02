@@ -92,7 +92,7 @@ pub fn apply_darwin24_posix_spawn_to_child(
         let p_opt = if pa.new_port == 0 {
             None
         } else {
-            parent.task.ipc.lock().lookup_receive_or_send(PortName(pa.new_port)).ok()
+            parent.task.ipc.read().lookup_receive_or_send(PortName(pa.new_port)).ok()
         };
         match pa.port_type {
             PSPA_SPECIAL => child.task.set_special_port(pa.which, p_opt),
@@ -222,15 +222,14 @@ pub fn apply_darwin24_posix_spawn_to_child(
                 inherited_keep.insert(*new_fd);
             }
             ParsedSpawnFileAction::Inherit { fd } => {
-                let _ = child.fds.lock().get_fd_flags(*fd)?;
+                let _ = child.fds.read().get_fd_flags(*fd)?;
                 child.fds.lock().unguard_inherited_spawn_fd(*fd);
                 inherited_keep.insert(*fd);
             }
             ParsedSpawnFileAction::FileportDup2 { fileport, new_fd } => {
                 let port = parent
                     .task
-                    .ipc
-                    .lock()
+                    .ipc.read()
                     .lookup_receive_or_send(PortName(*fileport))
                     .map_err(|_| Errno::Ebadf)?;
                 let rxnu_mach::KernelObject::IoService(ref kobj) = *port.kobject() else {
@@ -254,7 +253,7 @@ pub fn apply_darwin24_posix_spawn_to_child(
                 }
             }
             ParsedSpawnFileAction::Fchdir { fd } => {
-                let p = child.fds.lock().get_fd_path(*fd)?;
+                let p = child.fds.read().get_fd_path(*fd)?;
                 let resolved = child.vfs.resolve_path_with_symlinks(&p, true)?;
                 match child.vfs.lookup_ex(&resolved, false)? {
                     VfsEntry::Directory(_) => *child.cwd.lock() = resolved,

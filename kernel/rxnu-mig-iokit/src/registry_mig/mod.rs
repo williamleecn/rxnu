@@ -25,7 +25,7 @@ impl IokitMigServer {
         let res = match req_hdr.msgh_id {
             // `2800`: `io_object_get_class`
             2800 => (|| {
-                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 let cls = match *port.kobject() {
                     KernelObject::IoService(ref k_svc) => k_svc
                         .as_any()
@@ -44,7 +44,7 @@ impl IokitMigServer {
                 let mut r = WireReader::new(body, MachMsgHeaderWire::SIZE);
                 r.skip_ndr()?;
                 let want = read_mig_cstring(&mut r, 128)?;
-                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 let ok = match *port.kobject() {
                     KernelObject::IoService(ref k_svc) => k_svc
                         .as_any()
@@ -97,7 +97,7 @@ impl IokitMigServer {
 
             // `2807`: `io_registry_iterator_enter_entry`
             2807 => (|| {
-                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 let KernelObject::IoIterator(ref k_it) = *port.kobject() else {
                     return Err(KernReturn::InvalidRight);
                 };
@@ -111,7 +111,7 @@ impl IokitMigServer {
 
             // `2808`: `io_registry_iterator_exit_entry`
             2808 => (|| {
-                let port = task.ipc.lock().lookup_send(req_hdr.msgh_remote_port)?;
+                let port = task.ipc.read().lookup_send(req_hdr.msgh_remote_port)?;
                 let KernelObject::IoIterator(ref k_it) = *port.kobject() else {
                     return Err(KernReturn::InvalidRight);
                 };

@@ -31,7 +31,7 @@ impl MachPolicyPsetSubsystem {
             Err(kr) => return kr.code() as i64,
         };
 
-        let members = match proc.task.ipc.lock().get_pset_members(pset_name) {
+        let members = match proc.task.ipc.read().get_pset_members(pset_name) {
             Ok(m) => m,
             Err(kr) => return kr.code() as i64,
         };

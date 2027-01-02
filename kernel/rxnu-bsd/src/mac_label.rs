@@ -293,7 +293,7 @@ impl MacLabelSubsystem {
             SYS_MAC_SET_FD_NUM => {
                 self.require_root_for_set(proc)?;
                 let fd = frame.arg0_rdi as i32;
-                let fd_path = proc.fds.lock().get_fd_path(fd)?;
+                let fd_path = proc.fds.read().get_fd_path(fd)?;
                 let wire = Self::read_mac_wire(proc, frame.arg1_rsi)?;
                 let label = Self::read_validated_label(proc, &wire)?;
                 let mut shard = self.path_labels[mac_path_shard(&fd_path)].0.write();
@@ -333,7 +333,7 @@ impl MacLabelSubsystem {
             }
             SYS_MAC_GET_FD_NUM => {
                 let fd = frame.arg0_rdi as i32;
-                let fd_path = proc.fds.lock().get_fd_path(fd)?;
+                let fd_path = proc.fds.read().get_fd_path(fd)?;
                 let wire = Self::read_mac_wire(proc, frame.arg1_rsi)?;
                 let label = self.lookup_path_label(&fd_path);
                 Self::write_label_out(proc, &wire, &label)?;
