@@ -256,7 +256,9 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
                 }
             }
             proc.vfs.phase20.centennial.record_sched_thread_terminate();
-            if proc.workq_fast_active.load(Ordering::Acquire) {
+            if proc.workq_fast_active.load(Ordering::Acquire)
+                && proc.workq_fast.has_slots_lockfree()
+            {
                 let mut fq = proc.workq_fast.lock();
                 if let Some(p) = fq.slots.iter().position(|s| s.tid == cur_tid) {
                     fq.slots.swap_remove(p);

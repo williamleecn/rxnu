@@ -159,7 +159,7 @@ impl BsdProcess {
             wq_clean_fd_gen: AtomicU64::new(u64::MAX),
             wq_clean_timer_dl_ns: AtomicU64::new(u64::MAX),
             workq_fast_active: AtomicBool::new(false),
-            workq_fast: IrqSpinLock::new(ProcFastWorkq::default()),
+            workq_fast: SyncedWorkqFast::new(),
             threads: ProcRwField::new(vec![BsdThreadMeta {
                 tid: ((child_pid as u64) << 16) | 1,
                 is_main: true,

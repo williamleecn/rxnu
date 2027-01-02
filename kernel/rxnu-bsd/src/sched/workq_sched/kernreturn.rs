@@ -18,7 +18,7 @@ impl SchedulerInner {
     ) -> bool {
         if pending_plain.get(&proc.pid).map_or(false, |q| !q.is_empty())
             || (proc.workq_fast_active.load(Ordering::Acquire)
-                && !proc.workq_fast.lock().pending_plain.is_empty())
+                && proc.workq_fast.has_pending_plain_lockfree())
         {
             return true;
         }
@@ -177,7 +177,7 @@ impl SchedulerInner {
                     let cfd = p.wq_clean_fd_gen.load(Ordering::Acquire);
                     if cfd == u64::MAX || cfd == cur_fd_gen {
                         let fast_pending = p.workq_fast_active.load(Ordering::Acquire)
-                            && !p.workq_fast.lock().pending_plain.is_empty();
+                            && p.workq_fast.has_pending_plain_lockfree();
                         if !fast_pending {
                             let cdl = p.wq_clean_timer_dl_ns.load(Ordering::Acquire);
                             if now_ns < cdl {
@@ -476,7 +476,8 @@ impl SchedulerInner {
                 }
 
                 let is_fast_plain = proc.workq_fast_active.load(Ordering::Acquire)
-                    && proc.workq_fast.lock().slots.iter().any(|s| s.tid == cur_tid);
+                    && proc.workq_fast.has_slots_lockfree()
+                    && proc.workq_fast.read().slots.iter().any(|s| s.tid == cur_tid);
                 if op == WQOPS_THREAD_RETURN
                     && (prev_owner == WorkqOwner::PlainWorker || is_fast_plain)
                 {
@@ -488,7 +489,9 @@ impl SchedulerInner {
                         .get_mut(&proc.pid)
                         .and_then(|q| q.pop_front())
                         .or_else(|| {
-                            if proc.workq_fast_active.load(Ordering::Acquire) {
+                            if proc.workq_fast_active.load(Ordering::Acquire)
+                                && proc.workq_fast.has_pending_plain_lockfree()
+                            {
                                 proc.workq_fast.lock().pending_plain.pop_front().map(|r| {
                                     PlainWorkqRequest {
                                         prio: r.prio,
@@ -533,7 +536,9 @@ impl SchedulerInner {
                         // `cur` while this CPU is still switching away from `cur`!
                         return (self.switch_to_next_ready_or_park_cpu(cur), 0);
                     }
-                    if proc.workq_fast_active.load(Ordering::Acquire) {
+                    if proc.workq_fast_active.load(Ordering::Acquire)
+                        && proc.workq_fast.has_slots_lockfree()
+                    {
                         let mut fq = proc.workq_fast.lock();
                         if let Some(s) = fq.slots.iter_mut().find(|s| s.tid == cur_tid) {
                             s.task_idx = cur;
@@ -599,7 +604,9 @@ impl SchedulerInner {
                 if crate::sched::ap_preempt::is_ap_preempt_session_active() {
                     return (self.switch_to_next_ready_or_park_cpu(cur), 0);
                 }
-                if proc.workq_fast_active.load(Ordering::Acquire) {
+                if proc.workq_fast_active.load(Ordering::Acquire)
+                    && proc.workq_fast.has_slots_lockfree()
+                {
                     let mut fq = proc.workq_fast.lock();
                     if let Some(s) = fq.slots.iter_mut().find(|s| s.tid == cur_tid) {
                         s.task_idx = cur;

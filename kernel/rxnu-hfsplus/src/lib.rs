@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod alloc_bitmap_spec;
 pub mod attr_btree_spec;
 pub mod btree;
+pub mod catalog_record_spec;
 mod cache;
 pub mod consts;
 pub mod deflate_lzvn;

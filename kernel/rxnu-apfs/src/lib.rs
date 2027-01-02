@@ -43,6 +43,7 @@ pub mod native_fs_records;
 mod native_fs_records_ext;
 pub mod native_spaceman;
 pub mod native_volume;
+pub mod omap_snap_meta_spec;
 mod native_volume_cache;
 mod native_volume_read;
 pub mod spaceman_bitmap_spec;

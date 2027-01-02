@@ -257,9 +257,10 @@ impl SchedulerInner {
         if proc
             .workq_fast_active
             .load(core::sync::atomic::Ordering::Acquire)
+            && proc.workq_fast.has_slots_lockfree()
             && proc
                 .workq_fast
-                .lock()
+                .read()
                 .slots
                 .iter()
                 .any(|s| s.state == crate::proc::FastWqSlotState::Parked)
@@ -291,6 +292,7 @@ impl SchedulerInner {
         if proc
             .workq_fast_active
             .load(core::sync::atomic::Ordering::Acquire)
+            && proc.workq_fast.has_slots_lockfree()
         {
             let mut fq = proc.workq_fast.lock();
             if let Some(si) = fq
@@ -583,6 +585,7 @@ impl SchedulerInner {
         } else if proc_ref
             .workq_fast_active
             .load(core::sync::atomic::Ordering::Acquire)
+            && proc_ref.workq_fast.has_slots_lockfree()
         {
             let mut fq = proc_ref.workq_fast.lock();
             if let Some(p) = fq.slots.iter().position(|s| s.tid == tid) {

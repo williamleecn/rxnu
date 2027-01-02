@@ -30,6 +30,7 @@ impl SchedulerInner {
         if proc
             .workq_fast_active
             .load(core::sync::atomic::Ordering::Acquire)
+            && proc.workq_fast.has_pending_plain_lockfree()
         {
             let mut fq = proc.workq_fast.lock();
             if !fq.pending_plain.is_empty() {
@@ -94,9 +95,10 @@ impl SchedulerInner {
                                 let fast_state_opt = if proc
                                     .workq_fast_active
                                     .load(core::sync::atomic::Ordering::Acquire)
+                                    && proc.workq_fast.has_slots_lockfree()
                                 {
                                     proc.workq_fast
-                                        .lock()
+                                        .read()
                                         .slots
                                         .iter()
                                         .find(|s| s.tid == tid)

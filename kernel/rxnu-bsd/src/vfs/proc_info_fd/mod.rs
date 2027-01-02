@@ -14,6 +14,7 @@ mod region_path_info;
 mod socket_coalition_info;
 mod thread_exitreason_info;
 mod uptrs_arch_p64;
+pub(crate) use uptrs_arch_p64::purge_kqueue_uptr_shadow_uid;
 mod uptrs_dirty_p65;
 mod wq_fdext_p65;
 

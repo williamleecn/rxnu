@@ -15,6 +15,7 @@ pub use self::block_proto_consts::*;
 
 pub mod apm_hybrid_dmg_spec;
 pub mod udif_koly_mish_spec;
+pub mod qcow2_v3_spec;
 
 use alloc::sync::Arc;
 use alloc::vec;

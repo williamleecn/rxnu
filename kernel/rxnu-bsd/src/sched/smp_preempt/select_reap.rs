@@ -530,7 +530,8 @@ impl SchedulerInner {
                 }
             }
             for p in &to_sync {
-                let wq = p.workq_fast.lock();
+                if !p.workq_fast.has_slots_lockfree() { continue; }
+                let wq = p.workq_fast.read();
                 for s in &wq.slots {
                     if s.state == crate::proc::FastWqSlotState::Parked
                         && s.task_idx < self.tasks.len()

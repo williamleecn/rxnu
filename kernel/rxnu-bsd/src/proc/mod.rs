@@ -102,6 +102,9 @@ pub struct FastPlainReq {
 /// Per-process XNU `workqueue` fast-path state protected by its own `workq_fast` ticket spinlock
 /// (`xnu/bsd/pthread/pthread_workqueue.c` `workq_lock_spin(wq)`), decoupling steady-state
 /// `WQOPS_QUEUE_REQTHREADS` / `WQOPS_THREAD_RETURN` from `GLOBAL_PREEMPT_SCHED`.
+pub mod synced_workq_fast;
+pub use synced_workq_fast::SyncedWorkqFast;
+
 #[derive(Debug, Default)]
 pub struct ProcFastWorkq {
     pub compact_gen: u64,
@@ -442,7 +445,7 @@ pub struct BsdProcess {
     pub wq_clean_fd_gen: AtomicU64,
     pub wq_clean_timer_dl_ns: AtomicU64,
     pub workq_fast_active: AtomicBool,
-    pub workq_fast: IrqSpinLock<ProcFastWorkq>,
+    pub workq_fast: SyncedWorkqFast,
     pub threads: ProcRwField<Vec<BsdThreadMeta>>,
     pub psynch: PsynchTable,
     pub umask: AtomicU16,
@@ -561,7 +564,7 @@ impl BsdProcess {
             wq_clean_fd_gen: AtomicU64::new(u64::MAX),
             wq_clean_timer_dl_ns: AtomicU64::new(u64::MAX),
             workq_fast_active: AtomicBool::new(false),
-            workq_fast: IrqSpinLock::new(ProcFastWorkq::default()),
+            workq_fast: SyncedWorkqFast::new(),
             threads: ProcRwField::new(vec![BsdThreadMeta {
                 tid: ((pid as u64) << 16) | 1,
                 is_main: true,

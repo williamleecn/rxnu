@@ -91,8 +91,15 @@ static KQUEUE_UPTR_SHADOW_MAP: [AlignedKqueueUptrShard; KQUEUE_UPTR_SHARDS] =
     [const { AlignedKqueueUptrShard::new() }; KQUEUE_UPTR_SHARDS];
 
 #[inline]
-fn kqueue_uptr_shard(kq_ptr: usize) -> &'static IrqRwLock<KqueueUptrShardMap> {
-    &KQUEUE_UPTR_SHADOW_MAP[((kq_ptr >> 4) ^ (kq_ptr >> 13)) & (KQUEUE_UPTR_SHARDS - 1)].0
+fn kqueue_uptr_shard(kq_uid: usize) -> &'static IrqRwLock<KqueueUptrShardMap> {
+    &KQUEUE_UPTR_SHADOW_MAP[(kq_uid ^ (kq_uid >> 7)) & (KQUEUE_UPTR_SHARDS - 1)].0
+}
+
+pub(crate) fn purge_kqueue_uptr_shadow_uid(kq_uid: usize) {
+    let shard = kqueue_uptr_shard(kq_uid);
+    if shard.read().contains_key(&kq_uid) {
+        shard.write().remove(&kq_uid);
+    }
 }
 
 fn resolve_shadow_knote_key(
@@ -265,7 +272,7 @@ impl RamFs {
         delivered: &[(i16, u64, u16, u64, i64)],
         is_workloop_id: bool,
     ) {
-        let kq_ptr = Arc::as_ptr(kq) as usize;
+        let kq_ptr = kq.uptr_uid();
         let has_effective_change = changes.iter().any(|&(filter, ident, flags, udata)| {
             let mutates = (flags & (EV_ADD | EV_DELETE)) != 0
                 || ((flags & EV_ENABLE) != 0 && udata != 0);
@@ -295,6 +302,7 @@ impl RamFs {
             return;
         }
 
+        kq.mark_uptr_shadow();
         let mut g = shard.write();
         let notes = g.entry(kq_ptr).or_default();
 
@@ -347,10 +355,10 @@ impl RamFs {
     ) -> Vec<u64> {
         let mut live_kqs: Vec<(usize, bool)> = Vec::new();
         if let Some(fds_arc) = meta.fds.upgrade() {
-            let fg = fds_arc.lock();
+            let fg = fds_arc.read();
             for ent in fg.table.values() {
                 if let VfsEntry::Kqueue(ref kq) = ent.file.entry {
-                    let ptr = Arc::as_ptr(kq) as usize;
+                    let ptr = kq.uptr_uid();
                     if !live_kqs.iter().any(|&(p, _)| p == ptr) {
                         live_kqs.push((ptr, kq.is_empty()));
                     }
@@ -373,14 +381,14 @@ impl RamFs {
             }
         };
         if let Some(wq) = wq_weak.and_then(|w| w.upgrade()) {
-            let ptr = Arc::as_ptr(&wq) as usize;
+            let ptr = wq.uptr_uid();
             if !live_kqs.iter().any(|&(p, _)| p == ptr) {
                 live_kqs.push((ptr, wq.is_empty()));
             }
         }
         for (wl_id, w) in wl_weaks {
             if let Some(kq) = w.upgrade() {
-                let ptr = Arc::as_ptr(&kq) as usize;
+                let ptr = kq.uptr_uid();
                 if !live_kqs.iter().any(|&(p, _)| p == ptr) {
                     let empty = kq.is_empty()
                         && !self.phase26.kqueue_gcd_v25.has_workloop(pid, wl_id);

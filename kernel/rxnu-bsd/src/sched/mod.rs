@@ -371,14 +371,15 @@ impl SchedulerInner {
                     .is_some_and(|q| !q.is_empty());
             if non_runnable && t.proc.workq_fast_active.load(Ordering::Acquire) {
                 if state == SchedProcState::ParkedWorkq {
-                    let fq = t.proc.workq_fast.lock();
-                    if fq.slots.iter().any(|s| s.tid == t.tid) {
+                    if t.proc.workq_fast.has_slots_lockfree()
+                        && t.proc.workq_fast.read().slots.iter().any(|s| s.tid == t.tid)
+                    {
                         // Defer publishing `FastWqSlotState::Parked` until AFTER this CPU detaches
                         // from `from_idx` so no remote CPU in `fast_wq` can concurrently claim and
                         // execute `from_idx` while this CPU is still switching away from it!
                         defer_fast_park = Some((Arc::clone(&t.proc), t.tid, from_idx));
                     }
-                    if !fq.pending_plain.is_empty() {
+                    if t.proc.workq_fast.has_pending_plain_lockfree() {
                         need_pump = true;
                     }
                 } else {

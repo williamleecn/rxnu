@@ -25,7 +25,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 use rxnu_mach::{IpcSpace, PortName};
 
@@ -252,8 +252,12 @@ impl SyncedKnoteTable {
     }
 }
 
+static NEXT_KQUEUE_UID: AtomicU64 = AtomicU64::new(1);
+
 /// Kernel `kqueue` instance supporting `kevent` (`#363`), `kevent64` (`#369`) & `kevent_qos` (`#374`).
 pub struct KqueueInstance {
+    uptr_uid: usize,
+    has_uptr_shadow: AtomicBool,
     notes: SyncedKnoteTable,
     in_flight_oneshots: SyncedInFlightOneshots,
     bound_servicer_tid: AtomicU64,
@@ -273,6 +277,8 @@ pub struct KqueueInstance {
 impl KqueueInstance {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            uptr_uid: NEXT_KQUEUE_UID.fetch_add(1, Ordering::Relaxed) as usize,
+            has_uptr_shadow: AtomicBool::new(false),
             notes: SyncedKnoteTable::new(),
             in_flight_oneshots: SyncedInFlightOneshots::new(),
             bound_servicer_tid: AtomicU64::new(0),
@@ -289,6 +295,11 @@ impl KqueueInstance {
             lowat_vm: LowatVmState::new(),
         })
     }
+
+    #[inline]
+    pub fn uptr_uid(&self) -> usize { self.uptr_uid }
+    #[inline]
+    pub(crate) fn mark_uptr_shadow(&self) { self.has_uptr_shadow.store(true, Ordering::Release); }
 
     #[inline]
     pub fn knote_count(&self) -> usize {
@@ -753,5 +764,12 @@ impl KqueueInstance {
             .into_iter().map(|q| Kevent64Wire {
                 ident: q.ident, filter: q.filter, flags: q.flags, fflags: q.fflags, data: q.data, udata: q.udata, ext: [q.ext[0], q.ext[1]],
             }).collect()
+    }
+}
+impl Drop for KqueueInstance {
+    fn drop(&mut self) {
+        if self.has_uptr_shadow.load(Ordering::Acquire) {
+            crate::vfs::proc_info_fd::purge_kqueue_uptr_shadow_uid(self.uptr_uid);
+        }
     }
 }

@@ -17,6 +17,7 @@ pub mod macho_fat_fixups;
 pub use self::macho_fat_fixups::*;
 
 pub mod mh_fileset_kc_darwin25;
+pub mod mach_loader_nlist_reloc_darwin25;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

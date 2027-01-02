@@ -366,3 +366,4 @@ pub mod vsock_utfconv_malloc_darwin25;
 pub mod vfs_ubc_namei_conf_darwin25;
 pub mod file_vnode_event_proc_internal_darwin25;
 pub mod mac_policy_sandbox_darwin25;
+pub mod vfs_conditioner_exclave_darwin25;
