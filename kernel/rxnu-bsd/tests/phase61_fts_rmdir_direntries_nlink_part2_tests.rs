@@ -21,7 +21,7 @@ use rxnu_bsd::vfs::consts::{O_DIRECTORY, O_RDONLY, O_RDWR, O_SYMLINK};
 use rxnu_bsd::vfs::fsevents_consts::{FSE_DELETE, FSE_REPORT, NOTE_DELETE, NOTE_LINK};
 use rxnu_hal::arch::{SYSCALL_CLASS_UNIX, SyscallAction, SyscallFrame, encode_xnu_syscall};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::RamBlockDevice;
@@ -143,7 +143,7 @@ fn test_p61_12_rmdir_apfs_root_fallback_nonempty_enotempty_and_empty_whiteout() 
     vol.mkdir_all_cow("/Library/FallbackEmpty", 0o755).unwrap();
 
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol))).unwrap();
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol))).unwrap();
 
     assert_eq!(vfs.rmdir("/Library/FallbackNonEmpty"), Err(Errno::Enotempty));
     vfs.rmdir("/Library/FallbackEmpty").unwrap();

@@ -17,7 +17,7 @@ use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
@@ -234,7 +234,7 @@ fn test_p52_01_darwin25_vs_darwin24_sysctl_identity_cputype_pressure_and_swapusa
         .unwrap();
 
     let vfs25 = RamFs::new(false);
-    vfs25.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol))).unwrap();
+    vfs25.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol))).unwrap();
     let (router, proc, sc) = new_router_and_proc(vfs25, 5201);
 
     assert_eq!(sysctlbyname_cstr(&router, &proc, &mut st, sc, "kern.osrelease"), "25.6.0");

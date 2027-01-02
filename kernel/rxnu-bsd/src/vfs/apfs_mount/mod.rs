@@ -120,11 +120,11 @@ impl RamFs {
     /// on-demand `NativeApfsPageSource` streaming (zero full-file RAM preload!).
     pub fn mount_native_apfs_streaming_volume(
         &self,
-        vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+        vol: Arc<IrqRwLock<NativeApfsVolume>>,
         mount_as_root_overlay: bool,
     ) -> BsdResult<(usize, usize, usize)> {
         self.mount_native_apfs_streaming_shared(
-            super::apfs_root_mount::SharedNativeApfsVol::from_spin_arc(vol),
+            super::apfs_root_mount::SharedNativeApfsVol::from_rw_arc(vol),
             mount_as_root_overlay,
         )
     }

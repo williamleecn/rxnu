@@ -14,7 +14,7 @@ use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter, SYS_FSGETPATH};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hfsplus::consts::{HFS_PLUS_SIGNATURE, HFS_PLUS_VERSION, RECORD_FILE, RECORD_FOLDER};
 use rxnu_hfsplus::HfsPlusVolume;
 use rxnu_mach::vm::VmProt;
@@ -281,7 +281,7 @@ fn test_wave5_track6_concurrent_apfs_oid_fsgetpath_and_syscall() {
     }
 
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol)))
         .expect("mount lazy APFS root");
 
     let mut entries = Vec::with_capacity(FILE_COUNT);

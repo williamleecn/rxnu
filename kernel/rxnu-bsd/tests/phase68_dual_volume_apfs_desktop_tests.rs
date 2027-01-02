@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_storage::{BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
 
 struct MemBlockDev {
@@ -160,9 +160,9 @@ fn build_system_and_data_volumes() -> (NativeApfsVolume, NativeApfsVolume) {
 fn test_phase68_dual_volume_lazy_apfs_firmlinks_and_precedence() {
     let (sys, data) = build_system_and_data_volumes();
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(sys)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(sys)))
         .unwrap();
-    vfs.mount_native_apfs_data_lazy(Arc::new(IrqSpinLock::new(data)))
+    vfs.mount_native_apfs_data_lazy(Arc::new(IrqRwLock::new(data)))
         .unwrap();
 
     // 1. System-only, Data-only, and expanded firmlink paths resolve lazily.

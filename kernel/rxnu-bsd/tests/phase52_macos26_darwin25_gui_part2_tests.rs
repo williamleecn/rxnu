@@ -27,7 +27,7 @@ use rxnu_bsd::vfs::RamFs;
 use rxnu_bsd::vfs::consts::{O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_RDWR};
 use rxnu_hal::arch::{SYSCALL_CLASS_UNIX, SyscallAction, SyscallFrame, encode_xnu_syscall};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{BlockDevice, SECTOR_SIZE, StorageError};
@@ -159,7 +159,7 @@ fn test_p52_03_launchd_3102_guarded_dir_scan_terminal_ptmx_and_apfs_cache_whiteo
     vol.write_file_cow("/usr/lib/libPhase52.dylib", b"phase52-macho-image", 0o755).unwrap();
 
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol))).unwrap();
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol))).unwrap();
     let vol_key = vfs.mounted_apfs_root().unwrap().dylib_cache_vol_key();
     let (router, proc, sc) = new_router_and_proc(Arc::clone(&vfs), 5203);
     let mut st = SyscallStats::default();

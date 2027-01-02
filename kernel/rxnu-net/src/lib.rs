@@ -28,6 +28,7 @@ pub mod icmp_route;
 pub mod if_media_dl_arp_vlan_darwin25;
 pub mod ipsec_esp_ah_droptap_darwin25;
 pub mod ipv6_pfsystem;
+pub mod mptcp_isakmp_ecn_pflog_darwin25;
 pub mod nd6_mld6_igmp_darwin25;
 pub mod pf;
 pub mod pf_consts;

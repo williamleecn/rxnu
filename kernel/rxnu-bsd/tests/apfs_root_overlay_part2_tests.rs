@@ -22,7 +22,7 @@ use rxnu_bsd::vfs::consts::O_RDONLY;
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{SyscallAction, SyscallFrame};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{
@@ -91,7 +91,7 @@ fn test_real_macos_26_7_3_lazy_apfs_root_and_rxnuovl1_overlay() {
 
     let vfs = RamFs::new(false);
     let (files, dirs) = vfs
-        .mount_native_apfs_root(Arc::new(IrqSpinLock::new(nvol)))
+        .mount_native_apfs_root(Arc::new(IrqRwLock::new(nvol)))
         .expect("mount 26.7.3 lazy APFS root");
     assert!(files > 40_000 && dirs > 5_000);
 

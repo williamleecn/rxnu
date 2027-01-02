@@ -16,7 +16,7 @@ use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{
@@ -149,7 +149,7 @@ fn test_real_basesystem_26_7_3_rxnu_img_darwin25_sysctl_identity_if_present() {
         .unwrap();
 
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(nvol)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(nvol)))
         .expect("mount real 26.7.3 APFS root");
     let (router, proc, sc) = new_router_and_proc(vfs, 300, true);
 

@@ -26,7 +26,7 @@ use rxnu_apfs::{ApfsCatalogEntry, ApfsStreamingVolume, ApfsVolume, NativeApfsVol
 use rxnu_fat32::Fat32Volume;
 use rxnu_hfsplus::HfsPlusVolume;
 use rxnu_hal::kprint;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_mach::vm::{
     alloc_file_page_cache_id, invalidate_global_page_cache_file, FilePageSource, TaskVmSpace,

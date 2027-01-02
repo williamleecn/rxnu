@@ -13,7 +13,7 @@ use rxnu_bsd::syscall::{SyscallStats, XnuSyscallRouter};
 use rxnu_bsd::vfs::RamFs;
 use rxnu_hal::arch::{encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
@@ -240,7 +240,7 @@ fn test_default_diskless_and_synthetic_apfs_preserve_darwin24_v40_identity() {
     vol_empty.write_file_cow("/sbin/init", b"stub", 0o755).unwrap();
     let vfs_synth = RamFs::new(false);
     vfs_synth
-        .mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol_empty)))
+        .mount_native_apfs_root(Arc::new(IrqRwLock::new(vol_empty)))
         .unwrap();
     let (router_s, proc_s, sc_s) = new_router_and_proc(vfs_synth, 101, true);
     assert_eq!(query_sysctlbyname_cstr(&router_s, &proc_s, sc_s, "kern.osrelease"), "24.2.0");
@@ -278,7 +278,7 @@ fn test_default_diskless_and_synthetic_apfs_preserve_darwin24_v40_identity() {
         .unwrap();
     let vfs_15 = RamFs::new(false);
     vfs_15
-        .mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol_15)))
+        .mount_native_apfs_root(Arc::new(IrqRwLock::new(vol_15)))
         .unwrap();
     let (router_15, proc_15, sc_15) = new_router_and_proc(vfs_15, 102, true);
     assert_eq!(query_sysctlbyname_cstr(&router_15, &proc_15, sc_15, "kern.osrelease"), "24.2.0");
@@ -328,7 +328,7 @@ fn test_mounted_apfs_macos_26_7_3_25g342_dynamically_reports_darwin_25_6_0() {
     .unwrap();
 
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol)))
         .expect("mount 26.7.3 APFS root");
     let (router, proc, sc) = new_router_and_proc(Arc::clone(&vfs), 200, true);
 

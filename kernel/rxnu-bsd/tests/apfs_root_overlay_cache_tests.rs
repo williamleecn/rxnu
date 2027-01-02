@@ -8,7 +8,7 @@ use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::vfs::consts::O_RDONLY;
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_storage::{
     BlockDevice,
     StorageError,
@@ -184,7 +184,7 @@ fn test_apfs_root_positive_stat_and_open_fastpath_cache_and_fsgetpath() {
         .unwrap();
 
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol)))
         .expect("mount native APFS root");
     let apfs = vfs.mounted_apfs_root().unwrap();
     let vol_key = apfs.dylib_cache_vol_key();

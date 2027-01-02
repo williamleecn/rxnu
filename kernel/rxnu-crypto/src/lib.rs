@@ -19,6 +19,7 @@ pub mod aes_kw_rfc3394;
 pub mod chacha20_poly1305;
 pub mod consts;
 pub mod curve25519;
+pub mod p256_ecdsa_verify;
 pub mod pbkdf2_hkdf_cmac;
 pub mod sha1_uuid;
 
@@ -33,6 +34,7 @@ pub use chacha20_poly1305::{
 pub use consts::*;
 use consts::{SHA256_IV, SHA256_K, SHA384_IV, SHA512_IV, SHA512_K};
 pub use curve25519::{ed25519_public_key, ed25519_sign, ed25519_verify, x25519, x25519_basepoint};
+pub use p256_ecdsa_verify::*;
 pub use pbkdf2_hkdf_cmac::*;
 pub use sha1_uuid::*;
 

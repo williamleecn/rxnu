@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
 
 struct RwMemBlockDevice {
@@ -68,7 +68,7 @@ fn test_lazy_native_apfs_root_vfs_overlay_whiteouts_and_statfs() {
 
     let vfs = RamFs::new(false);
     let (files, dirs) = vfs
-        .mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol)))
+        .mount_native_apfs_root(Arc::new(IrqRwLock::new(vol)))
         .expect("mount lazy APFS root");
     assert!(files >= 1 && dirs >= 2);
     assert!(vfs.has_mounted_disk_root());

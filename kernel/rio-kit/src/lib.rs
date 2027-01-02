@@ -25,6 +25,7 @@ pub mod iokit_families_darwin25;
 pub mod iosurface_rtc_efi_darwin25;
 pub mod libkern_oskext_panic_darwin25;
 pub mod iodataqueue_paniclog_dt_darwin25;
+pub mod ioreport_iohibernate_iorange_darwin25;
 pub mod iopm_root_domain;
 pub mod matching;
 #[path = "registry_p64.rs"]

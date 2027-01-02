@@ -9,7 +9,7 @@ use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::proc::BsdProcess;
 use rxnu_bsd::vfs::consts::O_RDONLY;
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
 
 struct RwMemBlockDevice {
@@ -118,7 +118,7 @@ fn test_apfs_root_whiteout_and_copyup_invalidation_after_cache_warm() {
         .unwrap();
 
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol)))
         .expect("mount native APFS root");
     let vol_key = vfs.mounted_apfs_root().unwrap().dylib_cache_vol_key();
     let proc = BsdProcess::spawn_new(9103, 0, Arc::clone(&vfs), false);
@@ -194,7 +194,7 @@ fn test_apfs_root_io_error_does_not_pollute_negative_cache_and_volume_ns_isolati
 
     let vfs_a = RamFs::new(false);
     vfs_a
-        .mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol_a)))
+        .mount_native_apfs_root(Arc::new(IrqRwLock::new(vol_a)))
         .unwrap();
     let apfs_a = vfs_a.mounted_apfs_root().unwrap();
     let key_a = apfs_a.dylib_cache_vol_key();
@@ -233,7 +233,7 @@ fn test_apfs_root_io_error_does_not_pollute_negative_cache_and_volume_ns_isolati
 
     let vfs_b = RamFs::new(false);
     vfs_b
-        .mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol_b)))
+        .mount_native_apfs_root(Arc::new(IrqRwLock::new(vol_b)))
         .unwrap();
     let key_b = vfs_b.mounted_apfs_root().unwrap().dylib_cache_vol_key();
     assert_ne!(key_a, key_b);

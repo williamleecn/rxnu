@@ -17,7 +17,7 @@ use super::xattr_firmlink::{
 };
 use super::*;
 use rxnu_apfs::{ApfsError, ApfsNodeKind};
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 
 const APFS_DATA_METADATA_CACHE_BLOCKS: usize = 8_192;
 const APFS_DATA_METADATA_READAHEAD_BLOCKS: usize = 16;
@@ -87,10 +87,10 @@ impl RamFs {
     /// `/System/Volumes/Data` (zero catalog preload, disjoint page/dylib cache namespace).
     pub fn mount_native_apfs_data_lazy(
         &self,
-        vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+        vol: Arc<IrqRwLock<NativeApfsVolume>>,
     ) -> BsdResult<(u64, u64)> {
         let (vol_name, block_size, total_blocks, free_blocks, num_files, num_directories) = {
-            let mut vg = vol.lock();
+            let mut vg = vol.write();
             vg.set_cache_capacity(APFS_DATA_METADATA_CACHE_BLOCKS);
             vg.set_readahead_blocks(APFS_DATA_METADATA_READAHEAD_BLOCKS);
             let apsb = vg.apsb().clone();
@@ -108,7 +108,7 @@ impl RamFs {
         }
         let ns_slot = (alloc_file_page_cache_id() & 0x7FFF) << 48;
         let volume_cache_ns = 0x8000_0000_0000_0000u64 | ns_slot;
-        let vol = SharedNativeApfsVol::from_spin_arc(vol);
+        let vol = SharedNativeApfsVol::from_rw_arc(vol);
         *self.apfs_data_lazy.write() = Some(Arc::new(MountedApfsRoot {
             vol,
             volume_cache_ns,

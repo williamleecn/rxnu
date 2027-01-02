@@ -43,6 +43,7 @@ pub mod native_fs_records;
 mod native_fs_records_ext;
 pub mod native_spaceman;
 pub mod native_volume;
+pub mod nx_reaper_efi_fusion_spec;
 pub mod omap_snap_meta_spec;
 mod native_volume_cache;
 mod native_volume_read;

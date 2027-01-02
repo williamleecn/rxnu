@@ -13,6 +13,7 @@ pub mod special_ports_ikot_waitq_darwin25;
 pub mod sched_ast_threadcall_darwin25;
 pub mod ipc_entry_port_policy_darwin25;
 pub mod affinity_btlog_cpc_darwin25;
+pub mod zalloc_kalloc_recount_darwin25;
 pub mod types;
 pub mod vm;
 pub mod vm_compressor_wkdm_lz4_darwin25;

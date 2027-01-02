@@ -8,7 +8,7 @@ use std::thread;
 
 use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::sync::{snapshot_lock_stats, IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::{snapshot_lock_stats, IrqRwLock};
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
 
 static STATS_LOCK: Mutex<()> = Mutex::new(());
@@ -125,18 +125,18 @@ fn test_wave19_shared_native_apfs_vol_rw_vs_shared_spin_backing() {
     assert!(vfs_owned.mounted_apfs_root().unwrap().vol.is_rw_backed());
     assert!(vfs_owned.mounted_apfs_data_lazy().unwrap().vol.is_rw_backed());
 
-    // A cloned Arc<IrqSpinLock<_>> cannot be unwrapped, so it stays Spin-backed.
+    // Even a cloned Arc<IrqRwLock<_>> stays strictly RwLock-backed (zero IrqSpinLock).
     let (sys2, data2) = build_system_and_data_volumes();
-    let sys_spin = Arc::new(IrqSpinLock::new(sys2));
-    let _sys_extra = Arc::clone(&sys_spin);
-    let data_spin = Arc::new(IrqSpinLock::new(data2));
-    let _data_extra = Arc::clone(&data_spin);
+    let sys_rw = Arc::new(IrqRwLock::new(sys2));
+    let _sys_extra = Arc::clone(&sys_rw);
+    let data_rw = Arc::new(IrqRwLock::new(data2));
+    let _data_extra = Arc::clone(&data_rw);
 
-    let vfs_spin = RamFs::new(false);
-    vfs_spin.mount_native_apfs_root(sys_spin).unwrap();
-    vfs_spin.mount_native_apfs_data_lazy(data_spin).unwrap();
-    assert!(!vfs_spin.mounted_apfs_root().unwrap().vol.is_rw_backed());
-    assert!(!vfs_spin.mounted_apfs_data_lazy().unwrap().vol.is_rw_backed());
+    let vfs_rw = RamFs::new(false);
+    vfs_rw.mount_native_apfs_root(sys_rw).unwrap();
+    vfs_rw.mount_native_apfs_data_lazy(data_rw).unwrap();
+    assert!(vfs_rw.mounted_apfs_root().unwrap().vol.is_rw_backed());
+    assert!(vfs_rw.mounted_apfs_data_lazy().unwrap().vol.is_rw_backed());
 }
 
 #[test]
@@ -261,9 +261,9 @@ fn test_wave19_concurrent_8_thread_dual_volume_shared_reads_zero_spinlocks() {
 fn test_wave19_legacy_spin_arc_mount_remains_compatible() {
     let (sys, data) = build_system_and_data_volumes();
     let vfs = RamFs::new(false);
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(sys)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(sys)))
         .unwrap();
-    vfs.mount_native_apfs_data_lazy(Arc::new(IrqSpinLock::new(data)))
+    vfs.mount_native_apfs_data_lazy(Arc::new(IrqRwLock::new(data)))
         .unwrap();
 
     // Unique Arc<IrqSpinLock<_>> gets unwrapped to RwLock by from_spin_arc.

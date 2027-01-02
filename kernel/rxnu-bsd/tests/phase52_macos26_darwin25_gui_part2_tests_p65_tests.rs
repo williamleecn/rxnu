@@ -17,7 +17,7 @@ use rxnu_bsd::rootfs_overlay::{
     RXNU_OVERLAY_MAGIC, RXNU_OVERLAY_VERSION_V1, fnv1a64, mount_gpt_rootfs_overlay,
 };
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_storage::{
     APPLE_APFS_PART_TYPE_GUID, BlockDevice, GptPartitionBuildSpec, PartitionSlice,
     RXNU_OVERLAY_PART_TYPE_GUID, RamBlockDevice, build_multi_partition_gpt_disk,
@@ -188,7 +188,7 @@ fn test_p52_04_adhoc_signed_nil_safeejectgpu_dylib_cs_verify_exports_trie_and_gu
 
     // CLI mode (`gui_mode = false`) leaves APFS stub & XPC bundle untouched:
     let vfs_cli = RamFs::new(false);
-    vfs_cli.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol))).unwrap();
+    vfs_cli.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol))).unwrap();
     mount_gpt_rootfs_overlay(&vfs_cli, &disk, false).unwrap();
     assert_eq!(vfs_cli.read_file_bytes(seg_top).unwrap().as_slice(), b"old-broken-apfs-safeejectgpu-stub");
     assert_eq!(vfs_cli.read_file_bytes(panel_xpc_sym).unwrap().as_slice(), b"finderkit-remote-panel");
@@ -196,7 +196,7 @@ fn test_p52_04_adhoc_signed_nil_safeejectgpu_dylib_cs_verify_exports_trie_and_gu
     // GUI mode (`gui_mode = true`) on APFS root shadows `SafeEjectGPU` and whiteouts `openAndSavePanelService.xpc`:
     let vol_gui = NativeApfsVolume::open(apfs_slice, 0, 0).unwrap();
     let vfs_gui = RamFs::new(false);
-    vfs_gui.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol_gui))).unwrap();
+    vfs_gui.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol_gui))).unwrap();
     // Warm APFS symlink resolution cache before mounting overlay to ensure `RamFs` still shadows cleanly:
     assert_eq!(vfs_gui.stat_path_ex(seg_top, true).unwrap().size, 33);
     mount_gpt_rootfs_overlay(&vfs_gui, &disk, true).unwrap();
@@ -223,7 +223,7 @@ fn test_p52_04_adhoc_signed_nil_safeejectgpu_dylib_cs_verify_exports_trie_and_gu
         .mkdir_all_cow("/System/Library/PrivateFrameworks/FinderKit.framework", 0o755)
         .unwrap();
     let vfs_desktop = RamFs::new(false);
-    vfs_desktop.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol_desktop))).unwrap();
+    vfs_desktop.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol_desktop))).unwrap();
     mount_gpt_rootfs_overlay(&vfs_desktop, &disk, true).unwrap();
     assert_eq!(vfs_desktop.read_file_bytes(panel_xpc_bin).unwrap().as_slice(), b"finderkit-remote-panel");
     assert_eq!(vfs_desktop.read_file_bytes(panel_xpc_sym).unwrap().as_slice(), b"finderkit-remote-panel");

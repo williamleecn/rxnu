@@ -28,7 +28,7 @@ use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::vfs::{RamFs, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC};
 use rxnu_hal::arch::{encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
@@ -127,9 +127,9 @@ fn setup_env() -> (Arc<XnuSyscallRouter>, Arc<BsdProcess>, SyscallStats, u64) {
         .unwrap();
 
     let vfs = Arc::new(RamFs::new(false));
-    vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(sys)))
+    vfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(sys)))
         .unwrap();
-    vfs.mount_native_apfs_data_lazy(Arc::new(IrqSpinLock::new(data)))
+    vfs.mount_native_apfs_data_lazy(Arc::new(IrqRwLock::new(data)))
         .unwrap();
 
     let mig = IokitMigServer::new(IoRegistry::new(), Arc::new(KernelExecutor::new()));

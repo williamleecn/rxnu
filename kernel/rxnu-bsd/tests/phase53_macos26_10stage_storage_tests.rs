@@ -28,7 +28,7 @@ use rxnu_bsd::vfs::disk_consts::{
 use rxnu_bsd::vfs::disk_dev::register_iostorage_hierarchy_for_root;
 use rxnu_hal::arch::{SYSCALL_CLASS_UNIX, SyscallAction, SyscallFrame, encode_xnu_syscall};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_osserialize::{OsValue, PropMap};
@@ -176,7 +176,7 @@ fn test_p53_01_track_a_dual_os_apfs_vs_hfs_iostorage_disk4_statfs_and_fsctl() {
     let dev: Arc<dyn BlockDevice> = RwMemBlockDevice::new(4096);
     let vol = NativeApfsVolume::format_on_device(dev, 0, 512, "macOS Base System", APFS_VOL_ROLE_SYSTEM, false).unwrap();
     let vfs_apfs = RamFs::new(false);
-    vfs_apfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(vol))).unwrap();
+    vfs_apfs.mount_native_apfs_root(Arc::new(IrqRwLock::new(vol))).unwrap();
     vfs_apfs.provision_disk_devices_for_root(None, ROOT_LBAS_26, None, DATA_LBAS, true);
 
     for path in ["/dev/disk4", "/dev/rdisk4", "/dev/disk4s1", "/dev/rdisk4s1"] {

@@ -15,7 +15,7 @@ pub(super) use self::apfs_root_mount_p62::build_apfs_vfs_entry;
 
 use super::*;
 use rxnu_apfs::{ApfsError, ApfsNodeKind};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 
 const APFS_ROOT_METADATA_CACHE_BLOCKS: usize = 16_384;
 const APFS_ROOT_METADATA_READAHEAD_BLOCKS: usize = 16;
@@ -113,80 +113,48 @@ pub(super) fn is_whiteout_path_apfs(whiteouts: &alloc::collections::BTreeSet<Str
 
 /// Mounted read-only lazy Apple APFS root volume descriptor with snapshotted statfs telemetry
 /// and a disjoint 64-bit `GLOBAL_FILE_PAGE_CACHE` namespace (`bit 63 = 1`).
-pub enum SharedNativeApfsWriteGuard<'a> {
-    Rw(rxnu_hal::sync::IrqRwWriteGuard<'a, NativeApfsVolume>),
-    Spin(rxnu_hal::sync::IrqSpinGuard<'a, NativeApfsVolume>),
-}
+pub type SharedNativeApfsWriteGuard<'a> =
+    rxnu_hal::sync::IrqRwWriteGuard<'a, NativeApfsVolume>;
 
-impl core::ops::Deref for SharedNativeApfsWriteGuard<'_> {
-    type Target = NativeApfsVolume;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Rw(g) => g,
-            Self::Spin(g) => g,
-        }
-    }
-}
-
-impl core::ops::DerefMut for SharedNativeApfsWriteGuard<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Rw(g) => g,
-            Self::Spin(g) => g,
-        }
-    }
-}
-
-pub enum SharedNativeApfsVol {
-    Rw(IrqRwLock<NativeApfsVolume>),
-    Spin(Arc<IrqSpinLock<NativeApfsVolume>>),
-}
+/// Pure `IrqRwLock`-backed Apple `NativeApfsVolume` wrapper (zero `IrqSpinLock`).
+pub struct SharedNativeApfsVol(Arc<IrqRwLock<NativeApfsVolume>>);
 
 impl SharedNativeApfsVol {
     #[inline]
     pub fn from_owned(vol: NativeApfsVolume) -> Arc<Self> {
-        Arc::new(Self::Rw(IrqRwLock::new(vol)))
+        Arc::new(Self(Arc::new(IrqRwLock::new(vol))))
     }
 
     #[inline]
-    pub fn from_rw_arc(rw: IrqRwLock<NativeApfsVolume>) -> Arc<Self> {
-        Arc::new(Self::Rw(rw))
+    pub fn from_rw_arc(rw: Arc<IrqRwLock<NativeApfsVolume>>) -> Arc<Self> {
+        Arc::new(Self(rw))
     }
 
     #[inline]
     pub const fn is_rw_backed(&self) -> bool {
-        matches!(self, Self::Rw(_))
-    }
-
-    pub fn from_spin_arc(vol: Arc<IrqSpinLock<NativeApfsVolume>>) -> Arc<Self> {
-        match Arc::try_unwrap(vol) {
-            Ok(spin) => Arc::new(Self::Rw(IrqRwLock::new(spin.into_inner()))),
-            Err(shared_spin) => Arc::new(Self::Spin(shared_spin)),
-        }
+        true
     }
 
     #[inline]
     pub fn with_shared<R>(&self, f: impl FnOnce(&NativeApfsVolume) -> R) -> R {
-        match self {
-            Self::Rw(rw) => {
-                let g = rw.read();
-                f(&g)
-            }
-            Self::Spin(sp) => {
-                let g = sp.lock();
-                f(&g)
-            }
-        }
+        let g = self.0.read();
+        f(&g)
+    }
+
+    #[inline]
+    pub fn with_vol<R>(&self, f: impl FnOnce(&NativeApfsVolume) -> R) -> R {
+        self.with_shared(f)
+    }
+
+    #[inline]
+    pub fn with_vol_mut<R>(&self, f: impl FnOnce(&mut NativeApfsVolume) -> R) -> R {
+        let mut g = self.0.write();
+        f(&mut g)
     }
 
     #[inline]
     pub fn lock(&self) -> SharedNativeApfsWriteGuard<'_> {
-        match self {
-            Self::Rw(rw) => SharedNativeApfsWriteGuard::Rw(rw.write()),
-            Self::Spin(sp) => SharedNativeApfsWriteGuard::Spin(sp.lock()),
-        }
+        self.0.write()
     }
 }
 
@@ -284,10 +252,10 @@ impl RamFs {
     /// when APFS provides `/tmp -> private/tmp`, and preserved writable `/private` & `/dev`.
     pub fn mount_native_apfs_root(
         &self,
-        vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+        vol: Arc<IrqRwLock<NativeApfsVolume>>,
     ) -> BsdResult<(u64, u64)> {
         let (vol_name, block_size, total_blocks, free_blocks, num_files, num_directories, has_tmp_symlink) = {
-            let mut vg = vol.lock();
+            let mut vg = vol.write();
             vg.set_cache_capacity(APFS_ROOT_METADATA_CACHE_BLOCKS);
             vg.set_readahead_blocks(APFS_ROOT_METADATA_READAHEAD_BLOCKS);
             let apsb = vg.apsb().clone();
@@ -326,7 +294,7 @@ impl RamFs {
         // Bit 63 = 1 guarantees zero overlap with low-32-bit RamFs IDs and HFS+ `(id << 32)` namespaces.
         let ns_slot = (alloc_file_page_cache_id() & 0x7FFF) << 48;
         let volume_cache_ns = 0x8000_0000_0000_0000u64 | ns_slot;
-        let vol = SharedNativeApfsVol::from_spin_arc(vol);
+        let vol = SharedNativeApfsVol::from_rw_arc(vol);
         *self.apfs_root.write() = Some(Arc::new(MountedApfsRoot {
             vol,
             volume_cache_ns,
