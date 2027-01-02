@@ -105,3 +105,51 @@ pub const SYSCTL_KERN_MACH_VOUCHER_SUMMARY_LEAF: i32 = 154;
 /// Legacy Stage M5 16-byte raw opaque `launchd` voucher blob signature words.
 pub const LEGACY_M5_VOUCHER_CMD_MAGIC: u32 = 0x3556_FECA;
 pub const LEGACY_M5_VOUCHER_SZ_MAGIC: u32 = 0x5258_4E55;
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/mach_voucher_types.h` (`xnu-12377.121.6`) parity additions
+// ============================================================================
+
+/// Null Mach voucher port handle (`MACH_VOUCHER_NULL`).
+pub const MACH_VOUCHER_NULL: u32 = 0;
+/// Null Mach voucher port name (`MACH_VOUCHER_NAME_NULL`).
+pub const MACH_VOUCHER_NAME_NULL: u32 = 0;
+/// Null Mach voucher attribute manager handle (`MACH_VOUCHER_ATTR_MANAGER_NULL`).
+pub const MACH_VOUCHER_ATTR_MANAGER_NULL: u32 = 0;
+/// Null Mach voucher attribute control handle (`MACH_VOUCHER_ATTR_CONTROL_NULL`).
+pub const MACH_VOUCHER_ATTR_CONTROL_NULL: u32 = 0;
+
+/// Deprecated alias for `MACH_VOUCHER_ATTR_USER_DATA_STORE`.
+pub const MACH_VOUCHER_ATTR_BITS_STORE: u32 = MACH_VOUCHER_ATTR_USER_DATA_STORE;
+/// Test attribute store command alias (`MACH_VOUCHER_ATTR_TEST_STORE`).
+pub const MACH_VOUCHER_ATTR_TEST_STORE: u32 = MACH_VOUCHER_ATTR_USER_DATA_STORE;
+
+/// Stack buffer limit for voucher Mach traps (`MACH_VOUCHER_TRAP_STACK_LIMIT = 256`).
+pub const MACH_VOUCHER_TRAP_STACK_LIMIT: usize = 256;
+
+/// Maximum nested voucher attribute value handles (`MACH_VOUCHER_ATTR_VALUE_MAX_NESTED = 4`).
+pub const MACH_VOUCHER_ATTR_VALUE_MAX_NESTED: u32 = 4;
+/// Voucher attribute value flags (`MACH_VOUCHER_ATTR_VALUE_FLAGS_*`).
+pub const MACH_VOUCHER_ATTR_VALUE_FLAGS_NONE: u32 = 0;
+pub const MACH_VOUCHER_ATTR_VALUE_FLAGS_PERSIST: u32 = 1;
+/// Voucher attribute control flags (`MACH_VOUCHER_ATTR_CONTROL_FLAGS_NONE`).
+pub const MACH_VOUCHER_ATTR_CONTROL_FLAGS_NONE: u32 = 0;
+
+/// Maximum activity ID count (`MACH_ACTIVITY_ID_COUNT_MAX = 16`).
+pub const MACH_ACTIVITY_ID_COUNT_MAX: u32 = 16;
+
+/// Returns `true` if `key` is a well-known Darwin 25 `MACH_VOUCHER_ATTR_KEY_*`
+/// (`ATM`, `IMPORTANCE`, `BANK`, `PTHPRIORITY`, `USER_DATA`/`BITS`, `TEST`).
+#[inline]
+pub const fn is_well_known_voucher_attr_key(key: u32) -> bool {
+    matches!(
+        key,
+        MACH_VOUCHER_ATTR_KEY_ATM
+            | MACH_VOUCHER_ATTR_KEY_IMPORTANCE
+            | MACH_VOUCHER_ATTR_KEY_BANK
+            | MACH_VOUCHER_ATTR_KEY_PTHPRIORITY
+            | MACH_VOUCHER_ATTR_KEY_USER_DATA
+            | MACH_VOUCHER_ATTR_KEY_TEST
+    )
+}
+

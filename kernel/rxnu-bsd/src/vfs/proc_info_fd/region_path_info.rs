@@ -118,7 +118,7 @@ impl RamFs {
         };
 
         let (sr_slide, sr_active_global) = {
-            let sr = self.shared_region_state.lock();
+            let sr = self.shared_region_state.read();
             (sr.slide_bytes, sr.mapped_start_address.is_some())
         };
         let (dsc0_start, dsc0_win_end) = (DSC_PRIMARY_START_VA + sr_slide, DSC_PRIMARY_WINDOW_END_VA + sr_slide);

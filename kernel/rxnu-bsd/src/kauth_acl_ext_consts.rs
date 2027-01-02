@@ -171,6 +171,119 @@ pub const KAUTH_VNODE_GENERIC_WRITE_BITS: u32 = KAUTH_VNODE_WRITE_DATA
 /// Composite Darwin generic execute rights (`KAUTH_VNODE_GENERIC_EXECUTE_BITS`).
 pub const KAUTH_VNODE_GENERIC_EXECUTE_BITS: u32 = KAUTH_VNODE_EXECUTE;
 
+// ── Darwin 25 (`xnu-12377.121.6`) Extended `bsd/sys/kauth.h` Parity ─────────
+
+/// All flag bits controlling ACE inheritance (`KAUTH_ACE_INHERIT_CONTROL_FLAGS`).
+pub const KAUTH_ACE_INHERIT_CONTROL_FLAGS: u32 = KAUTH_ACE_FILE_INHERIT
+    | KAUTH_ACE_DIRECTORY_INHERIT
+    | KAUTH_ACE_LIMIT_INHERIT
+    | KAUTH_ACE_ONLY_INHERIT;
+
+/// Generic ACE rights bits (never tested directly, may appear in an ACL).
+pub const KAUTH_ACE_GENERIC_ALL: u32 = 1 << 21;
+pub const KAUTH_ACE_GENERIC_EXECUTE: u32 = 1 << 22;
+pub const KAUTH_ACE_GENERIC_WRITE: u32 = 1 << 23;
+pub const KAUTH_ACE_GENERIC_READ: u32 = 1 << 24;
+
+/// Low 16 bits of `acl_flags` reserved for filesystem internal use (`0xffff`).
+pub const KAUTH_ACL_FLAGS_PRIVATE: u32 = 0xffff;
+/// ACL flag: this ACL must not be overwritten as part of inheritance (`1 << 17`).
+pub const KAUTH_ACL_NO_INHERIT: u32 = 1 << 17;
+
+/// Backwards-compatibility `KAUTH_FILESEC_*` aliases for `KAUTH_ACL_*` flags.
+pub const KAUTH_FILESEC_FLAGS_PRIVATE: u32 = KAUTH_ACL_FLAGS_PRIVATE;
+pub const KAUTH_FILESEC_DEFER_INHERIT: u32 = KAUTH_ACL_DEFER_INHERIT;
+pub const KAUTH_FILESEC_NO_INHERIT: u32 = KAUTH_ACL_NO_INHERIT;
+
+/// Allowable first arguments to `kauth_filesec_acl_setendian()`.
+pub const KAUTH_ENDIAN_HOST: u32 = 0x0000_0001;
+pub const KAUTH_ENDIAN_DISK: u32 = 0x0000_0002;
+
+/// Backwards compatibility alias for `KAUTH_VNODE_TAKE_OWNERSHIP`.
+pub const KAUTH_VNODE_CHANGE_OWNER: u32 = KAUTH_VNODE_TAKE_OWNERSHIP;
+/// Authorizes the vnode as the target of a hard link (`1 << 25`).
+pub const KAUTH_VNODE_LINKTARGET: u32 = 1 << 25;
+/// Deny authorization for immutable objects even if other checks passed (`1 << 26`).
+pub const KAUTH_VNODE_CHECKIMMUTABLE: u32 = 1 << 26;
+/// Fast-lookup right indicating search allowed by anyone with no deny (`1 << 29`).
+pub const KAUTH_VNODE_SEARCHBYANYONE: u32 = 1 << 29;
+/// Action modifier ignoring immutable flags for `WRITE_SECURITY` (`1 << 30`).
+pub const KAUTH_VNODE_NOIMMUTABLE: u32 = 1 << 30;
+/// Advisory authorization modifier; never present in an ACE (`1 << 31`).
+pub const KAUTH_VNODE_ACCESS: u32 = 1 << 31;
+/// Invalidate all cached authorizations for a vnode (`(kauth_action_t)~0`).
+pub const KAUTH_INVALIDATE_CACHED_RIGHTS: i32 = !0;
+
+/// Composite Darwin generic all rights (`KAUTH_VNODE_GENERIC_ALL_BITS`).
+pub const KAUTH_VNODE_GENERIC_ALL_BITS: u32 = KAUTH_VNODE_GENERIC_READ_BITS
+    | KAUTH_VNODE_GENERIC_WRITE_BITS
+    | KAUTH_VNODE_GENERIC_EXECUTE_BITS;
+
+/// Composite Darwin write rights (`KAUTH_VNODE_WRITE_RIGHTS`).
+pub const KAUTH_VNODE_WRITE_RIGHTS: u32 = KAUTH_VNODE_ADD_FILE
+    | KAUTH_VNODE_ADD_SUBDIRECTORY
+    | KAUTH_VNODE_DELETE_CHILD
+    | KAUTH_VNODE_WRITE_DATA
+    | KAUTH_VNODE_APPEND_DATA
+    | KAUTH_VNODE_DELETE
+    | KAUTH_VNODE_WRITE_ATTRIBUTES
+    | KAUTH_VNODE_WRITE_EXTATTRIBUTES
+    | KAUTH_VNODE_WRITE_SECURITY
+    | KAUTH_VNODE_TAKE_OWNERSHIP
+    | KAUTH_VNODE_LINKTARGET
+    | KAUTH_VNODE_CHECKIMMUTABLE;
+
+/// File system operation scope (`com.apple.kauth.fileop`) actions.
+pub const KAUTH_FILEOP_OPEN: i32 = 1;
+pub const KAUTH_FILEOP_CLOSE: i32 = 2;
+pub const KAUTH_FILEOP_RENAME: i32 = 3;
+pub const KAUTH_FILEOP_EXCHANGE: i32 = 4;
+pub const KAUTH_FILEOP_LINK: i32 = 5;
+pub const KAUTH_FILEOP_EXEC: i32 = 6;
+pub const KAUTH_FILEOP_DELETE: i32 = 7;
+pub const KAUTH_FILEOP_WILL_RENAME: i32 = 8;
+/// Close listener flag indicating file was modified (`1 << 1`).
+pub const KAUTH_FILEOP_CLOSE_MODIFIED: u32 = 1 << 1;
+
+/// `kauth_identity_extlookup.el_result` result codes.
+pub const KAUTH_EXTLOOKUP_SUCCESS: u32 = 0;
+pub const KAUTH_EXTLOOKUP_BADRQ: u32 = 1;
+pub const KAUTH_EXTLOOKUP_FAILURE: u32 = 2;
+pub const KAUTH_EXTLOOKUP_FATAL: u32 = 3;
+pub const KAUTH_EXTLOOKUP_INPROG: u32 = 100;
+
+/// `kauth_identity_extlookup.el_flags` valid/want/membership bits.
+pub const KAUTH_EXTLOOKUP_VALID_UID: u32 = 1 << 0;
+pub const KAUTH_EXTLOOKUP_VALID_UGUID: u32 = 1 << 1;
+pub const KAUTH_EXTLOOKUP_VALID_USID: u32 = 1 << 2;
+pub const KAUTH_EXTLOOKUP_VALID_GID: u32 = 1 << 3;
+pub const KAUTH_EXTLOOKUP_VALID_GGUID: u32 = 1 << 4;
+pub const KAUTH_EXTLOOKUP_VALID_GSID: u32 = 1 << 5;
+pub const KAUTH_EXTLOOKUP_WANT_UID: u32 = 1 << 6;
+pub const KAUTH_EXTLOOKUP_WANT_UGUID: u32 = 1 << 7;
+pub const KAUTH_EXTLOOKUP_WANT_USID: u32 = 1 << 8;
+pub const KAUTH_EXTLOOKUP_WANT_GID: u32 = 1 << 9;
+pub const KAUTH_EXTLOOKUP_WANT_GGUID: u32 = 1 << 10;
+pub const KAUTH_EXTLOOKUP_WANT_GSID: u32 = 1 << 11;
+pub const KAUTH_EXTLOOKUP_WANT_MEMBERSHIP: u32 = 1 << 12;
+pub const KAUTH_EXTLOOKUP_VALID_MEMBERSHIP: u32 = 1 << 13;
+pub const KAUTH_EXTLOOKUP_ISMEMBER: u32 = 1 << 14;
+pub const KAUTH_EXTLOOKUP_VALID_PWNAM: u32 = 1 << 15;
+pub const KAUTH_EXTLOOKUP_WANT_PWNAM: u32 = 1 << 16;
+pub const KAUTH_EXTLOOKUP_VALID_GRNAM: u32 = 1 << 17;
+pub const KAUTH_EXTLOOKUP_WANT_GRNAM: u32 = 1 << 18;
+pub const KAUTH_EXTLOOKUP_VALID_SUPGRPS: u32 = 1 << 19;
+pub const KAUTH_EXTLOOKUP_WANT_SUPGRPS: u32 = 1 << 20;
+
+/// External lookup resolver control commands (`bsd/sys/kauth.h`).
+pub const KAUTH_EXTLOOKUP_REGISTER: u32 = 0;
+pub const KAUTH_EXTLOOKUP_RESULT: u32 = 1 << 0;
+pub const KAUTH_EXTLOOKUP_WORKER: u32 = 1 << 1;
+pub const KAUTH_EXTLOOKUP_DEREGISTER: u32 = 1 << 2;
+pub const KAUTH_GET_CACHE_SIZES: u32 = 1 << 3;
+pub const KAUTH_SET_CACHE_SIZES: u32 = 1 << 4;
+pub const KAUTH_CLEAR_CACHES: u32 = 1 << 5;
+
 /// Wire size of a single `struct accessx_descriptor` (`16` bytes: `ad_name_offset`, `ad_flags`, `ad_pad[2]`).
 pub const ACCESSX_DESCRIPTOR_SIZE: usize = 16;
 

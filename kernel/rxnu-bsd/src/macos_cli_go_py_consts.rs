@@ -87,6 +87,181 @@ pub const DARWIN_MINSIGSTKSZ: u64 = 32_768;
 /// Darwin `<sys/signal.h>` recommended `SIGSTKSZ` (`128 KiB`).
 pub const DARWIN_SIGSTKSZ: u64 = 131_072;
 
+// ── Darwin 25 (`xnu-12377.121.6`) Complete `bsd/sys/signal.h` Parity ────────
+
+pub const SIGHUP_DARWIN: i32 = 1;
+pub const SIGINT_DARWIN: i32 = 2;
+pub const SIGQUIT_DARWIN: i32 = 3;
+pub const SIGILL_DARWIN: i32 = 4;
+pub const SIGTRAP_DARWIN: i32 = 5;
+pub const SIGABRT_DARWIN: i32 = 6;
+pub const SIGIOT_DARWIN: i32 = SIGABRT_DARWIN;
+pub const SIGEMT_DARWIN: i32 = 7;
+/// POSIX `_POSIX_C_SOURCE && !_DARWIN_C_SOURCE` alias for signal `7`.
+pub const SIGPOLL_DARWIN: i32 = 7;
+pub const SIGFPE_DARWIN: i32 = 8;
+pub const SIGKILL_DARWIN: i32 = 9;
+pub const SIGBUS_DARWIN: i32 = 10;
+pub const SIGSEGV_DARWIN: i32 = 11;
+pub const SIGSYS_DARWIN: i32 = 12;
+pub const SIGPIPE_DARWIN: i32 = 13;
+pub const SIGALRM_DARWIN: i32 = 14;
+pub const SIGTERM_DARWIN: i32 = 15;
+pub const SIGURG_DARWIN: i32 = 16;
+pub const SIGSTOP_DARWIN: i32 = 17;
+pub const SIGTSTP_DARWIN: i32 = 18;
+pub const SIGCONT_DARWIN: i32 = 19;
+pub const SIGCHLD_DARWIN: i32 = 20;
+pub const SIGTTIN_DARWIN: i32 = 21;
+pub const SIGTTOU_DARWIN: i32 = 22;
+pub const SIGIO_DARWIN: i32 = 23;
+pub const SIGXCPU_DARWIN: i32 = 24;
+pub const SIGXFSZ_DARWIN: i32 = 25;
+pub const SIGVTALRM_DARWIN: i32 = 26;
+pub const SIGPROF_DARWIN: i32 = 27;
+pub const SIGWINCH_DARWIN: i32 = 28;
+pub const SIGINFO_DARWIN: i32 = 29;
+pub const SIGUSR1_DARWIN: i32 = 30;
+pub const SIGUSR2_DARWIN: i32 = 31;
+pub const NSIG_DARWIN: i32 = 32;
+
+/// `BSD_KERNEL_PRIVATE` `user_sigaltstack.ss_flags` disable bit (`0x0004`).
+pub const SA_DISABLE: i32 = 0x0004;
+/// `BSD_KERNEL_PRIVATE` token validation flag for `sigreturn` from `sigtramp` (`0x0400`).
+pub const SA_VALIDATE_SIGRETURN_FROM_SIGTRAMP: i32 = 0x0400;
+/// `SA_USERSPACE_MASK` bits supported from user space (`0x007F`).
+pub const SA_USERSPACE_MASK: i32 = SA_ONSTACK
+    | SA_RESTART
+    | SA_RESETHAND
+    | SA_NOCLDSTOP
+    | SA_NODEFER
+    | SA_NOCLDWAIT
+    | SA_SIGINFO;
+
+/// `sigprocmask(2)` operation constants (`bsd/sys/signal.h`).
+pub const SIG_BLOCK_DARWIN: i32 = 1;
+pub const SIG_UNBLOCK_DARWIN: i32 = 2;
+pub const SIG_SETMASK_DARWIN: i32 = 3;
+
+/// Alternate signal stack size aliases matching `bsd/sys/signal.h`.
+pub const MINSIGSTKSZ_DARWIN: u64 = 32_768;
+pub const SIGSTKSZ_DARWIN: u64 = 131_072;
+
+/// 4.3BSD `sigvec(2)` compatibility flags (`bsd/sys/signal.h`).
+pub const SV_ONSTACK: i32 = SA_ONSTACK;
+/// Same bit as `SA_RESTART`, opposite sense in `sigvec(2)`.
+pub const SV_INTERRUPT: i32 = SA_RESTART;
+pub const SV_RESETHAND: i32 = SA_RESETHAND;
+pub const SV_NOCLDSTOP: i32 = SA_NOCLDSTOP;
+pub const SV_NODEFER: i32 = SA_NODEFER;
+pub const SV_SIGINFO: i32 = SA_SIGINFO;
+
+/// `struct sigevent` notification types (`bsd/sys/signal.h`).
+pub const SIGEV_NONE: i32 = 0;
+pub const SIGEV_SIGNAL: i32 = 1;
+pub const SIGEV_THREAD: i32 = 3;
+pub const SIGEV_KEVENT: i32 = 4;
+
+/// POSIX 1003.1b `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const SI_USER: i32 = 0x10001;
+pub const SI_QUEUE: i32 = 0x10002;
+pub const SI_TIMER: i32 = 0x10003;
+pub const SI_ASYNCIO: i32 = 0x10004;
+pub const SI_MESGQ: i32 = 0x10005;
+
+/// `SIGILL` `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const ILL_NOOP: i32 = 0;
+pub const ILL_ILLOPC: i32 = 1;
+pub const ILL_ILLTRP: i32 = 2;
+pub const ILL_PRVOPC: i32 = 3;
+pub const ILL_ILLOPN: i32 = 4;
+pub const ILL_ILLADR: i32 = 5;
+pub const ILL_PRVREG: i32 = 6;
+pub const ILL_COPROC: i32 = 7;
+pub const ILL_BADSTK: i32 = 8;
+
+/// `SIGFPE` `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const FPE_NOOP: i32 = 0;
+pub const FPE_FLTDIV: i32 = 1;
+pub const FPE_FLTOVF: i32 = 2;
+pub const FPE_FLTUND: i32 = 3;
+pub const FPE_FLTRES: i32 = 4;
+pub const FPE_FLTINV: i32 = 5;
+pub const FPE_FLTSUB: i32 = 6;
+pub const FPE_INTDIV: i32 = 7;
+pub const FPE_INTOVF: i32 = 8;
+
+/// `SIGSEGV` `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const SEGV_NOOP: i32 = 0;
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+
+/// `SIGBUS` `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const BUS_NOOP: i32 = 0;
+pub const BUS_ADRALN: i32 = 1;
+pub const BUS_ADRERR: i32 = 2;
+pub const BUS_OBJERR: i32 = 3;
+
+/// `SIGTRAP` `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const TRAP_BRKPT: i32 = 1;
+pub const TRAP_TRACE: i32 = 2;
+
+/// `SIGCHLD` `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const CLD_NOOP: i32 = 0;
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const CLD_TRAPPED: i32 = 4;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+
+/// `SIGPOLL` `siginfo_t.si_code` values (`bsd/sys/signal.h`).
+pub const POLL_IN: i32 = 1;
+pub const POLL_OUT: i32 = 2;
+pub const POLL_MSG: i32 = 3;
+pub const POLL_ERR: i32 = 4;
+pub const POLL_PRI: i32 = 5;
+pub const POLL_HUP: i32 = 6;
+
+/// Returns the canonical Darwin signal name for `1..=31`, or `"UNKNOWN"`.
+#[inline]
+pub const fn darwin_signal_name(sig: i32) -> &'static str {
+    match sig {
+        SIGHUP_DARWIN => "SIGHUP",
+        SIGINT_DARWIN => "SIGINT",
+        SIGQUIT_DARWIN => "SIGQUIT",
+        SIGILL_DARWIN => "SIGILL",
+        SIGTRAP_DARWIN => "SIGTRAP",
+        SIGABRT_DARWIN => "SIGABRT",
+        SIGEMT_DARWIN => "SIGEMT",
+        SIGFPE_DARWIN => "SIGFPE",
+        SIGKILL_DARWIN => "SIGKILL",
+        SIGBUS_DARWIN => "SIGBUS",
+        SIGSEGV_DARWIN => "SIGSEGV",
+        SIGSYS_DARWIN => "SIGSYS",
+        SIGPIPE_DARWIN => "SIGPIPE",
+        SIGALRM_DARWIN => "SIGALRM",
+        SIGTERM_DARWIN => "SIGTERM",
+        SIGURG_DARWIN => "SIGURG",
+        SIGSTOP_DARWIN => "SIGSTOP",
+        SIGTSTP_DARWIN => "SIGTSTP",
+        SIGCONT_DARWIN => "SIGCONT",
+        SIGCHLD_DARWIN => "SIGCHLD",
+        SIGTTIN_DARWIN => "SIGTTIN",
+        SIGTTOU_DARWIN => "SIGTTOU",
+        SIGIO_DARWIN => "SIGIO",
+        SIGXCPU_DARWIN => "SIGXCPU",
+        SIGXFSZ_DARWIN => "SIGXFSZ",
+        SIGVTALRM_DARWIN => "SIGVTALRM",
+        SIGPROF_DARWIN => "SIGPROF",
+        SIGWINCH_DARWIN => "SIGWINCH",
+        SIGINFO_DARWIN => "SIGINFO",
+        SIGUSR1_DARWIN => "SIGUSR1",
+        SIGUSR2_DARWIN => "SIGUSR2",
+        _ => "UNKNOWN",
+    }
+}
+
 /// System V AMD64 ABI leaf-function red-zone size (`128` bytes) preserved below interrupted `%rsp`.
 pub const X86_64_RED_ZONE_BYTES: u64 = 128;
 

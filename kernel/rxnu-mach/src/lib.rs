@@ -14,7 +14,7 @@ pub mod vm;
 pub mod voucher;
 pub mod voucher_consts;
 pub mod wire;
-mod ipc_rights;
+pub mod ipc_rights;
 mod ipc_space_p63;
 pub use self::ipc_space_p63::IpcSpace;
 pub use bootstrap::BootstrapSpace;

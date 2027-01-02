@@ -31,7 +31,7 @@ pub enum RwApfsBackend {
         vol: IrqRwLock<ApfsVolume>,
         dev: Option<Arc<dyn BlockDevice>>,
     },
-    Native(Arc<IrqSpinLock<NativeApfsVolume>>),
+    Native(Arc<super::apfs_root_mount::SharedNativeApfsVol>),
 }
 
 pub struct MountedRwApfsDataVolume {
@@ -63,8 +63,7 @@ impl MountedRwApfsDataVolume {
                     v.volume_role(),
                 )
             }
-            RwApfsBackend::Native(vol) => {
-                let v = vol.lock();
+            RwApfsBackend::Native(vol) => vol.with_shared(|v| {
                 (
                     self.bsd_dev.clone(),
                     v.xid(),
@@ -74,7 +73,7 @@ impl MountedRwApfsDataVolume {
                     v.inode_count(),
                     v.volume_role(),
                 )
-            }
+            }),
         }
     }
 
@@ -267,7 +266,7 @@ impl RamFs {
         if !self.has_data_volume_firmlinks() {
             self.enable_data_volume_firmlinks();
         }
-        let shared_vol = Arc::new(IrqSpinLock::new(vol));
+        let shared_vol = super::apfs_root_mount::SharedNativeApfsVol::from_owned(vol);
         let (catalog, all_xattrs) = {
             let mut vg = shared_vol.lock();
             let cat = vg.export_catalog_entries().map_err(map_apfs_err)?;
@@ -294,7 +293,7 @@ impl RamFs {
                         continue;
                     }
                     let src: Arc<dyn FilePageSource> =
-                        NativeApfsPageSource::new(Arc::clone(&shared_vol), oid, size_bytes);
+                        NativeApfsPageSource::new_shared(Arc::clone(&shared_vol), oid, size_bytes);
                     let vfs_key = data_rel_to_canonical_vfs_key(&path);
                     let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &vfs_key);

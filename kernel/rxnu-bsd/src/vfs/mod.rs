@@ -268,10 +268,34 @@ impl SyncedByteBuf {
     }
 }
 
+pub struct SyncedSharedRegionState(IrqRwLock<SharedRegionState>);
+
+impl SyncedSharedRegionState {
+    #[inline]
+    pub const fn new(state: SharedRegionState) -> Self {
+        Self(IrqRwLock::new(state))
+    }
+
+    #[inline]
+    pub fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, SharedRegionState> {
+        self.0.read()
+    }
+
+    #[inline]
+    pub fn write(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, SharedRegionState> {
+        self.0.write()
+    }
+
+    #[inline]
+    pub fn lock(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, SharedRegionState> {
+        self.0.write()
+    }
+}
+
 pub struct RamFs {
     files: IrqRwLock<BTreeMap<String, VfsEntry>>,
     console_capture: SyncedByteBuf,
-    pub(super) console_rx_fifo: IrqSpinLock<alloc::collections::VecDeque<u8>>,
+    pub(super) console_rx_fifo: IrqRwLock<alloc::collections::VecDeque<u8>>,
     pub(super) echo_to_serial: bool,
     interactive_serial_in: AtomicBool,
     rng_state: AtomicU64,
@@ -338,15 +362,15 @@ pub struct RamFs {
     pub phase39: crate::phase39_hub::Phase39Hub,
     pub phase40: crate::phase40_hub::Phase40Hub,
     pub phase41: crate::phase41_hub::Phase41Hub,
-    pub shared_region_state: IrqSpinLock<SharedRegionState>,
+    pub shared_region_state: SyncedSharedRegionState,
     pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
     pub default_pty: Arc<PtyPair>,
     pub console_pty: Arc<PtyPair>,
     pub vt0_pty: Arc<PtyPair>,
-    hid_kbd_state: IrqSpinLock<tty_sshd::HidKeyboardState>,
-    vt_capture: IrqSpinLock<Vec<u8>>,
+    hid_kbd_state: IrqRwLock<tty_sshd::HidKeyboardState>,
+    vt_capture: IrqRwLock<Vec<u8>>,
     next_pty_index: AtomicU32,
-    pty_slots: IrqSpinLock<BTreeMap<u32, Arc<PtyPair>>>,
+    pty_slots: IrqRwLock<BTreeMap<u32, Arc<PtyPair>>>,
     pub default_hid: Arc<HidEventQueue>,
     pub net_stack: Arc<NetStack>,
     next_proc_slot: AtomicU64,
@@ -366,7 +390,7 @@ pub struct RamFs {
     pub(super) hfs_dynamic_mounts:
         sharded_overrides::SyncedMountVec<(String, Arc<MountedDynamicHfsVolume>)>,
     pub(super) next_dynamic_disk_unit: AtomicU32,
-    pub(super) dynamic_ramdisk_units: IrqSpinLock<BTreeSet<u32>>,
+    pub(super) dynamic_ramdisk_units: IrqRwLock<BTreeSet<u32>>,
     hfs_root: IrqRwLock<Option<Arc<HfsPlusVolume>>>,
     apfs_root: IrqRwLock<Option<Arc<MountedApfsRoot>>>,
     hfs_whiteouts: IrqRwLock<BTreeSet<String>>,
@@ -443,7 +467,7 @@ impl RamFs {
         let vfs = Arc::new(Self {
             files: IrqRwLock::new(init),
             console_capture: SyncedByteBuf::new(),
-            console_rx_fifo: IrqSpinLock::new(alloc::collections::VecDeque::with_capacity(256)),
+            console_rx_fifo: IrqRwLock::new(alloc::collections::VecDeque::with_capacity(256)),
             echo_to_serial,
             interactive_serial_in: AtomicBool::new(false),
             rng_state: AtomicU64::new(0x6A09_E667_F3BC_C908),
@@ -510,15 +534,15 @@ impl RamFs {
             phase39: crate::phase39_hub::Phase39Hub::new(),
             phase40: crate::phase40_hub::Phase40Hub::new(),
             phase41: crate::phase41_hub::Phase41Hub::new(),
-            shared_region_state: IrqSpinLock::new(SharedRegionState::default()),
+            shared_region_state: SyncedSharedRegionState::new(SharedRegionState::default()),
             shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
             console_pty,
             vt0_pty,
-            hid_kbd_state: IrqSpinLock::new(tty_sshd::HidKeyboardState::default()),
-            vt_capture: IrqSpinLock::new(Vec::new()),
+            hid_kbd_state: IrqRwLock::new(tty_sshd::HidKeyboardState::default()),
+            vt_capture: IrqRwLock::new(Vec::new()),
             next_pty_index: AtomicU32::new(0),
-            pty_slots: IrqSpinLock::new(BTreeMap::new()),
+            pty_slots: IrqRwLock::new(BTreeMap::new()),
             default_hid: hid,
             net_stack,
             next_proc_slot: AtomicU64::new(0),
@@ -534,7 +558,7 @@ impl RamFs {
             apfs_dynamic_mounts: sharded_overrides::SyncedMountVec::new(),
             hfs_dynamic_mounts: sharded_overrides::SyncedMountVec::new(),
             next_dynamic_disk_unit: AtomicU32::new(hdix_ramdisk::DYNAMIC_RAMDISK_FIRST_UNIT),
-            dynamic_ramdisk_units: IrqSpinLock::new(BTreeSet::new()),
+            dynamic_ramdisk_units: IrqRwLock::new(BTreeSet::new()),
             hfs_root: IrqRwLock::new(None),
             apfs_root: IrqRwLock::new(None),
             hfs_whiteouts: IrqRwLock::new(BTreeSet::new()),
@@ -551,6 +575,16 @@ impl RamFs {
         });
         crate::vfs_volfs_punchhole::register_volfs_ramfs(&vfs);
         vfs
+    }
+
+    #[inline]
+    pub fn dynamic_ramdisk_unit_count(&self) -> usize {
+        self.dynamic_ramdisk_units.read().len()
+    }
+
+    #[inline]
+    pub fn allocated_pty_slot_count(&self) -> usize {
+        self.pty_slots.read().len()
     }
 
     fn seed_phase_dev_nodes(g: &mut BTreeMap<String, VfsEntry>) {

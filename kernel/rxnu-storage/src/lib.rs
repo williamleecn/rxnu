@@ -44,6 +44,110 @@ pub const RXNU_OVERLAY_PART_TYPE_GUID: [u8; 16] = [
     0x55, 0x4E, 0x58, 0x52, 0x56, 0x4F, 0x59, 0x4C, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 ];
 
+// Protective MBR constants.
+pub const MBR_PROTECTIVE_OSTYPE: u8 = 0xEE;
+pub const MBR_BOOT_SIGNATURE: u16 = 0xAA55;
+
+// UEFI GPT Partition Entry Attribute bits (bytes +48..+56 LE).
+pub const GPT_ATTR_REQUIRED_PARTITION: u64 = 1 << 0;
+pub const GPT_ATTR_NO_BLOCK_IO_PROTOCOL: u64 = 1 << 1;
+pub const GPT_ATTR_LEGACY_BIOS_BOOTABLE: u64 = 1 << 2;
+
+// Complete UEFI & Apple GPT Partition Type GUIDs (mixed-endian on-disk `[u8; 16]`).
+/// Unused GPT partition entry (`00000000-0000-0000-0000-000000000000`).
+pub const GPT_TYPE_UNUSED: [u8; 16] = [0u8; 16];
+
+/// EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
+pub const GPT_TYPE_EFI_SYSTEM: [u8; 16] = EFI_SYSTEM_PART_TYPE_GUID;
+
+/// BIOS Boot Partition (`21686148-6449-6E6F-744E-656564454649`).
+pub const GPT_TYPE_BIOS_BOOT: [u8; 16] = [
+    0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49,
+];
+
+/// Apple APFS Container (`7C3457EF-0000-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_APFS: [u8; 16] = APPLE_APFS_PART_TYPE_GUID;
+
+/// Apple APFS iBoot System Container (`69646961-6700-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_APFS_ISC: [u8; 16] = [
+    0x61, 0x69, 0x64, 0x69, 0x00, 0x67, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple APFS Recovery (`52637672-7900-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_APFS_RECOVERY: [u8; 16] = [
+    0x72, 0x76, 0x63, 0x52, 0x00, 0x79, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple HFS/HFS+ (`48465300-0000-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_HFS: [u8; 16] = APPLE_HFS_PLUS_PART_TYPE_GUID;
+
+/// Apple Boot (`426F6F74-0000-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_BOOT: [u8; 16] = [
+    0x74, 0x6F, 0x6F, 0x42, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple UFS (`55465300-0000-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_UFS: [u8; 16] = [
+    0x00, 0x53, 0x46, 0x55, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple RAID (`52414944-0000-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_RAID: [u8; 16] = [
+    0x44, 0x49, 0x41, 0x52, 0x00, 0x00, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple RAID Offline (`52414944-5F4F-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_RAID_OFFLINE: [u8; 16] = [
+    0x44, 0x49, 0x41, 0x52, 0x4F, 0x5F, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple Label (`4C616265-6C00-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_LABEL: [u8; 16] = [
+    0x65, 0x62, 0x61, 0x4C, 0x00, 0x6C, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple TV Recovery (`5265636F-7665-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_TV_RECOVERY: [u8; 16] = [
+    0x6F, 0x63, 0x65, 0x52, 0x65, 0x76, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Apple Core Storage (`53746F72-6167-11AA-AA11-00306543ECAC`).
+pub const GPT_TYPE_APPLE_CORE_STORAGE: [u8; 16] = [
+    0x72, 0x6F, 0x74, 0x53, 0x67, 0x61, 0xAA, 0x11, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC,
+];
+
+/// Microsoft Basic Data Partition (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`).
+pub const GPT_TYPE_MICROSOFT_BASIC_DATA: [u8; 16] = MSFT_BASIC_DATA_PART_TYPE_GUID;
+
+/// Linux Filesystem Data (`0FC63DAF-8483-4772-8E79-3D69D8477DE4`).
+pub const GPT_TYPE_LINUX_FILESYSTEM: [u8; 16] = [
+    0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
+];
+
+/// Returns a human-readable static name for a mixed-endian GPT partition type GUID.
+pub const fn gpt_partition_type_name(guid: &[u8; 16]) -> &'static str {
+    match *guid {
+        GPT_TYPE_UNUSED => "Unused",
+        GPT_TYPE_EFI_SYSTEM => "EFI System",
+        GPT_TYPE_BIOS_BOOT => "BIOS Boot",
+        GPT_TYPE_APPLE_APFS => "Apple APFS",
+        GPT_TYPE_APPLE_APFS_ISC => "Apple APFS iBoot System Container",
+        GPT_TYPE_APPLE_APFS_RECOVERY => "Apple APFS Recovery",
+        GPT_TYPE_APPLE_HFS => "Apple HFS/HFS+",
+        GPT_TYPE_APPLE_BOOT => "Apple Boot",
+        GPT_TYPE_APPLE_UFS => "Apple UFS",
+        GPT_TYPE_APPLE_RAID => "Apple RAID",
+        GPT_TYPE_APPLE_RAID_OFFLINE => "Apple RAID Offline",
+        GPT_TYPE_APPLE_LABEL => "Apple Label",
+        GPT_TYPE_APPLE_TV_RECOVERY => "Apple TV Recovery",
+        GPT_TYPE_APPLE_CORE_STORAGE => "Apple Core Storage",
+        GPT_TYPE_MICROSOFT_BASIC_DATA => "Microsoft Basic Data",
+        GPT_TYPE_LINUX_FILESYSTEM => "Linux Filesystem",
+        RXNU_OVERLAY_PART_TYPE_GUID => "RXNU Overlay",
+        _ => "Unknown",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     IoError,

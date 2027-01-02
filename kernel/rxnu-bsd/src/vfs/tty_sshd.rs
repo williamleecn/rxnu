@@ -13,7 +13,7 @@ impl RamFs {
     pub fn write_vt0_console(&self, src: &[u8]) -> BsdResult<usize> {
         let _ = self.vt0_pty.write_slave(src)?;
         let formatted = self.vt0_pty.drain_echo_bytes();
-        self.vt_capture.lock().extend_from_slice(&formatted);
+        self.vt_capture.write().extend_from_slice(&formatted);
         if HAS_VT_CONSOLE_HOOK.load(Ordering::Acquire) {
             if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.read() {
                 cb(&formatted);
@@ -32,7 +32,7 @@ impl RamFs {
             let code = u16::from_le_bytes([raw_ev[10], raw_ev[11]]);
             let val = i32::from_le_bytes([raw_ev[12], raw_ev[13], raw_ev[14], raw_ev[15]]);
             let translated = {
-                let mut st = self.hid_kbd_state.lock();
+                let mut st = self.hid_kbd_state.write();
                 translate_hid_key_to_tty_bytes(&mut st, ev_type, code, val)
             };
             if let Some(pkt) = translated {
@@ -40,7 +40,7 @@ impl RamFs {
                 if let Ok((_, sigs)) = self.vt0_pty.write_master_with_signals(&pkt[1..1 + len]) {
                     let echo_bytes = self.vt0_pty.drain_echo_bytes();
                     if !echo_bytes.is_empty() {
-                        self.vt_capture.lock().extend_from_slice(&echo_bytes);
+                        self.vt_capture.write().extend_from_slice(&echo_bytes);
                         if HAS_VT_CONSOLE_HOOK.load(Ordering::Acquire) {
                             if let Some(cb) = *GLOBAL_VT_CONSOLE_HOOK.read() {
                                 cb(&echo_bytes);
@@ -58,7 +58,7 @@ impl RamFs {
     }
 
     pub fn vt0_captured_output(&self) -> Vec<u8> {
-        self.vt_capture.lock().clone()
+        self.vt_capture.read().clone()
     }
 
     /// Provisions ephemeral CSPRNG Ed25519 `openssh-key-v1` host & client keys when not already
@@ -181,7 +181,7 @@ sshd:*:75:
 impl RamFs {
     /// Returns queued unread non-signal bytes currently buffered for `/dev/console`.
     pub fn console_rx_available(&self) -> usize {
-        self.console_rx_fifo.lock().len()
+        self.console_rx_fifo.read().len()
     }
 
     /// Processes a single incoming serial console byte through `/dev/console` `ISIG` line discipline:
@@ -208,7 +208,7 @@ impl RamFs {
 
         if let Some((signo, echo_bytes)) = sig_to_send {
             if !noflsh {
-                self.console_rx_fifo.lock().clear();
+                self.console_rx_fifo.write().clear();
             }
             if echo && self.echo_to_serial {
                 if let Ok(s) = core::str::from_utf8(echo_bytes) {
@@ -233,7 +233,7 @@ impl RamFs {
             return true;
         }
 
-        let mut q = self.console_rx_fifo.lock();
+        let mut q = self.console_rx_fifo.write();
         if q.len() < 65536 {
             q.push_back(b);
         }

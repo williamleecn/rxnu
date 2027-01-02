@@ -1,24 +1,68 @@
 //! Apple Technical Note TN1150 (`HFS Plus Volume Format`) Constants, Record Types & Cache Capacities.
 
-/// Big-Endian HFS+ Volume Signature `'H+'` (`0x482B`, version 4) and HFSX `'HX'` (`0x4858`, version 5).
-pub const HFS_PLUS_SIGNATURE: u16 = 0x482B;
-pub const HFSX_SIGNATURE: u16 = 0x4858;
+/// Big-Endian HFS, HFS+ (`'H+'` v4), and HFSX (`'HX'` v5) Volume Signatures & Versions.
+pub const HFS_SIG_WORD: u16 = 0x4244;
+pub const HFS_PLUS_SIG_WORD: u16 = 0x482B;
+pub const HFSX_SIG_WORD: u16 = 0x4858;
+pub const HFS_PLUS_SIGNATURE: u16 = HFS_PLUS_SIG_WORD;
+pub const HFSX_SIGNATURE: u16 = HFSX_SIG_WORD;
 pub const HFS_PLUS_VERSION: u16 = 4;
 pub const HFSX_VERSION: u16 = 5;
+
+/// `HFSPlusVolumeHeader.lastMountedVersion` identifiers (`'H+Lx'`, `'10.0'`, `'HFSJ'`).
+pub const HFS_PLUS_MOUNT_VERSION: u32 = 0x482B_4C78;
+#[allow(non_upper_case_globals)]
+pub const kHFSPlusMountVersion: u32 = 0x3130_2E30;
+pub const HFSJ_MOUNT_VERSION: u32 = 0x4846_534A;
 
 /// Byte offset of `HFSPlusVolumeHeader` from the start of the HFS+ partition (`+0x400`).
 pub const VOLUME_HEADER_BYTE_OFFSET: u64 = 1024;
 pub const VOLUME_HEADER_SIZE: usize = 512;
 
-/// Reserved HFS+ Catalog Node IDs (`HFSCatalogNodeID`, TN1150 "Catalog File").
-pub const CNID_ROOT_PARENT: u32 = 1;
-pub const CNID_ROOT_FOLDER: u32 = 2;
-pub const CNID_EXTENTS_FILE: u32 = 3;
-pub const CNID_CATALOG_FILE: u32 = 4;
-pub const CNID_BAD_BLOCKS_FILE: u32 = 5;
-pub const CNID_ALLOCATION_FILE: u32 = 6;
-pub const CNID_STARTUP_FILE: u32 = 7;
-pub const CNID_ATTRIBUTES_FILE: u32 = 8;
+/// Reserved HFS+ Catalog Node IDs (`HFSCatalogNodeID`, TN1150 / `hfs_format.h`).
+pub const HFS_ROOT_PARENT_ID: u32 = 1;
+pub const HFS_ROOT_FOLDER_ID: u32 = 2;
+pub const HFS_EXTENTS_FILE_ID: u32 = 3;
+pub const HFS_CATALOG_FILE_ID: u32 = 4;
+pub const HFS_BAD_BLOCK_FILE_ID: u32 = 5;
+pub const HFS_ALLOCATION_FILE_ID: u32 = 6;
+pub const HFS_STARTUP_FILE_ID: u32 = 7;
+pub const HFS_ATTRIBUTES_FILE_ID: u32 = 8;
+pub const HFS_REPAIR_CATALOG_FILE_ID: u32 = 14;
+pub const HFS_BOGUS_EXTENT_FILE_ID: u32 = 15;
+pub const HFS_FIRST_USER_CATALOG_NODE_ID: u32 = 16;
+
+pub const CNID_ROOT_PARENT: u32 = HFS_ROOT_PARENT_ID;
+pub const CNID_ROOT_FOLDER: u32 = HFS_ROOT_FOLDER_ID;
+pub const CNID_EXTENTS_FILE: u32 = HFS_EXTENTS_FILE_ID;
+pub const CNID_CATALOG_FILE: u32 = HFS_CATALOG_FILE_ID;
+pub const CNID_BAD_BLOCKS_FILE: u32 = HFS_BAD_BLOCK_FILE_ID;
+pub const CNID_ALLOCATION_FILE: u32 = HFS_ALLOCATION_FILE_ID;
+pub const CNID_STARTUP_FILE: u32 = HFS_STARTUP_FILE_ID;
+pub const CNID_ATTRIBUTES_FILE: u32 = HFS_ATTRIBUTES_FILE_ID;
+
+/// `HFSPlusVolumeHeader.attributes` bit positions and bitmasks (`kHFSVolume*Bit` / `kHFSVolume*Mask`).
+pub const HFS_VOL_HARDWARE_LOCK_BIT: u32 = 7;
+pub const HFS_VOL_UNMOUNTED_BIT: u32 = 8;
+pub const HFS_VOL_SPARED_BLOCKS_BIT: u32 = 9;
+pub const HFS_VOL_NO_CACHE_REQUIRED_BIT: u32 = 10;
+pub const HFS_BOOT_VOLUME_INCONSISTENT_BIT: u32 = 11;
+pub const HFS_CATALOG_NODE_IDS_REUSED_BIT: u32 = 12;
+pub const HFS_VOL_JOURNALED_BIT: u32 = 13;
+pub const HFS_VOL_INCONSISTENT_BIT: u32 = 14;
+pub const HFS_VOL_SOFTWARE_LOCK_BIT: u32 = 15;
+pub const HFS_VOL_UNUSED_NODE_FIX_BIT: u32 = 31;
+
+pub const HFS_VOL_HARDWARE_LOCK_MASK: u32 = 1u32 << HFS_VOL_HARDWARE_LOCK_BIT;
+pub const HFS_VOL_UNMOUNTED_MASK: u32 = 1u32 << HFS_VOL_UNMOUNTED_BIT;
+pub const HFS_VOL_SPARED_BLOCKS_MASK: u32 = 1u32 << HFS_VOL_SPARED_BLOCKS_BIT;
+pub const HFS_VOL_NO_CACHE_REQUIRED_MASK: u32 = 1u32 << HFS_VOL_NO_CACHE_REQUIRED_BIT;
+pub const HFS_BOOT_VOLUME_INCONSISTENT_MASK: u32 = 1u32 << HFS_BOOT_VOLUME_INCONSISTENT_BIT;
+pub const HFS_CATALOG_NODE_IDS_REUSED_MASK: u32 = 1u32 << HFS_CATALOG_NODE_IDS_REUSED_BIT;
+pub const HFS_VOL_JOURNALED_MASK: u32 = 1u32 << HFS_VOL_JOURNALED_BIT;
+pub const HFS_VOL_INCONSISTENT_MASK: u32 = 1u32 << HFS_VOL_INCONSISTENT_BIT;
+pub const HFS_VOL_SOFTWARE_LOCK_MASK: u32 = 1u32 << HFS_VOL_SOFTWARE_LOCK_BIT;
+pub const HFS_VOL_UNUSED_NODE_FIX_MASK: u32 = 1u32 << HFS_VOL_UNUSED_NODE_FIX_BIT;
 
 /// `BTNodeDescriptor.kind` (`SInt8`).
 pub const BT_LEAF_NODE: i8 = -1;
@@ -27,22 +71,64 @@ pub const BT_HEADER_NODE: i8 = 1;
 pub const BT_MAP_NODE: i8 = 2;
 
 /// `BTHeaderRec.attributes` bitflags (`UInt32`).
+pub const BT_BAD_CLOSE_MASK: u32 = 0x0000_0001;
 pub const BT_BIG_KEYS_MASK: u32 = 0x0000_0002;
 pub const BT_VARIABLE_INDEX_KEYS_MASK: u32 = 0x0000_0004;
 
 /// `BTHeaderRec.keyCompareType` (`UInt8`, HFSX / HFS+ Catalog B-Tree).
-pub const KEY_COMPARE_CASE_FOLDING: u8 = 0xCF;
-pub const KEY_COMPARE_BINARY: u8 = 0xBC;
+pub const HFSX_CASE_FOLDING: u8 = 0xCF;
+pub const HFSX_BINARY_COMPARE: u8 = 0xBC;
+pub const KEY_COMPARE_CASE_FOLDING: u8 = HFSX_CASE_FOLDING;
+pub const KEY_COMPARE_BINARY: u8 = HFSX_BINARY_COMPARE;
 
-/// Catalog leaf record types (`SInt16`, TN1150).
-pub const RECORD_FOLDER: i16 = 0x0001;
-pub const RECORD_FILE: i16 = 0x0002;
-pub const RECORD_FOLDER_THREAD: i16 = 0x0003;
-pub const RECORD_FILE_THREAD: i16 = 0x0004;
+/// Catalog leaf record types (`SInt16`, TN1150 / `hfs_format.h`).
+pub const HFS_PLUS_FOLDER_RECORD: i16 = 0x0001;
+pub const HFS_PLUS_FILE_RECORD: i16 = 0x0002;
+pub const HFS_PLUS_FOLDER_THREAD_RECORD: i16 = 0x0003;
+pub const HFS_PLUS_FILE_THREAD_RECORD: i16 = 0x0004;
+
+pub const RECORD_FOLDER: i16 = HFS_PLUS_FOLDER_RECORD;
+pub const RECORD_FILE: i16 = HFS_PLUS_FILE_RECORD;
+pub const RECORD_FOLDER_THREAD: i16 = HFS_PLUS_FOLDER_THREAD_RECORD;
+pub const RECORD_FILE_THREAD: i16 = HFS_PLUS_FILE_THREAD_RECORD;
+
+/// Catalog file/folder record `flags` bit positions and masks (`UInt16`, `hfs_format.h`).
+pub const HFS_FILE_LOCKED_BIT: u16 = 0;
+pub const HFS_THREAD_EXISTS_BIT: u16 = 1;
+pub const HFS_HAS_ATTRIBUTES_BIT: u16 = 2;
+pub const HFS_HAS_SECURITY_BIT: u16 = 3;
+pub const HFS_FOLDER_HAS_FOLDER_COUNT_BIT: u16 = 4;
+pub const HFS_HAS_LINK_CHAIN_BIT: u16 = 5;
+pub const HFS_HAS_CHILD_LINK_BIT: u16 = 6;
+pub const HFS_HAS_DATE_ADDED_BIT: u16 = 7;
+pub const HFS_FAST_DEV_PINNED_BIT: u16 = 8;
+pub const HFS_DO_NOT_FAST_DEV_PIN_BIT: u16 = 9;
+pub const HFS_FAST_DEV_CANDIDATE_BIT: u16 = 10;
+pub const HFS_AUTO_CANDIDATE_BIT: u16 = 11;
+
+pub const HFS_FILE_LOCKED_MASK: u16 = 1u16 << HFS_FILE_LOCKED_BIT;
+pub const HFS_THREAD_EXISTS_MASK: u16 = 1u16 << HFS_THREAD_EXISTS_BIT;
+pub const HFS_HAS_ATTRIBUTES_MASK: u16 = 1u16 << HFS_HAS_ATTRIBUTES_BIT;
+pub const HFS_HAS_SECURITY_MASK: u16 = 1u16 << HFS_HAS_SECURITY_BIT;
+pub const HFS_FOLDER_HAS_FOLDER_COUNT_MASK: u16 = 1u16 << HFS_FOLDER_HAS_FOLDER_COUNT_BIT;
+pub const HFS_HAS_LINK_CHAIN_MASK: u16 = 1u16 << HFS_HAS_LINK_CHAIN_BIT;
+pub const HFS_HAS_CHILD_LINK_MASK: u16 = 1u16 << HFS_HAS_CHILD_LINK_BIT;
+pub const HFS_HAS_DATE_ADDED_MASK: u16 = 1u16 << HFS_HAS_DATE_ADDED_BIT;
+pub const HFS_FAST_DEV_PINNED_MASK: u16 = 1u16 << HFS_FAST_DEV_PINNED_BIT;
+pub const HFS_DO_NOT_FAST_DEV_PIN_MASK: u16 = 1u16 << HFS_DO_NOT_FAST_DEV_PIN_BIT;
+pub const HFS_FAST_DEV_CANDIDATE_MASK: u16 = 1u16 << HFS_FAST_DEV_CANDIDATE_BIT;
+pub const HFS_AUTO_CANDIDATE_MASK: u16 = 1u16 << HFS_AUTO_CANDIDATE_BIT;
+
+/// Attributes B-Tree record types (`UInt32`, TN1150 / `hfs_format.h`).
+pub const HFS_PLUS_ATTR_INLINE_DATA: u32 = 0x10;
+pub const HFS_PLUS_ATTR_FORK_DATA: u32 = 0x20;
+pub const HFS_PLUS_ATTR_EXTENTS: u32 = 0x30;
 
 /// Extents Overflow B-Tree fork types (`UInt8`).
-pub const FORK_TYPE_DATA: u8 = 0x00;
-pub const FORK_TYPE_RSRC: u8 = 0xFF;
+pub const HFS_EXTENT_DATA_FORK: u8 = 0x00;
+pub const HFS_EXTENT_RESOURCE_FORK: u8 = 0xFF;
+pub const FORK_TYPE_DATA: u8 = HFS_EXTENT_DATA_FORK;
+pub const FORK_TYPE_RSRC: u8 = HFS_EXTENT_RESOURCE_FORK;
 
 /// HFS+ Finder type/creator codes for file hard links (`'hlnk'` / `'hfs+'`, TN1150 "Hard Links").
 pub const HARD_LINK_FILE_TYPE: u32 = 0x686C_6E6B;

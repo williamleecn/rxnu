@@ -92,7 +92,7 @@ pub fn provision_dynamic_ramdisk_in_vfs(
         g.insert(blk_path, VfsEntry::DiskDevice(Arc::clone(&blk_dev)));
         g.insert(raw_path, VfsEntry::DiskDevice(raw_dev));
     }
-    vfs.dynamic_ramdisk_units.lock().insert(unit);
+    vfs.dynamic_ramdisk_units.write().insert(unit);
 
     Ok((unit, bsd_name, blk_dev))
 }
@@ -103,7 +103,7 @@ pub fn eject_dynamic_ramdisk_in_vfs(vfs: &RamFs, unit: u32) -> Result<(), Errno>
     if vfs.is_bsd_disk_unit_mounted(unit) {
         return Err(Errno::Ebusy);
     }
-    if !vfs.dynamic_ramdisk_units.lock().remove(&unit) {
+    if !vfs.dynamic_ramdisk_units.write().remove(&unit) {
         return Err(Errno::Enxio);
     }
     let blk_path = format!("/dev/disk{}", unit);

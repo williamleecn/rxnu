@@ -33,7 +33,7 @@ use cache::{
     ShardedDecmpfsRsrcIndex, ShardedDecmpfsScratchPool, ShardedDentryCache, ShardedDirCache,
     ShardedPathCache,
 };
-use consts::*;
+pub use self::consts::*;
 use rxnu_mach::vm::alloc_file_page_cache_id;
 use rxnu_storage::{parse_gpt_from_device, BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
 use unicode::utf8_component_to_hfs_utf16;
@@ -100,6 +100,7 @@ pub struct HfsPlusVolume {
     volume_name: String,
     signature: u16,
     version: u16,
+    attributes: u32,
     block_size: usize,
     sectors_per_block: u64,
     total_blocks: u32,
@@ -150,6 +151,7 @@ impl HfsPlusVolume {
 
         let signature = u16::from_be_bytes([vh[0], vh[1]]);
         let version = u16::from_be_bytes([vh[2], vh[3]]);
+        let attributes = u32::from_be_bytes(vh[4..8].try_into().unwrap());
         if !((signature == HFS_PLUS_SIGNATURE && version == HFS_PLUS_VERSION)
             || (signature == HFSX_SIGNATURE && version == HFSX_VERSION))
         {
@@ -180,6 +182,7 @@ impl HfsPlusVolume {
             volume_name: String::from("macOS Base System"),
             signature,
             version,
+            attributes,
             block_size,
             sectors_per_block: (block_size / SECTOR_SIZE) as u64,
             total_blocks,
@@ -277,6 +280,41 @@ impl HfsPlusVolume {
     #[inline]
     pub const fn version(&self) -> u16 {
         self.version
+    }
+
+    #[inline]
+    pub const fn is_hfsx(&self) -> bool {
+        self.signature == HFSX_SIG_WORD && self.version == HFSX_VERSION
+    }
+
+    #[inline]
+    pub const fn is_journaled(&self) -> bool {
+        (self.attributes & HFS_VOL_JOURNALED_MASK) != 0
+    }
+
+    #[inline]
+    pub const fn is_cleanly_unmounted(&self) -> bool {
+        (self.attributes & HFS_VOL_UNMOUNTED_MASK) != 0
+    }
+
+    #[inline]
+    pub const fn is_software_locked(&self) -> bool {
+        (self.attributes & HFS_VOL_SOFTWARE_LOCK_MASK) != 0
+    }
+
+    #[inline]
+    pub const fn is_hardware_locked(&self) -> bool {
+        (self.attributes & HFS_VOL_HARDWARE_LOCK_MASK) != 0
+    }
+
+    #[inline]
+    pub const fn volume_attributes(&self) -> u32 {
+        self.attributes
+    }
+
+    #[inline]
+    pub const fn volume_signature(&self) -> u16 {
+        self.signature
     }
 
     #[inline]

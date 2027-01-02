@@ -81,7 +81,7 @@ impl FdTable {
                     return Ok(0);
                 }
                 let _ = self.vfs.poll_console_serial_rx();
-                let mut fifo = self.vfs.console_rx_fifo.lock();
+                let mut fifo = self.vfs.console_rx_fifo.write();
                 let Some(first) = fifo.pop_front() else {
                     return Err(Errno::Eagain);
                 };

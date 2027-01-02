@@ -157,7 +157,7 @@ impl XnuSyscallRouter {
                 {
                     return Err(Errno::Einval);
                 }
-                let mut global_sr = proc.vfs.shared_region_state.lock().clone();
+                let mut global_sr = proc.vfs.shared_region_state.read().clone();
                 if global_sr.mapped_start_address.is_none() {
                     return Err(Errno::Einval);
                 }
@@ -190,7 +190,7 @@ impl XnuSyscallRouter {
                 let fds = proc.fds.lock().clone_for_fork();
                 let use_global_apfs_sr = proc.vfs.mounted_apfs_root().is_some();
                 if use_global_apfs_sr {
-                    let existing = proc.vfs.shared_region_state.lock().clone();
+                    let existing = proc.vfs.shared_region_state.read().clone();
                     if let Some(ref bundle) = existing.bundle {
                         {
                             let mut caller_vm = proc.task.vm.lock();
@@ -215,7 +215,7 @@ impl XnuSyscallRouter {
                         )?
                     };
                     let (winner_bundle, installed_sr) = {
-                        let mut sr_state = proc.vfs.shared_region_state.lock();
+                        let mut sr_state = proc.vfs.shared_region_state.write();
                         if let Some(ref winner) = sr_state.bundle {
                             (Some(Arc::clone(winner)), sr_state.clone())
                         } else {
@@ -265,18 +265,18 @@ impl XnuSyscallRouter {
                             Some(&proc.vfs.shared_region_telemetry),
                         )?
                     };
-                    let need_install = proc.vfs.shared_region_state.lock().mapped_start_address.is_none();
+                    let need_install = proc.vfs.shared_region_state.read().mapped_start_address.is_none();
                     if need_install {
                         let mut sr_vm = proc.vfs.shared_region_vm.lock();
                         let mut tmp_sr = crate::shared_region::SharedRegionState::default();
                         tmp_sr.install_bundle_into(&mut sr_vm, Arc::clone(&bundle))?;
                         drop(sr_vm);
-                        let mut sr_state = proc.vfs.shared_region_state.lock();
+                        let mut sr_state = proc.vfs.shared_region_state.write();
                         if sr_state.mapped_start_address.is_none() {
                             *sr_state = tmp_sr;
                         }
                     }
-                    let active_sr = proc.vfs.shared_region_state.lock().clone();
+                    let active_sr = proc.vfs.shared_region_state.read().clone();
                     if let Some(ref active_bundle) = active_sr.bundle {
                         let mut caller_vm = proc.task.vm.lock();
                         crate::shared_region::attach_lazy_shared_region_bundle(

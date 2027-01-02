@@ -277,3 +277,313 @@ impl Drop for IpcSpace {
         self.teardown_all_rights();
     }
 }
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/port.h` (`xnu-12377.121.6`) Rights, Types, Limits,
+// Status Flags, Info Flavors, `MPO_*` Construction Options & `MPG_*` Guard Flags
+// ============================================================================
+
+/// Obsolete `MACH_PORT_RIGHT_LABELH` (`osfmk/mach/port.h`).
+#[allow(dead_code)]
+pub const MACH_PORT_RIGHT_LABELH: u32 = 5;
+/// Sentinel `MACH_PORT_RIGHT_NUMBER` (`osfmk/mach/port.h`).
+#[allow(dead_code)]
+pub const MACH_PORT_RIGHT_NUMBER: u32 = 6;
+
+/// `MACH_PORT_TYPE(right) = 1u32 << (right + 16)`.
+#[allow(dead_code)]
+#[inline]
+pub const fn mach_port_type(right: u32) -> u32 {
+    1u32 << (right + 16)
+}
+
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_NONE: u32 = 0;
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_SEND: u32 = mach_port_type(MACH_PORT_RIGHT_SEND);
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_RECEIVE: u32 = mach_port_type(MACH_PORT_RIGHT_RECEIVE);
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_SEND_ONCE: u32 = mach_port_type(MACH_PORT_RIGHT_SEND_ONCE);
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_DEAD_NAME: u32 = mach_port_type(MACH_PORT_RIGHT_DEAD_NAME);
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_LABELH: u32 = mach_port_type(MACH_PORT_RIGHT_LABELH);
+
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_DNREQUEST: u32 = 0x8000_0000;
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_SPREQUEST: u32 = 0x4000_0000;
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_SPREQUEST_DELAYED: u32 = 0x2000_0000;
+
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_SEND_RECEIVE: u32 = MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE;
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_SEND_RIGHTS: u32 = MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_SEND_ONCE;
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_PORT_RIGHTS: u32 = MACH_PORT_TYPE_SEND_RIGHTS | MACH_PORT_TYPE_RECEIVE;
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_PORT_OR_DEAD: u32 = MACH_PORT_TYPE_PORT_RIGHTS | MACH_PORT_TYPE_DEAD_NAME;
+#[allow(dead_code)]
+pub const MACH_PORT_TYPE_ALL_RIGHTS: u32 = MACH_PORT_TYPE_PORT_OR_DEAD | MACH_PORT_TYPE_PORT_SET;
+
+#[allow(dead_code)]
+pub const MACH_PORT_SRIGHTS_NONE: u32 = 0;
+#[allow(dead_code)]
+pub const MACH_PORT_SRIGHTS_PRESENT: u32 = 1;
+
+/// System-wide port message queue limits (`osfmk/mach/port.h`).
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_ZERO: u32 = 0;
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_BASIC: u32 = 5;
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_SMALL: u32 = 16;
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_LARGE: u32 = 1024;
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_KERNEL: u32 = 65534;
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_MIN: u32 = MACH_PORT_QLIMIT_ZERO;
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_DEFAULT: u32 = MACH_PORT_QLIMIT_BASIC;
+#[allow(dead_code)]
+pub const MACH_PORT_QLIMIT_MAX: u32 = MACH_PORT_QLIMIT_LARGE;
+
+/// `mach_port_status_t.mps_flags` bits (`osfmk/mach/port.h`).
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_TEMPOWNER: u32 = 0x01;
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_GUARDED: u32 = 0x02;
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_STRICT_GUARD: u32 = 0x04;
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_IMP_DONATION: u32 = 0x08;
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_REVIVE: u32 = 0x10;
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_TASKPTR: u32 = 0x20;
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_GUARD_IMMOVABLE_RECEIVE: u32 = 0x40;
+#[allow(dead_code)]
+pub const MACH_PORT_STATUS_FLAG_NO_GRANT: u32 = 0x80;
+
+/// Flavors for `mach_port_get/set/assert_attributes()` (`osfmk/mach/port.h`).
+#[allow(dead_code)]
+pub const MACH_PORT_LIMITS_INFO: i32 = 1;
+#[allow(dead_code)]
+pub const MACH_PORT_RECEIVE_STATUS: i32 = 2;
+#[allow(dead_code)]
+pub const MACH_PORT_DNREQUESTS_SIZE: i32 = 3;
+#[allow(dead_code)]
+pub const MACH_PORT_TEMPOWNER: i32 = 4;
+#[allow(dead_code)]
+pub const MACH_PORT_IMPORTANCE_RECEIVER: i32 = 5;
+#[allow(dead_code)]
+pub const MACH_PORT_DENAP_RECEIVER: i32 = 6;
+#[allow(dead_code)]
+pub const MACH_PORT_INFO_EXT: i32 = 7;
+#[allow(dead_code)]
+pub const MACH_PORT_GUARD_INFO: i32 = 8;
+#[allow(dead_code)]
+pub const MACH_PORT_SERVICE_THROTTLED: i32 = 9;
+
+/// `mach_port_options_t.flags` option bits (`osfmk/mach/port.h`).
+#[allow(dead_code)]
+pub const MPO_CONTEXT_AS_GUARD: u32 = 0x01;
+#[allow(dead_code)]
+pub const MPO_QLIMIT: u32 = 0x02;
+#[allow(dead_code)]
+pub const MPO_TEMPOWNER: u32 = 0x04;
+#[allow(dead_code)]
+pub const MPO_IMPORTANCE_RECEIVER: u32 = 0x08;
+#[allow(dead_code)]
+pub const MPO_INSERT_SEND_RIGHT: u32 = 0x10;
+#[allow(dead_code)]
+pub const MPO_STRICT: u32 = 0x20;
+#[allow(dead_code)]
+pub const MPO_DENAP_RECEIVER: u32 = 0x40;
+#[allow(dead_code)]
+pub const MPO_IMMOVABLE_RECEIVE: u32 = 0x80;
+#[allow(dead_code)]
+pub const MPO_FILTER_MSG: u32 = 0x100;
+#[allow(dead_code)]
+pub const MPO_TG_BLOCK_TRACKING: u32 = 0x200;
+#[allow(dead_code)]
+pub const MPO_ENFORCE_REPLY_PORT_SEMANTICS: u32 = 0x2000;
+
+/// `MPO_MAKE_PORT_TYPE(a, b) = (((a & 0x7) << 14) | ((b & 0x7) << 10))`.
+#[allow(dead_code)]
+pub const MPO_PORT: u32 = 0x0;
+#[allow(dead_code)]
+pub const MPO_SERVICE_PORT: u32 = 0x400;
+#[allow(dead_code)]
+pub const MPO_CONNECTION_PORT: u32 = 0x800;
+#[allow(dead_code)]
+pub const MPO_REPLY_PORT: u32 = 0x1000;
+#[allow(dead_code)]
+pub const MPO_WEAK_REPLY_PORT: u32 = 0x4000;
+#[allow(dead_code)]
+pub const MPO_PROVISIONAL_REPLY_PORT: u32 = MPO_WEAK_REPLY_PORT;
+#[allow(dead_code)]
+pub const MPO_NOTIFICATION_PORT: u32 = 0x4400;
+#[allow(dead_code)]
+pub const MPO_EXCEPTION_PORT: u32 = 0x8000;
+#[allow(dead_code)]
+pub const MPO_CONNECTION_PORT_WITH_PORT_ARRAY: u32 = 0x1_0000;
+#[allow(dead_code)]
+pub const MPO_STRICT_SERVICE_PORT: u32 = MPO_SERVICE_PORT | MPO_ENFORCE_REPLY_PORT_SEMANTICS;
+
+#[allow(dead_code)]
+pub const MPO_OPTIONS_MASK: u32 = MPO_CONTEXT_AS_GUARD
+    | MPO_QLIMIT
+    | MPO_TEMPOWNER
+    | MPO_IMPORTANCE_RECEIVER
+    | MPO_INSERT_SEND_RIGHT
+    | MPO_STRICT
+    | MPO_DENAP_RECEIVER
+    | MPO_IMMOVABLE_RECEIVE
+    | MPO_FILTER_MSG
+    | MPO_TG_BLOCK_TRACKING
+    | MPO_ENFORCE_REPLY_PORT_SEMANTICS;
+#[allow(dead_code)]
+pub const MPO_PORT_TYPE_MASK: u32 = 0x1_DC00;
+#[allow(dead_code)]
+pub const MPO_UNUSED_BITS: u32 = !(MPO_OPTIONS_MASK | MPO_PORT_TYPE_MASK);
+#[allow(dead_code)]
+pub const MPO_ANONYMOUS_SERVICE: u32 = MACH_PORT_DEAD - 1;
+
+/// Mach port guarding definitions (`osfmk/mach/port.h`).
+#[allow(dead_code)]
+pub const GUARD_TYPE_MACH_PORT: u32 = 0x1;
+#[allow(dead_code)]
+pub const MPG_NONE: u32 = 0x00;
+#[allow(dead_code)]
+pub const MPG_FLAGS_NONE: u32 = 0x00;
+#[allow(dead_code)]
+pub const MPG_STRICT: u32 = 0x01;
+#[allow(dead_code)]
+pub const MPG_IMMOVABLE_RECEIVE: u32 = 0x02;
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/exception_types.h` & `i386/exception.h` (`xnu-12377.121.6`)
+// ============================================================================
+
+#[allow(dead_code)]
+pub const FIRST_EXCEPTION: u32 = 1;
+#[allow(dead_code)]
+pub const EXC_TYPES_COUNT: u32 = 14;
+
+#[allow(dead_code)]
+pub const EXC_BAD_ACCESS: u32 = 1;
+#[allow(dead_code)]
+pub const EXC_BAD_INSTRUCTION: u32 = 2;
+#[allow(dead_code)]
+pub const EXC_ARITHMETIC: u32 = 3;
+#[allow(dead_code)]
+pub const EXC_EMULATION: u32 = 4;
+#[allow(dead_code)]
+pub const EXC_SOFTWARE: u32 = 5;
+#[allow(dead_code)]
+pub const EXC_BREAKPOINT: u32 = 6;
+#[allow(dead_code)]
+pub const EXC_SYSCALL: u32 = 7;
+#[allow(dead_code)]
+pub const EXC_MACH_SYSCALL: u32 = 8;
+#[allow(dead_code)]
+pub const EXC_RPC_ALERT: u32 = 9;
+#[allow(dead_code)]
+pub const EXC_CRASH: u32 = 10;
+#[allow(dead_code)]
+pub const EXC_RESOURCE: u32 = 11;
+#[allow(dead_code)]
+pub const EXC_GUARD: u32 = 12;
+#[allow(dead_code)]
+pub const EXC_CORPSE_NOTIFY: u32 = 13;
+
+#[allow(dead_code)]
+pub const EXC_MASK_BAD_ACCESS: u32 = 1u32 << EXC_BAD_ACCESS;
+#[allow(dead_code)]
+pub const EXC_MASK_BAD_INSTRUCTION: u32 = 1u32 << EXC_BAD_INSTRUCTION;
+#[allow(dead_code)]
+pub const EXC_MASK_ARITHMETIC: u32 = 1u32 << EXC_ARITHMETIC;
+#[allow(dead_code)]
+pub const EXC_MASK_EMULATION: u32 = 1u32 << EXC_EMULATION;
+#[allow(dead_code)]
+pub const EXC_MASK_SOFTWARE: u32 = 1u32 << EXC_SOFTWARE;
+#[allow(dead_code)]
+pub const EXC_MASK_BREAKPOINT: u32 = 1u32 << EXC_BREAKPOINT;
+#[allow(dead_code)]
+pub const EXC_MASK_SYSCALL: u32 = 1u32 << EXC_SYSCALL;
+#[allow(dead_code)]
+pub const EXC_MASK_MACH_SYSCALL: u32 = 1u32 << EXC_MACH_SYSCALL;
+#[allow(dead_code)]
+pub const EXC_MASK_RPC_ALERT: u32 = 1u32 << EXC_RPC_ALERT;
+#[allow(dead_code)]
+pub const EXC_MASK_CRASH: u32 = 1u32 << EXC_CRASH;
+#[allow(dead_code)]
+pub const EXC_MASK_RESOURCE: u32 = 1u32 << EXC_RESOURCE;
+#[allow(dead_code)]
+pub const EXC_MASK_GUARD: u32 = 1u32 << EXC_GUARD;
+#[allow(dead_code)]
+pub const EXC_MASK_CORPSE_NOTIFY: u32 = 1u32 << EXC_CORPSE_NOTIFY;
+#[allow(dead_code)]
+pub const EXC_MASK_MACHINE: u32 = 0;
+
+#[allow(dead_code)]
+pub const EXC_MASK_ALL: u32 = EXC_MASK_BAD_ACCESS
+    | EXC_MASK_BAD_INSTRUCTION
+    | EXC_MASK_ARITHMETIC
+    | EXC_MASK_EMULATION
+    | EXC_MASK_SOFTWARE
+    | EXC_MASK_BREAKPOINT
+    | EXC_MASK_SYSCALL
+    | EXC_MASK_MACH_SYSCALL
+    | EXC_MASK_RPC_ALERT
+    | EXC_MASK_RESOURCE
+    | EXC_MASK_GUARD
+    | EXC_MASK_MACHINE;
+#[allow(dead_code)]
+pub const EXC_MASK_VALID: u32 = EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY;
+
+/// Machine-independent exception behaviors (`osfmk/mach/exception_types.h`).
+#[allow(dead_code)]
+pub const EXCEPTION_DEFAULT: i32 = 1;
+#[allow(dead_code)]
+pub const EXCEPTION_STATE: i32 = 2;
+#[allow(dead_code)]
+pub const EXCEPTION_STATE_IDENTITY: i32 = 3;
+#[allow(dead_code)]
+pub const EXCEPTION_IDENTITY_PROTECTED: i32 = 4;
+#[allow(dead_code)]
+pub const EXCEPTION_STATE_IDENTITY_PROTECTED: i32 = 5;
+
+#[allow(dead_code)]
+pub const MACH_EXCEPTION_BACKTRACE_PREFERRED: i32 = 0x2000_0000;
+#[allow(dead_code)]
+pub const MACH_EXCEPTION_ERRORS: i32 = 0x4000_0000;
+#[allow(dead_code)]
+pub const MACH_EXCEPTION_CODES: i32 = 0x8000_0000_u32 as i32;
+#[allow(dead_code)]
+pub const MACH_EXCEPTION_MASK: i32 =
+    MACH_EXCEPTION_CODES | MACH_EXCEPTION_ERRORS | MACH_EXCEPTION_BACKTRACE_PREFERRED;
+
+#[allow(dead_code)]
+pub const EXC_SOFT_SIGNAL: u32 = 0x10003;
+#[allow(dead_code)]
+pub const EXC_MACF_MIN: u32 = 0x20000;
+#[allow(dead_code)]
+pub const EXC_MACF_MAX: u32 = 0x2FFFF;
+
+/// Converts a Darwin 25 `EXC_*` exception type (`1..EXC_TYPES_COUNT`) to its `EXC_MASK_*` bit.
+#[allow(dead_code)]
+#[inline]
+pub const fn mach_exc_type_to_mask(exc_type: u32) -> u32 {
+    if exc_type >= FIRST_EXCEPTION && exc_type < EXC_TYPES_COUNT {
+        1u32 << exc_type
+    } else {
+        0
+    }
+}
+

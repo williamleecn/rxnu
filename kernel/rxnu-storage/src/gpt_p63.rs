@@ -16,10 +16,18 @@ pub struct GptPartitionInfo {
     pub name: String,
 }
 
+/// Type alias matching the UEFI specification naming (`GptPartitionEntry`).
+pub type GptPartitionEntry = GptPartitionInfo;
+
 impl GptPartitionInfo {
     #[inline]
     pub fn is_apple_apfs(&self) -> bool {
         self.type_guid == APPLE_APFS_PART_TYPE_GUID
+    }
+
+    #[inline]
+    pub fn is_apple_hfs(&self) -> bool {
+        self.type_guid == GPT_TYPE_APPLE_HFS
     }
 
     #[inline]
@@ -40,6 +48,11 @@ impl GptPartitionInfo {
     #[inline]
     pub fn is_efi_system(&self) -> bool {
         self.type_guid == EFI_SYSTEM_PART_TYPE_GUID
+    }
+
+    #[inline]
+    pub const fn partition_type_name(&self) -> &'static str {
+        gpt_partition_type_name(&self.type_guid)
     }
 
     #[inline]

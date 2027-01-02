@@ -207,14 +207,14 @@ impl RamFs {
         if idx < 64 {
             let pair = PtyPair::new_with_index(idx);
             let slave_path = pair.slave_dev_path();
-            self.pty_slots.lock().insert(idx, Arc::clone(&pair));
+            self.pty_slots.write().insert(idx, Arc::clone(&pair));
             self.files
                 .write()
                 .insert(slave_path, VfsEntry::PtySlave(Arc::clone(&pair)));
             return Ok(VfsEntry::PtyMaster(pair));
         }
         let recycled = {
-            let mut pool = self.pty_slots.lock();
+            let mut pool = self.pty_slots.write();
             let mut found = None;
             for slot in 1..64u32 {
                 if let Some(existing) = pool.get(&slot) {

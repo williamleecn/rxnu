@@ -16,7 +16,6 @@ use crate::vfs::{normalize_vfs_path, FilePageSource, NativeApfsPageSource, RamFs
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use rxnu_apfs::{ApfsCatalogEntry, NativeApfsContainer};
-use rxnu_hal::sync::IrqSpinLock;
 
 const APFS_DEFAULT_IOSIZE: u32 = 1_048_576;
 
@@ -65,8 +64,7 @@ impl MountedRwApfsDataVolume {
                     vol_uuid,
                 }
             }
-            RwApfsBackend::Native(vol) => {
-                let v = vol.lock();
+            RwApfsBackend::Native(vol) => vol.with_shared(|v| {
                 let block_size = (v.block_size() as u32).max(512);
                 let total_blocks = v.total_blocks();
                 let free_blocks = v.free_blocks().min(total_blocks);
@@ -83,7 +81,7 @@ impl MountedRwApfsDataVolume {
                     vol_name: String::from(v.volume_name()),
                     vol_uuid: v.apsb().vol_uuid,
                 }
-            }
+            }),
         }
     }
 }
@@ -129,7 +127,7 @@ pub fn normalize_apfs_fspec_device(raw_fspec: &str) -> BsdResult<(String, String
 impl RamFs {
     #[inline]
     pub fn is_dynamic_ramdisk_unit(&self, unit: u32) -> bool {
-        self.dynamic_ramdisk_units.lock().contains(&unit)
+        self.dynamic_ramdisk_units.read().contains(&unit)
     }
 
     /// Returns `true` if `disk{unit}` or any slice `disk{unit}s*` is currently mounted in `RamFs`.
@@ -266,7 +264,7 @@ impl RamFs {
             .open_volume(0)
             .map_err(map_apfs_err)?;
 
-        let shared_vol = Arc::new(IrqSpinLock::new(vol));
+        let shared_vol = crate::vfs::apfs_root_mount::SharedNativeApfsVol::from_owned(vol);
         let (catalog, all_xattrs, root_xattrs) = {
             let mut vg = shared_vol.lock();
             let cat = vg.export_catalog_entries().map_err(map_apfs_err)?;
@@ -327,7 +325,7 @@ impl RamFs {
                     size_bytes,
                 } => {
                     let src: Arc<dyn FilePageSource> =
-                        NativeApfsPageSource::new(Arc::clone(&shared_vol), oid, size_bytes);
+                        NativeApfsPageSource::new_shared(Arc::clone(&shared_vol), oid, size_bytes);
                     let vfs_key = format!("{}{}", mount_key, path);
                     let mut g = self.files.write();
                     Self::ensure_parent_dirs_pub(&mut g, &vfs_key);

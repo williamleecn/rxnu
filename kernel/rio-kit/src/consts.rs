@@ -297,3 +297,232 @@ pub(crate) const BUILTIN_CLASS_SUPERCLASSES: &[(&str, &[&str])] = &[
     ("IOIterator", &["OSObject"]),
     ("OSObject", &[]),
 ];
+
+// ============================================================================
+// Wave 21 Track 3 (Phase 121): Darwin 25 `iokit/IOKit/IOKitKeys.h`
+// ============================================================================
+
+/// Registry plane names (`IOKitKeys.h`).
+pub const K_IO_SERVICE_PLANE: &str = "IOService";
+pub const K_IO_POWER_PLANE: &str = "IOPower";
+pub const K_IO_DEVICE_TREE_PLANE: &str = "IODeviceTree";
+pub const K_IO_AUDIO_PLANE: &str = "IOAudio";
+pub const K_IO_FIRE_WIRE_PLANE: &str = "IOFireWire";
+pub const K_IO_USB_PLANE: &str = "IOUSB";
+
+/// Registry root, catalogue, and matching property keys (`IOKitKeys.h`).
+pub const K_IO_KIT_BUILD_VERSION_KEY: &str = "IOKitBuildVersion";
+pub const K_IO_KIT_DIAGNOSTICS_KEY: &str = "IOKitDiagnostics";
+pub const K_IO_REGISTRY_PLANES_KEY: &str = "IORegistryPlanes";
+pub const K_IO_CATALOGUE_KEY: &str = "IOCatalogue";
+pub const K_IO_SERVICE_CLASS: &str = "IOService";
+pub const K_IO_RESOURCES_CLASS: &str = "IOResources";
+pub const K_IO_CLASS_KEY: &str = "IOClass";
+pub const K_IO_PROBE_SCORE_KEY: &str = "IOProbeScore";
+pub const K_IO_KIT_DEBUG_KEY: &str = "IOKitDebug";
+pub const K_IO_PROVIDER_CLASS_KEY: &str = "IOProviderClass";
+pub const K_IO_NAME_MATCH_KEY: &str = "IONameMatch";
+pub const K_IO_PROPERTY_MATCH_KEY: &str = "IOPropertyMatch";
+pub const K_IO_PROPERTY_EXISTS_MATCH_KEY: &str = "IOPropertyExistsMatch";
+pub const K_IO_PATH_MATCH_KEY: &str = "IOPathMatch";
+pub const K_IO_LOCATION_MATCH_KEY: &str = "IOLocationMatch";
+pub const K_IO_PARENT_MATCH_KEY: &str = "IOParentMatch";
+pub const K_IO_RESOURCE_MATCH_KEY: &str = "IOResourceMatch";
+pub const K_IO_RESOURCE_MATCHED_KEY: &str = "IOResourceMatched";
+pub const K_IO_MATCHED_SERVICE_COUNT_KEY: &str = "IOMatchedServiceCountMatch";
+pub const K_IO_NAME_MATCHED_KEY: &str = "IONameMatched";
+pub const K_IO_MATCH_CATEGORY_KEY: &str = "IOMatchCategory";
+pub const K_IO_DEFAULT_MATCH_CATEGORY_KEY: &str = "IODefaultMatchCategory";
+pub const K_IO_USER_CLIENT_CLASS_KEY: &str = "IOUserClientClass";
+pub const K_IO_MAPPER_ID_KEY: &str = "IOMapperID";
+pub const K_IO_USER_CLIENT_CROSS_ENDIAN_KEY: &str = "IOUserClientCrossEndian";
+pub const K_IO_USER_CLIENT_CROSS_ENDIAN_COMPATIBLE_KEY: &str = "IOUserClientCrossEndianCompatible";
+pub const K_IO_USER_CLIENT_SHARED_INSTANCE_KEY: &str = "IOUserClientSharedInstance";
+pub const K_IO_BUNDLE_IDENTIFIER_KEY: &str = "CFBundleIdentifier";
+pub const K_IO_BUNDLE_RESOURCE_FILE_KEY: &str = "IOBundleResourceFile";
+pub const K_IO_ICON_KEY: &str = "IOIcon";
+pub const K_IO_BUS_BADGE_KEY: &str = "IOBusBadge";
+pub const K_IO_DEVICE_ICON_KEY: &str = "IODeviceIcon";
+pub const K_IO_PLATFORM_UUID_KEY: &str = "IOPlatformUUID";
+pub const K_IO_PLATFORM_SERIAL_NUMBER_KEY: &str = "IOPlatformSerialNumber";
+pub const K_IO_REGISTRY_ENTRY_ID_KEY: &str = "IORegistryEntryID";
+pub const K_IO_REGISTRY_ENTRY_PROPERTY_KEYS_KEY: &str = "IORegistryEntryPropertyKeys";
+pub const K_IO_REGISTRY_ENTRY_ALLOWABLE_SET_PROPERTIES_KEY: &str =
+    "IORegistryEntryAllowableSetProperties";
+pub const K_IO_REGISTRY_ENTRY_DEFAULT_LOCKING_SET_PROPERTIES_KEY: &str =
+    "IORegistryEntryDefaultLockingSetProperties";
+
+/// `IOService` matching notification types (`IOKitKeys.h`).
+pub const K_IO_PUBLISH_NOTIFICATION: &str = "IOServicePublish";
+pub const K_IO_FIRST_PUBLISH_NOTIFICATION: &str = "IOServiceFirstPublish";
+pub const K_IO_MATCHED_NOTIFICATION: &str = "IOServiceMatched";
+pub const K_IO_FIRST_MATCH_NOTIFICATION: &str = "IOServiceFirstMatch";
+pub const K_IO_TERMINATED_NOTIFICATION: &str = "IOServiceTerminate";
+pub const K_IO_WILL_TERMINATE_NOTIFICATION: &str = "IOServiceWillTerminate";
+
+/// `IOService` interest notification types (`IOKitKeys.h`).
+pub const K_IO_GENERAL_INTEREST: &str = "IOGeneralInterest";
+pub const K_IO_BUSY_INTEREST: &str = "IOBusyInterest";
+pub const K_IO_APP_POWER_STATE_INTEREST: &str = "IOAppPowerStateInterest";
+pub const K_IO_PRIORITY_POWER_STATE_INTEREST: &str = "IOPriorityPowerStateInterest";
+
+// ============================================================================
+// `IORegistryEntry.h` & `IOMapTypes.h` (included by `IOTypes.h`)
+// ============================================================================
+
+/// Registry iteration options (`IORegistryEntry.h`).
+pub const K_IO_REGISTRY_ITERATE_RECURSIVELY: u32 = 0x0000_0001;
+pub const K_IO_REGISTRY_ITERATE_PARENTS: u32 = 0x0000_0002;
+
+/// `IOMemory` mapping options (`IOMapTypes.h` via `IOTypes.h`, `xnu-12377.121.6`).
+pub const K_IO_MAP_ANYWHERE: u32 = 0x0000_0001;
+/// Cache mode mask (`xnu-12377.121.6` widened this to `0x0f00` for posted/realtime modes).
+pub const K_IO_MAP_CACHE_MASK: u32 = 0x0000_0f00;
+pub const K_IO_MAP_CACHE_SHIFT: u32 = 8;
+pub const K_IO_MAP_DEFAULT_CACHE: u32 = 0x0000_0000;
+pub const K_IO_MAP_INHIBIT_CACHE: u32 = 0x0000_0100;
+pub const K_IO_MAP_WRITE_THRU_CACHE: u32 = 0x0000_0200;
+pub const K_IO_MAP_COPYBACK_CACHE: u32 = 0x0000_0300;
+pub const K_IO_MAP_WRITE_COMBINE_CACHE: u32 = 0x0000_0400;
+pub const K_IO_MAP_COPYBACK_INNER_CACHE: u32 = 0x0000_0500;
+pub const K_IO_MAP_POSTED_WRITE: u32 = 0x0000_0600;
+pub const K_IO_MAP_REAL_TIME_CACHE: u32 = 0x0000_0700;
+pub const K_IO_MAP_POSTED_REORDERED: u32 = 0x0000_0800;
+pub const K_IO_MAP_POSTED_COMBINED_REORDERED: u32 = 0x0000_0900;
+pub const K_IO_MAP_USER_OPTIONS_MASK: u32 = 0x0000_0fff;
+pub const K_IO_MAP_READ_ONLY: u32 = 0x0000_1000;
+pub const K_IO_MAP_STATIC: u32 = 0x0100_0000;
+pub const K_IO_MAP_REFERENCE: u32 = 0x0200_0000;
+pub const K_IO_MAP_UNIQUE: u32 = 0x0400_0000;
+pub const K_IO_MAP_64_BIT: u32 = 0x0800_0000;
+pub const K_IO_MAP_PREFAULT: u32 = 0x1000_0000;
+pub const K_IO_MAP_OVERWRITE: u32 = 0x2000_0000;
+pub const K_IO_MAP_GUARDED_MASK: u32 = 0xC000_0000;
+pub const K_IO_MAP_GUARDED_SMALL: u32 = 0x4000_0000;
+pub const K_IO_MAP_GUARDED_LARGE: u32 = 0x8000_0000;
+
+// ============================================================================
+// `iokit/IOKit/IOMessage.h` (`sys_iokit | sub_iokit_common | message`)
+// ============================================================================
+
+/// `err_system(0x38)` (`IOReturn.h`).
+pub const SYS_IOKIT: u32 = 0x38 << 26;
+/// `err_sub(0)` (`IOReturn.h`).
+pub const SUB_IOKIT_COMMON: u32 = 0;
+
+/// Constructs a common IOKit message code matching XNU's `iokit_common_msg(message)`.
+#[inline]
+pub const fn iokit_common_msg(msg: u32) -> u32 {
+    SYS_IOKIT | SUB_IOKIT_COMMON | (msg & 0x3fff)
+}
+
+pub const K_IO_MESSAGE_SERVICE_IS_TERMINATED: u32 = iokit_common_msg(0x010);
+pub const K_IO_MESSAGE_SERVICE_IS_SUSPENDED: u32 = iokit_common_msg(0x020);
+pub const K_IO_MESSAGE_SERVICE_IS_RESUMED: u32 = iokit_common_msg(0x030);
+pub const K_IO_MESSAGE_SERVICE_IS_REQUESTING_CLOSE: u32 = iokit_common_msg(0x100);
+pub const K_IO_MESSAGE_SERVICE_IS_ATTEMPTING_OPEN: u32 = iokit_common_msg(0x101);
+pub const K_IO_MESSAGE_SERVICE_WAS_CLOSED: u32 = iokit_common_msg(0x110);
+pub const K_IO_MESSAGE_SERVICE_BUSY_STATE_CHANGE: u32 = iokit_common_msg(0x120);
+pub const K_IO_MESSAGE_CONSOLE_SECURITY_CHANGE: u32 = iokit_common_msg(0x128);
+pub const K_IO_MESSAGE_SERVICE_PROPERTY_CHANGE: u32 = iokit_common_msg(0x130);
+pub const K_IO_MESSAGE_CAN_DEVICE_POWER_OFF: u32 = iokit_common_msg(0x200);
+pub const K_IO_MESSAGE_DEVICE_WILL_POWER_OFF: u32 = iokit_common_msg(0x210);
+pub const K_IO_MESSAGE_DEVICE_WILL_POWER_ON: u32 = iokit_common_msg(0x215);
+pub const K_IO_MESSAGE_DEVICE_WILL_NOT_POWER_OFF: u32 = iokit_common_msg(0x220);
+pub const K_IO_MESSAGE_DEVICE_HAS_POWERED_OFF: u32 = iokit_common_msg(0x225);
+pub const K_IO_MESSAGE_DEVICE_HAS_POWERED_ON: u32 = iokit_common_msg(0x230);
+pub const K_IO_MESSAGE_CAN_SYSTEM_POWER_OFF: u32 = iokit_common_msg(0x240);
+pub const K_IO_MESSAGE_SYSTEM_WILL_POWER_OFF: u32 = iokit_common_msg(0x250);
+pub const K_IO_MESSAGE_SYSTEM_PAGING_OFF: u32 = iokit_common_msg(0x255);
+pub const K_IO_MESSAGE_SYSTEM_WILL_NOT_POWER_OFF: u32 = iokit_common_msg(0x260);
+pub const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = iokit_common_msg(0x270);
+pub const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = iokit_common_msg(0x280);
+pub const K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP: u32 = iokit_common_msg(0x290);
+pub const K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON: u32 = iokit_common_msg(0x300);
+pub const K_IO_MESSAGE_SYSTEM_WILL_RESTART: u32 = iokit_common_msg(0x310);
+pub const K_IO_MESSAGE_SYSTEM_WILL_POWER_ON: u32 = iokit_common_msg(0x320);
+pub const K_IO_MESSAGE_COPY_CLIENT_ID: u32 = iokit_common_msg(0x330);
+pub const K_IO_MESSAGE_SYSTEM_CAPABILITY_CHANGE: u32 = iokit_common_msg(0x340);
+pub const K_IO_MESSAGE_DEVICE_SIGNALED_WAKEUP: u32 = iokit_common_msg(0x350);
+pub const K_IO_MESSAGE_TASK_APP_SUSPENDED_CHANGE: u32 = iokit_common_msg(0x800);
+
+/// Returns the canonical Darwin `kIOMessage*` symbol name for `msg`.
+pub const fn iomessage_name(msg: u32) -> &'static str {
+    match msg {
+        K_IO_MESSAGE_SERVICE_IS_TERMINATED => "kIOMessageServiceIsTerminated",
+        K_IO_MESSAGE_SERVICE_IS_SUSPENDED => "kIOMessageServiceIsSuspended",
+        K_IO_MESSAGE_SERVICE_IS_RESUMED => "kIOMessageServiceIsResumed",
+        K_IO_MESSAGE_SERVICE_IS_REQUESTING_CLOSE => "kIOMessageServiceIsRequestingClose",
+        K_IO_MESSAGE_SERVICE_IS_ATTEMPTING_OPEN => "kIOMessageServiceIsAttemptingOpen",
+        K_IO_MESSAGE_SERVICE_WAS_CLOSED => "kIOMessageServiceWasClosed",
+        K_IO_MESSAGE_SERVICE_BUSY_STATE_CHANGE => "kIOMessageServiceBusyStateChange",
+        K_IO_MESSAGE_CONSOLE_SECURITY_CHANGE => "kIOMessageConsoleSecurityChange",
+        K_IO_MESSAGE_SERVICE_PROPERTY_CHANGE => "kIOMessageServicePropertyChange",
+        K_IO_MESSAGE_CAN_DEVICE_POWER_OFF => "kIOMessageCanDevicePowerOff",
+        K_IO_MESSAGE_DEVICE_WILL_POWER_OFF => "kIOMessageDeviceWillPowerOff",
+        K_IO_MESSAGE_DEVICE_WILL_POWER_ON => "kIOMessageDeviceWillPowerOn",
+        K_IO_MESSAGE_DEVICE_WILL_NOT_POWER_OFF => "kIOMessageDeviceWillNotPowerOff",
+        K_IO_MESSAGE_DEVICE_HAS_POWERED_OFF => "kIOMessageDeviceHasPoweredOff",
+        K_IO_MESSAGE_DEVICE_HAS_POWERED_ON => "kIOMessageDeviceHasPoweredOn",
+        K_IO_MESSAGE_CAN_SYSTEM_POWER_OFF => "kIOMessageCanSystemPowerOff",
+        K_IO_MESSAGE_SYSTEM_WILL_POWER_OFF => "kIOMessageSystemWillPowerOff",
+        K_IO_MESSAGE_SYSTEM_PAGING_OFF => "kIOMessageSystemPagingOff",
+        K_IO_MESSAGE_SYSTEM_WILL_NOT_POWER_OFF => "kIOMessageSystemWillNotPowerOff",
+        K_IO_MESSAGE_CAN_SYSTEM_SLEEP => "kIOMessageCanSystemSleep",
+        K_IO_MESSAGE_SYSTEM_WILL_SLEEP => "kIOMessageSystemWillSleep",
+        K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP => "kIOMessageSystemWillNotSleep",
+        K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => "kIOMessageSystemHasPoweredOn",
+        K_IO_MESSAGE_SYSTEM_WILL_RESTART => "kIOMessageSystemWillRestart",
+        K_IO_MESSAGE_SYSTEM_WILL_POWER_ON => "kIOMessageSystemWillPowerOn",
+        K_IO_MESSAGE_COPY_CLIENT_ID => "kIOMessageCopyClientID",
+        K_IO_MESSAGE_SYSTEM_CAPABILITY_CHANGE => "kIOMessageSystemCapabilityChange",
+        K_IO_MESSAGE_DEVICE_SIGNALED_WAKEUP => "kIOMessageDeviceSignaledWakeup",
+        K_IO_MESSAGE_TASK_APP_SUSPENDED_CHANGE => "kIOMessageTaskAppSuspendedChange",
+        _ => "kIOMessageUnknown",
+    }
+}
+
+// ============================================================================
+// `iokit/IOKit/pwr_mgt/IOPM.h` Power State Capabilities & Driver Assertions
+// ============================================================================
+
+/// Maximum power states per `IOPMPowerState` array (`IOPM.h`).
+pub const K_IOPM_MAX_POWER_STATES: u32 = 10;
+
+/// Core `IOPMPowerFlags` capability bits (`xnu-12377.121.6/iokit/IOKit/pwr_mgt/IOPM.h`).
+pub const K_IOPM_SLEEP: u32 = 0x0000_0001;
+pub const K_IOPM_POWER_ON: u32 = 0x0000_0002;
+pub const K_IOPM_SLEEP_CAPABILITY: u32 = 0x0000_0004;
+pub const K_IOPM_PREVENT_IDLE_SLEEP: u32 = 0x0000_0040;
+pub const K_IOPM_RESTART_CAPABILITY: u32 = 0x0000_0080;
+pub const K_IOPM_RESTART: u32 = 0x0000_0080;
+pub const K_IOPM_INITIAL_DEVICE_STATE: u32 = 0x0000_0100;
+pub const K_IOPM_ROOT_DOMAIN_STATE: u32 = 0x0000_0200;
+pub const K_IOPM_DEVICE_USABLE: u32 = 0x0000_8000;
+pub const K_IOPM_LOW_POWER: u32 = 0x0001_0000;
+pub const K_IOPM_AOT_POWER: u32 = 0x0002_0000;
+pub const K_IOPM_AOT_CAPABILITY: u32 = K_IOPM_AOT_POWER;
+
+/// Driver PM assertion bitfield values (`IOPM.h`).
+pub const K_IOPM_DRIVER_ASSERTION_CPU_BIT: u32 = 0x01;
+pub const K_IOPM_DRIVER_ASSERTION_PREVENT_SYSTEM_IDLE_SLEEP_BIT: u32 = 0x02;
+pub const K_IOPM_DRIVER_ASSERTION_USB_EXTERNAL_DEVICE_BIT: u32 = 0x04;
+pub const K_IOPM_DRIVER_ASSERTION_BLUETOOTH_HID_DEVICE_PAIRED_BIT: u32 = 0x08;
+pub const K_IOPM_DRIVER_ASSERTION_EXTERNAL_MEDIA_MOUNTED_BIT: u32 = 0x10;
+pub const K_IOPM_DRIVER_ASSERTION_RESERVED_BIT5: u32 = 0x20;
+pub const K_IOPM_DRIVER_ASSERTION_PREVENT_DISPLAY_SLEEP_BIT: u32 = 0x40;
+pub const K_IOPM_DRIVER_ASSERTION_RESERVED_BIT7: u32 = 0x80;
+pub const K_IOPM_DRIVER_ASSERTION_MAGIC_PACKET_WAKE_ENABLED_BIT: u32 = 0x100;
+pub const K_IOPM_DRIVER_ASSERTION_NETWORK_KEEP_ALIVE_ACTIVE_BIT: u32 = 0x200;
+pub const K_IOPM_DRIVER_ASSERTION_FORCE_WAKEUP_BIT: u32 = 0x400;
+pub const K_IOPM_DRIVER_ASSERTION_FORCE_FULL_WAKEUP_BIT: u32 = 0x800;
+
+/// `IOPMSystemCapabilityChangeFlags` and system capability bits (`IOPM.h`).
+pub const K_IOPM_SYSTEM_CAPABILITY_WILL_CHANGE: u32 = 0x01;
+pub const K_IOPM_SYSTEM_CAPABILITY_DID_CHANGE: u32 = 0x02;
+pub const K_IOPM_SYSTEM_CAPABILITY_CPU: u32 = 0x01;
+pub const K_IOPM_SYSTEM_CAPABILITY_GRAPHICS: u32 = 0x02;
+pub const K_IOPM_SYSTEM_CAPABILITY_AUDIO: u32 = 0x04;
+pub const K_IOPM_SYSTEM_CAPABILITY_NETWORK: u32 = 0x08;
+pub const K_IOPM_SYSTEM_CAPABILITY_AOT: u32 = 0x10;
+

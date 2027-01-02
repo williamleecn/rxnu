@@ -212,6 +212,28 @@ impl Fat32Volume {
         &self.label
     }
 
+    #[inline]
+    pub fn bytes_per_sector(&self) -> u16 {
+        FAT32_SECTOR_SIZE as u16
+    }
+
+    pub fn sectors_per_cluster(&self) -> u8 {
+        self.inner.read().sectors_per_cluster as u8
+    }
+
+    pub fn bytes_per_cluster(&self) -> u32 {
+        let g = self.inner.read();
+        g.sectors_per_cluster.saturating_mul(FAT32_SECTOR_SIZE as u32)
+    }
+
+    pub fn root_dir_cluster(&self) -> u32 {
+        self.inner.read().root_cluster
+    }
+
+    pub fn total_clusters(&self) -> u32 {
+        self.inner.read().total_clusters
+    }
+
     pub fn stat_path(&self, path: &str) -> Result<Fat32NodeStat, Fat32Error> {
         let g = self.inner.read();
         let parts = split_rel_path(path)?;

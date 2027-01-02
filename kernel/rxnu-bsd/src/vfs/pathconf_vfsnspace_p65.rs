@@ -29,11 +29,13 @@ pub const _PC_PRIO_IO: i32 = 19;
 pub const _PC_REC_INCR_XFER_SIZE: i32 = 20;
 pub const _PC_REC_MAX_XFER_SIZE: i32 = 21;
 pub const _PC_REC_MIN_ALIGN: i32 = 22;
+pub const _PC_REC_MIN_XFER_SIZE: i32 = 22; // exact `xnu-12377.121.6/bsd/sys/unistd.h:167` name
 pub const _PC_REC_XFER_ALIGN: i32 = 23;
 pub const _PC_SYMLINK_MAX: i32 = 24;
 pub const _PC_SYNC_IO: i32 = 25;
 pub const _PC_XATTR_SIZE_BITS: i32 = 26;
 pub const _PC_MIN_HOLE_SIZE: i32 = 27;
+pub const _PC_MAX_SELECTOR_DARWIN: i32 = _PC_MIN_HOLE_SIZE;
 
 pub const DARWIN_POSIX_VERSION_200112: i64 = 200_112;
 pub const DARWIN_PIPE_BUF_BYTES: i64 = 512;
@@ -119,7 +121,7 @@ pub fn eval_pathconf_for_mount(mnt: &VfsMountStatEntry, name: i32) -> BsdResult<
             VfsFsKind::Msdos => 0,
             _ => 1,
         },
-        _PC_ALLOC_SIZE_MIN | _PC_REC_MIN_ALIGN | _PC_REC_XFER_ALIGN => bsize,
+        _PC_ALLOC_SIZE_MIN | _PC_REC_MIN_XFER_SIZE | _PC_REC_XFER_ALIGN => bsize,
         _PC_FILESIZEBITS => match kind {
             VfsFsKind::Apfs | VfsFsKind::HfsPlus => 64,
             VfsFsKind::Msdos | VfsFsKind::Devfs | VfsFsKind::Other => 32,

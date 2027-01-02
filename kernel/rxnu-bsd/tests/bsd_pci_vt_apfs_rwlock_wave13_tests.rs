@@ -152,10 +152,9 @@ fn vt0_console_write_unhooked_skips_global_vt_hook_lock() {
 
     let (spin, rw_read, rw_write) = total_spin_rw_delta(&before, &after);
     assert_eq!(rw_read, 0, "unhooked write_vt0_console must take 0 rw read locks on VT hook");
-    // vt0_pty (write_slave + drain_echo_bytes) migrated from IrqSpinLock to IrqRwLock in Wave 17;
-    // vt_capture remains 1 IrqSpinLock.
-    assert_eq!(spin, 1, "unhooked write_vt0_console takes only vt_capture spin lock");
-    assert_eq!(rw_write, 2, "unhooked write_vt0_console takes only vt0_pty IrqRwLock write locks");
+    // Both vt0_pty (Wave 17) and vt_capture (Wave 21) use IrqRwLock (0 IrqSpinLock).
+    assert_eq!(spin, 0, "unhooked write_vt0_console must take 0 spin locks");
+    assert_eq!(rw_write, 3, "unhooked write_vt0_console takes vt0_pty (2) + vt_capture (1) IrqRwLock write locks");
 }
 
 #[test]
