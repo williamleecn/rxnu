@@ -12,7 +12,9 @@ use rxnu_hal::sync::{snapshot_lock_stats, IrqRwLock};
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
+
+static LOCK_STATS_SERIAL: Mutex<()> = Mutex::new(());
 use std::thread;
 
 #[derive(Clone)]
@@ -120,6 +122,7 @@ impl BlockDevice for MockMultiQueueNvme {
 
 #[test]
 fn aligned_queue_slot_rwlock_64b_alignment() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(core::mem::align_of::<AlignedQueueSlot<MockNvmeQueue>>(), 64);
     assert_eq!(
         core::mem::size_of::<AlignedQueueSlot<MockNvmeQueue>>() % 64,
@@ -138,6 +141,7 @@ fn aligned_queue_slot_rwlock_64b_alignment() {
 
 #[test]
 fn aligned_queue_slot_concurrent_shared_readers_zero_spinlock() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let before = snapshot_lock_stats();
     let slot = Arc::new(AlignedQueueSlot::new(MockNvmeQueue {
         qid: 1,
@@ -200,6 +204,7 @@ fn aligned_queue_slot_concurrent_shared_readers_zero_spinlock() {
 
 #[test]
 fn aligned_queue_slot_8_thread_multiqueue_io_and_spillover_zero_spinlock() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let before = snapshot_lock_stats();
     let dev = MockMultiQueueNvme::new(4, 256);
 
@@ -255,6 +260,7 @@ fn aligned_queue_slot_8_thread_multiqueue_io_and_spillover_zero_spinlock() {
 
 #[test]
 fn virtio_gpu_state_rwlock_concurrent_shared_read_telemetry() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let before = snapshot_lock_stats();
     let state = Arc::new(IrqRwLock::new(MockVirtioGpuState {
         display_width: 1280,
@@ -303,6 +309,7 @@ fn virtio_gpu_state_rwlock_concurrent_shared_read_telemetry() {
 
 #[test]
 fn nvme_driver_zero_spinlock_fast_path_and_all_drivers_source_audit() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let stop = Arc::new(AtomicBool::new(false));
     if let Ok(vtd) = IntelVtdEngine::init_passthrough() {
         let drv = NvmeDriver::new(Arc::new(vtd));

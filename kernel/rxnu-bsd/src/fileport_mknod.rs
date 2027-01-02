@@ -228,7 +228,7 @@ impl FileportMknodSubsystem {
         if raw_path.is_empty() {
             return Err(Errno::Enoent);
         }
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         resolve_cwd_path(&cwd, &raw_path)
     }
 

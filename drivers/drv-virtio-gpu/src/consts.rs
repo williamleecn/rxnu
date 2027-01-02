@@ -109,3 +109,129 @@ pub const VIRTIO_ACCEL_MAX_BUFFER_LENGTH: u64 = 64 * 1024 * 1024;
 pub const VIRTIO_ACCEL_GPU_VA_STRIDE: u64 = 0x0100_0000;
 pub const VIRTIO_FB_DEFAULT_REFRESH_HZ: u32 = 60;
 pub const VIRTIO_FB_DEFAULT_BPP: u32 = 32;
+
+// === WAVE 26 TRACK 2: VIRTIO-GPU 1.2 3D/BLOB/UUID/CTX & EDID 1.4 ===
+
+// VirtIO 1.2 §5.7 `virtio-gpu` Feature Bits (`device_feature_select = 0`)
+pub const VIRTIO_GPU_F_VIRGL_LO: u32 = 1 << 0;
+pub const VIRTIO_GPU_F_RESOURCE_UUID_LO: u32 = 1 << 2;
+pub const VIRTIO_GPU_F_RESOURCE_BLOB_LO: u32 = 1 << 3;
+pub const VIRTIO_GPU_F_CONTEXT_INIT_LO: u32 = 1 << 4;
+
+pub const VIRTIO_GPU_FLAG_INFO_RING_IDX: u32 = 1 << 1;
+pub const VIRTIO_GPU_MAX_SCANOUTS: usize = 16;
+
+// Remaining `virtio_gpu_ctrl_type` commands (`VirtIO 1.2 §5.7.6.7`)
+pub const VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID: u32 = 0x010B;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: u32 = 0x010C;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: u32 = 0x010D;
+
+pub const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
+pub const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
+pub const VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+pub const VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+pub const VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+pub const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
+pub const VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
+pub const VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+
+// Remaining Success & Error responses (`VirtIO 1.2 §5.7.6.7`)
+pub const VIRTIO_GPU_RESP_OK_RESOURCE_UUID: u32 = 0x1105;
+pub const VIRTIO_GPU_RESP_OK_MAP_INFO: u32 = 0x1106;
+
+pub const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
+pub const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
+pub const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
+
+// Remaining `virtio_gpu_formats` (32-bit UNORM)
+pub const VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM: u32 = 3;
+pub const VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM: u32 = 4;
+pub const VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM: u32 = 68;
+pub const VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM: u32 = 121;
+pub const VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM: u32 = 134;
+
+// Blob Memory Types, Flags & Map Cache Types (`VirtIO 1.2 §5.7.6.8`)
+pub const VIRTIO_GPU_BLOB_MEM_GUEST: u32 = 1;
+pub const VIRTIO_GPU_BLOB_MEM_HOST3D: u32 = 2;
+pub const VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST: u32 = 3;
+
+pub const VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE: u32 = 0x0001;
+pub const VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE: u32 = 0x0002;
+pub const VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE: u32 = 0x0004;
+
+pub const VIRTIO_GPU_MAP_CACHE_MASK: u32 = 0x0F;
+pub const VIRTIO_GPU_MAP_CACHE_NONE: u32 = 0x00;
+pub const VIRTIO_GPU_MAP_CACHE_CACHED: u32 = 0x01;
+pub const VIRTIO_GPU_MAP_CACHE_UNCACHED: u32 = 0x02;
+pub const VIRTIO_GPU_MAP_CACHE_WC: u32 = 0x03;
+
+// Capset IDs & Context Init (`VirtIO 1.2 §5.7.6.8`)
+pub const VIRTIO_GPU_CAPSET_VIRGL: u32 = 1;
+pub const VIRTIO_GPU_CAPSET_VIRGL2: u32 = 2;
+pub const VIRTIO_GPU_CAPSET_GFXSTREAM_VULKAN: u32 = 3;
+pub const VIRTIO_GPU_CAPSET_VENUS: u32 = 4;
+pub const VIRTIO_GPU_CAPSET_CROSS_DOMAIN: u32 = 5;
+pub const VIRTIO_GPU_CAPSET_DRM: u32 = 6;
+pub const VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK: u32 = 0x0000_00FF;
+
+// VESA EDID 1.4 Base Block, Extension Tags & Descriptor Tags
+pub const EDID_BLOCK_BYTES: usize = 128;
+pub const EDID_HEADER_MAGIC: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+
+pub const EDID_EXT_TAG_CEA_861: u8 = 0x02;
+pub const EDID_EXT_TAG_VTB: u8 = 0x10;
+pub const EDID_EXT_TAG_DI: u8 = 0x40;
+pub const EDID_EXT_TAG_LS: u8 = 0x50;
+pub const EDID_EXT_TAG_DISPLAYID: u8 = 0x70;
+pub const EDID_EXT_TAG_BLOCK_MAP: u8 = 0xF0;
+
+pub const EDID_DESC_TAG_SERIAL: u8 = 0xFF;
+pub const EDID_DESC_TAG_ASCII: u8 = 0xFE;
+pub const EDID_DESC_TAG_RANGE_LIMITS: u8 = 0xFD;
+pub const EDID_DESC_TAG_MONITOR_NAME: u8 = 0xFC;
+pub const EDID_DESC_TAG_COLOR_POINT: u8 = 0xFB;
+pub const EDID_DESC_TAG_STD_TIMINGS: u8 = 0xFA;
+pub const EDID_DESC_TAG_DUMMY: u8 = 0x10;
+
+/// Returns the bytes per pixel for a supported `virtio_gpu_formats` value.
+#[inline]
+pub const fn virtio_gpu_format_bytes_per_pixel(fmt: u32) -> Option<u32> {
+    match fmt {
+        VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
+        | VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
+        | VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM
+        | VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM
+        | VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
+        | VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM
+        | VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM
+        | VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM => Some(4),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `resp_type` is a VirtIO-GPU error response (`0x1200..=0x1205`).
+#[inline]
+pub const fn virtio_gpu_is_error_resp(resp_type: u32) -> bool {
+    resp_type >= VIRTIO_GPU_RESP_ERR_UNSPEC
+        && resp_type <= VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
+}
+
+/// Verifies that a 128-byte VESA EDID 1.4 block starts with `EDID_HEADER_MAGIC`
+/// and has a zero wrapping byte sum.
+pub fn verify_edid_128_checksum(block: &[u8; 128]) -> bool {
+    if block[..8] != EDID_HEADER_MAGIC {
+        return false;
+    }
+    let mut sum: u8 = 0;
+    let mut i = 0;
+    while i < EDID_BLOCK_BYTES {
+        sum = sum.wrapping_add(block[i]);
+        i += 1;
+    }
+    sum == 0
+}

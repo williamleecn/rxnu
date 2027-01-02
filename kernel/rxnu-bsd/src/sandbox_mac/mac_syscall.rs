@@ -19,7 +19,7 @@ fn is_basesystem_unrestricted_daemon(proc: &BsdProcess) -> bool {
     if proc.euid.load(Ordering::Acquire) == 88 {
         return true;
     }
-    let ep = proc.exec_path.lock();
+    let ep = proc.exec_path.read();
     ep.starts_with("/System/")
         || ep.starts_with("/usr/libexec/")
         || ep.starts_with("/usr/sbin/")
@@ -110,12 +110,12 @@ pub fn evaluate_sandbox_mac_syscall(
             };
             let sb_opt = if eff_pid == proc.pid {
                 if proc.is_sandboxed() {
-                    Some(proc.sandbox.lock().clone())
+                    Some(proc.sandbox.read().clone())
                 } else {
                     None
                 }
             } else {
-                global_sandbox().pid_table.lock().get(&eff_pid).cloned()
+                global_sandbox().pid_table.get_cloned(eff_pid)
             };
             let Some(sb) = sb_opt else {
                 return Ok(0);
@@ -233,7 +233,7 @@ pub fn evaluate_sandbox_mac_syscall(
                     target,
                 });
                 let snap = sb.clone();
-                global_sandbox().pid_table.lock().insert(proc.pid, snap);
+                global_sandbox().pid_table.insert(proc.pid, snap);
                 h
             };
             global_sandbox()
@@ -256,7 +256,7 @@ pub fn evaluate_sandbox_mac_syscall(
             let removed = sb.extensions.len() < before;
             let snap = sb.clone();
             drop(sb);
-            global_sandbox().pid_table.lock().insert(proc.pid, snap);
+            global_sandbox().pid_table.insert(proc.pid, snap);
             if removed {
                 Ok(0)
             } else {
@@ -316,7 +316,7 @@ pub fn evaluate_sandbox_mac_syscall(
                 target_pid as u32
             };
             let prof_name = if eff_pid == proc.pid {
-                let sb = proc.sandbox.lock();
+                let sb = proc.sandbox.read();
                 if sb.active {
                     sb.profile_name.clone()
                 } else {
@@ -325,10 +325,9 @@ pub fn evaluate_sandbox_mac_syscall(
             } else {
                 global_sandbox()
                     .pid_table
-                    .lock()
-                    .get(&eff_pid)
+                    .get_cloned(eff_pid)
                     .filter(|s| s.active)
-                    .map(|s| s.profile_name.clone())
+                    .map(|s| s.profile_name)
                     .unwrap_or_else(|| String::from("unsandboxed"))
             };
             if buf_ptr < 0x1000 || prof_name.len() + 1 > buf_len {

@@ -44,7 +44,7 @@ pub(super) fn evaluate_darwin24_container_selector(
             let val_opt: Option<String> = match which {
                 SANDBOX_PROC_INFO_PROFILENAME => {
                     if eff_pid == proc.pid && proc.is_sandboxed() {
-                        let sb = proc.sandbox.lock();
+                        let sb = proc.sandbox.read();
                         if sb.active && !sb.profile_name.is_empty() {
                             Some(sb.profile_name.clone())
                         } else {
@@ -53,10 +53,9 @@ pub(super) fn evaluate_darwin24_container_selector(
                     } else {
                         global_sandbox()
                             .pid_table
-                            .lock()
-                            .get(&eff_pid)
+                            .get_cloned(eff_pid)
                             .filter(|s| s.active && !s.profile_name.is_empty())
-                            .map(|s| s.profile_name.clone())
+                            .map(|s| s.profile_name)
                     }
                 }
                 SANDBOX_PROC_INFO_CONTAINER => resolve_container_path_for_pid(proc, eff_pid),

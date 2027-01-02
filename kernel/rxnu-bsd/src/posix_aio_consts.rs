@@ -225,3 +225,31 @@ impl AioTimespec64Wire {
         self.tv_sec >= 0 && self.tv_nsec >= 0 && self.tv_nsec < AIO_NSEC_PER_SEC
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 26 Phase 160 — Darwin 25 `bsd/sys/signal.h` `SIGEV_*` & AIO Validators
+// ---------------------------------------------------------------------------
+
+/// `struct sigevent.sigev_notify` values verbatim from `xnu-12377.121.6/bsd/sys/signal.h`.
+pub const SIGEV_NONE: i32 = 0;
+pub const SIGEV_SIGNAL: i32 = 1;
+pub const SIGEV_THREAD: i32 = 3;
+pub const SIGEV_KEVENT: i32 = 4;
+
+/// Returns `true` if `opcode` is a valid `lio_listio()` element opcode (`LIO_NOP`, `LIO_WRITE`, `LIO_READ`).
+#[inline]
+pub const fn is_valid_aio_lio_opcode(opcode: i32) -> bool {
+    matches!(opcode, LIO_NOP | LIO_WRITE | LIO_READ)
+}
+
+/// Returns `true` if `mode` is a valid `lio_listio()` synchronization mode (`LIO_NOWAIT`, `LIO_WAIT`).
+#[inline]
+pub const fn is_valid_aio_lio_mode(mode: i32) -> bool {
+    matches!(mode, LIO_NOWAIT | LIO_WAIT)
+}
+
+/// Returns `true` if `notify` is a valid Darwin `sigevent.sigev_notify` value (`bsd/sys/signal.h`).
+#[inline]
+pub const fn is_valid_darwin_sigev_notify(notify: i32) -> bool {
+    matches!(notify, SIGEV_NONE | SIGEV_SIGNAL | SIGEV_THREAD | SIGEV_KEVENT)
+}

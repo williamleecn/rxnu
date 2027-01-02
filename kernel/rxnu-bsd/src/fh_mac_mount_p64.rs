@@ -77,7 +77,7 @@ impl FhMacMountSubsystem {
             .lock()
             .read_user_cstring(path_va, MAX_FH_MAC_PATH_LEN)
             .map_err(Errno::from_kern_return)?;
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let cwd_norm = resolve_cwd_path(&cwd, &raw_path)?;
         proc.vfs.resolve_path_with_symlinks(&cwd_norm, true)
     }

@@ -135,3 +135,107 @@ pub const PIPE_CONTROL_CS_STALL: u32 = 1 << 20;
 pub const LRC_PAGE_DWORDS: usize = 1024;
 pub const DEFAULT_RING_BYTES: u32 = 16 * 1024;
 pub const MAX_RESOURCE_GGTT_PAGES: usize = 4096;
+
+// === WAVE 26 TRACK 2: GEN9.5/GEN12 GMBUS, DP AUX, PLANES & GGTT PTE ===
+
+/// Intel Gen9.5 / Gen12 PCH GMBUS I2C register offsets & control flags.
+pub const PCH_GMBUS0: usize = 0x000C_5100;
+pub const PCH_GMBUS1: usize = 0x000C_5104;
+pub const PCH_GMBUS2: usize = 0x000C_5108;
+pub const PCH_GMBUS3: usize = 0x000C_510C;
+pub const PCH_GMBUS4: usize = 0x000C_5110;
+pub const PCH_GMBUS5: usize = 0x000C_5120;
+
+pub const GMBUS_RATE_100KHZ: u32 = 0 << 8;
+pub const GMBUS_RATE_50KHZ: u32 = 1 << 8;
+pub const GMBUS_RATE_400KHZ: u32 = 2 << 8;
+pub const GMBUS_SW_RDY: u32 = 1 << 30;
+pub const GMBUS_HW_RDY: u32 = 1 << 11;
+pub const GMBUS_NAK: u32 = 1 << 10;
+
+/// Intel DisplayPort AUX Channel register offsets & control flags.
+pub const DDI_AUX_CTL_A: usize = 0x0006_4010;
+pub const DDI_AUX_DATA_A_0: usize = 0x0006_4014;
+pub const DDI_AUX_STRIDE: usize = 0x0100;
+
+pub const DDI_AUX_CTL_SEND_BUSY: u32 = 1 << 31;
+pub const DDI_AUX_CTL_DONE: u32 = 1 << 30;
+pub const DDI_AUX_CTL_INTERRUPT_ON_DONE: u32 = 1 << 29;
+pub const DDI_AUX_CTL_TIME_OUT_ERROR: u32 = 1 << 28;
+pub const DDI_AUX_CTL_RECEIVE_ERROR: u32 = 1 << 25;
+pub const DDI_AUX_CTL_MESSAGE_SIZE_SHIFT: u32 = 20;
+
+/// DPCD native AUX commands, replies & link-rate codes.
+pub const DP_AUX_NATIVE_WRITE: u8 = 0x8;
+pub const DP_AUX_NATIVE_READ: u8 = 0x9;
+pub const DP_AUX_I2C_WRITE: u8 = 0x0;
+pub const DP_AUX_I2C_READ: u8 = 0x1;
+
+pub const DP_AUX_NATIVE_REPLY_ACK: u8 = 0x0;
+pub const DP_AUX_NATIVE_REPLY_NACK: u8 = 0x1;
+pub const DP_AUX_NATIVE_REPLY_DEFER: u8 = 0x2;
+
+pub const DP_LINK_BW_1_62: u8 = 0x06;
+pub const DP_LINK_BW_2_7: u8 = 0x0A;
+pub const DP_LINK_BW_5_4: u8 = 0x14;
+pub const DP_LINK_BW_8_1: u8 = 0x1E;
+
+/// Remaining Transcoder DDI modes & bits-per-color encodings.
+pub const TRANS_DDI_MODE_HDMI: u32 = 0 << 24;
+pub const TRANS_DDI_MODE_DVI: u32 = 1 << 24;
+pub const TRANS_DDI_MODE_DP_MST: u32 = 3 << 24;
+pub const TRANS_DDI_BPC_10: u32 = 1 << 20;
+pub const TRANS_DDI_BPC_6: u32 = 2 << 20;
+pub const TRANS_DDI_BPC_12: u32 = 3 << 20;
+
+/// Universal Plane pixel formats, tiling & alpha modes.
+pub const PLANE_CTL_FORMAT_YUV422: u32 = 0 << 24;
+pub const PLANE_CTL_FORMAT_NV12_YUV420: u32 = 1 << 24;
+pub const PLANE_CTL_FORMAT_XRGB2101010: u32 = 2 << 24;
+pub const PLANE_CTL_FORMAT_XRGB8888: u32 = 4 << 24;
+pub const PLANE_CTL_FORMAT_XRGB16161616F: u32 = 6 << 24;
+pub const PLANE_CTL_FORMAT_XBGR2101010: u32 = 8 << 24;
+pub const PLANE_CTL_FORMAT_XBGR8888: u32 = 12 << 24;
+
+pub const PLANE_CTL_TILED_X: u32 = 1 << 10;
+pub const PLANE_CTL_TILED_Y: u32 = 4 << 10;
+pub const PLANE_CTL_TILED_YF: u32 = 5 << 10;
+
+pub const PLANE_CTL_ALPHA_DISABLE: u32 = 0 << 4;
+pub const PLANE_CTL_ALPHA_SW_PREMULTIPLY: u32 = 2 << 4;
+pub const PLANE_CTL_ALPHA_HW_PREMULTIPLY: u32 = 3 << 4;
+
+/// Gen8+ 64-bit GGTT/PPGTT PTE bits.
+pub const GEN8_PTE_PRESENT: u64 = 1 << 0;
+pub const GEN8_PTE_RW: u64 = 1 << 1;
+pub const GEN8_PTE_PAT_WB: u64 = 0;
+pub const GEN8_PTE_PAT_WC: u64 = 1 << 3;
+pub const GEN8_PTE_PAT_WT: u64 = 2 << 3;
+pub const GEN8_PTE_PAT_UC: u64 = 3 << 3;
+pub const GEN8_PTE_ADDR_4K_MASK: u64 = 0x0000_7FFF_FFFF_F000;
+
+/// Encodes a Gen8+ 64-bit GGTT page-table entry for a 4 KiB-masked physical address.
+#[inline]
+pub const fn encode_gen8_ggtt_pte(
+    phys_addr: u64,
+    writable: bool,
+    write_combining: bool,
+) -> u64 {
+    let addr = phys_addr & GEN8_PTE_ADDR_4K_MASK;
+    let rw = if writable { GEN8_PTE_RW } else { 0 };
+    let pat = if write_combining {
+        GEN8_PTE_PAT_WC
+    } else {
+        GEN8_PTE_PAT_WB
+    };
+    addr | GEN8_PTE_PRESENT | rw | pat
+}
+
+/// Encodes an Intel transcoder timing register (`TRANS_HTOTAL`/`TRANS_VTOTAL`).
+#[inline]
+pub const fn encode_intel_trans_timing(active: u16, total: u16) -> Option<u32> {
+    if active == 0 || total < active {
+        return None;
+    }
+    Some((((total as u32) - 1) << 16) | ((active as u32) - 1))
+}

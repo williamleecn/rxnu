@@ -138,12 +138,14 @@ impl<V> ShardedPidMap<V> {
 
 pub(crate) struct ShardedPidMapGuard<'a, V> {
     map: &'a ShardedPidMap<V>,
+    #[allow(dead_code)]
     read_guard: Option<IrqRwReadGuard<'a, BTreeMap<u32, V>>>,
     write_guard: Option<IrqRwWriteGuard<'a, BTreeMap<u32, V>>>,
     initial_len: usize,
 }
 
 impl<'a, V> ShardedPidMapGuard<'a, V> {
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn get(&mut self, pid: &u32) -> Option<&V> {
         if self.map.active_entries.load(Ordering::Acquire) == 0 {
@@ -154,6 +156,7 @@ impl<'a, V> ShardedPidMapGuard<'a, V> {
         self.read_guard.as_ref()?.get(pid)
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn insert(&mut self, pid: u32, val: V) -> Option<V> {
         self.map.insert(pid, val)

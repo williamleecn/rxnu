@@ -13,6 +13,9 @@ extern crate alloc;
 mod relocate;
 pub use self::relocate::load_rkext_elf;
 
+pub mod macho_fat_fixups;
+pub use self::macho_fat_fixups::*;
+
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 

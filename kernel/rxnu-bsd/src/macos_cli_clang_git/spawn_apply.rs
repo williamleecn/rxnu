@@ -173,7 +173,7 @@ pub fn apply_darwin24_posix_spawn_to_child(
     for act in &desc.file_actions {
         match act {
             ParsedSpawnFileAction::Open { fd, oflag, mode, path } => {
-                let cur_cwd = child.cwd.lock().clone();
+                let cur_cwd = child.cwd.read().clone();
                 let mut abs = resolve_cwd_path(&cur_cwd, path)?;
                 if abs == "/dev/tty" {
                     if let Some(ctty) = child.ctty_dev.lock().clone() {
@@ -245,7 +245,7 @@ pub fn apply_darwin24_posix_spawn_to_child(
                 inherited_keep.insert(*new_fd);
             }
             ParsedSpawnFileAction::Chdir { path } => {
-                let cur_cwd = child.cwd.lock().clone();
+                let cur_cwd = child.cwd.read().clone();
                 let abs = resolve_cwd_path(&cur_cwd, path)?;
                 let resolved = child.vfs.resolve_path_with_symlinks(&abs, true)?;
                 match child.vfs.lookup_ex(&resolved, false)? {

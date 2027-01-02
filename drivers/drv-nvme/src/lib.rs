@@ -11,6 +11,9 @@ extern crate alloc;
 pub mod queues;
 pub use queues::*;
 
+pub mod spec_consts;
+pub use self::spec_consts::*;
+
 use crate::queues::{
     NvmeAdminState, NvmeIoQueue, ADMIN_OPC_CREATE_IO_CQ, ADMIN_OPC_CREATE_IO_SQ,
     ADMIN_OPC_IDENTIFY, ADMIN_OPC_SET_FEATURES, NVME_IOQ0_IOVA_BASE, NVME_IOQ_IOVA_STRIDE,

@@ -112,7 +112,7 @@ fn resolve_existing_directory(proc: &BsdProcess, raw_path: &str) -> BsdResult<St
     let norm = if raw_path.starts_with('/') {
         normalize_vfs_path(raw_path)?
     } else {
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         resolve_cwd_path(&cwd, raw_path)?
     };
     match proc.vfs.lookup_ex(&norm, true)? {

@@ -50,7 +50,7 @@ pub(crate) fn deliver_sync_self_signal_on_ok0(
             if sig == crate::signal::SIGABRT {
                 rxnu_hal::kprintln!(
                     "[rxnu-bsd] SIGABRT self-terminate pid={} ('{}') tid=0x{:x} rip=0x{:x}",
-                    proc.pid, proc.comm.lock().as_str(), cur_tid, frame.to_saved_ring3_context(0, 0, 0).rip
+                    proc.pid, proc.comm.read().as_str(), cur_tid, frame.to_saved_ring3_context(0, 0, 0).rip
                 );
             }
             Some(SyscallAction::ExitRing3Session(-(sig as i64)))

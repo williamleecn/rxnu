@@ -25,7 +25,7 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
     let parsed = (|| -> crate::errno::BsdResult<_> {
         let mut vm = proc.task.vm.lock();
         let raw_ep = vm.read_user_cstring(path_uptr, 1024).map_err(Errno::from_kern_return)?;
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let ep = crate::vfs::resolve_cwd_path(&cwd, &raw_ep)?;
         let mut budget = crate::macos_cli_clang_git_consts::DARWIN_ARG_MAX_BYTES;
         let mut args_vec = crate::macos_cli_clang_git::read_darwin_exec_string_array(
@@ -133,7 +133,8 @@ pub(super) fn handle_preempt_posix_spawn(frame: &SyscallFrame) -> SyscallAction 
         if let Some(ref d24_desc) = spawn_desc {
             *child_proc.fds.lock() = proc.fds.lock().clone_all_for_posix_spawn();
             child_proc.fds.lock().set_owner_pid(child_proc.pid);
-            *child_proc.cwd.lock() = proc.cwd.lock().clone();
+            let parent_cwd = proc.cwd.read().clone();
+            *child_proc.cwd.lock() = parent_cwd;
             crate::macos_cli_clang_git::apply_darwin24_posix_spawn_to_child(
                 &proc, &child_proc, d24_desc, proc.current_umask(),
             )?;

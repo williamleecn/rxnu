@@ -16,7 +16,7 @@ use crate::proc::{BsdProcess, DEFAULT_PIE_SLIDE};
 
 fn resolve_proc_name_for_corpse(proc: &BsdProcess, target_pid: u32) -> String {
     if target_pid == proc.pid {
-        let own = proc.comm.lock().clone();
+        let own = proc.comm.read().clone();
         if !own.is_empty() {
             return own;
         }
@@ -34,7 +34,7 @@ fn resolve_proc_name_for_corpse(proc: &BsdProcess, target_pid: u32) -> String {
             }
         }
     }
-    let fallback = proc.comm.lock().clone();
+    let fallback = proc.comm.read().clone();
     if fallback.is_empty() {
         String::from("corpse_task")
     } else {

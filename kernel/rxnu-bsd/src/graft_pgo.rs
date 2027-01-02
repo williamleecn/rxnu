@@ -38,7 +38,7 @@ fn resolve_at_path(proc: &BsdProcess, dirfd: i32, raw_path: &str) -> BsdResult<S
         return resolve_cwd_path("/", raw_path);
     }
     if dirfd == AT_FDCWD_DARWIN {
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         return resolve_cwd_path(&cwd, raw_path);
     }
     let base = proc.fds.lock().get_fd_path(dirfd)?;
@@ -499,7 +499,7 @@ fn resolve_fsctl_target_path(
             .lock()
             .read_user_cstring(frame.arg0_rdi, GRAFT_PATH_MAX_LEN)
             .map_err(Errno::from_kern_return)?;
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let norm = resolve_cwd_path(&cwd, &raw_path)?;
         let follow = (frame.arg3_r10 as u32 & 0x0000_0001) == 0;
         proc.vfs.resolve_path_with_symlinks(&norm, follow)

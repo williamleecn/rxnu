@@ -262,7 +262,7 @@ impl BsdProcess {
             }
         }
 
-        let _ = self.code_sig.lock().verify_all_source_pages(&raw_exe_source)?;
+        let _ = self.code_sig.read().verify_all_source_pages(&raw_exe_source)?;
         self.task.set_single_user_null_bootstrap(false);
         let raw_exe_arc = self.vfs.read_file_bytes(&resolved_exec)?;
         let exe_bytes = unwrap_fat_macho_bytes(&raw_exe_arc)?;

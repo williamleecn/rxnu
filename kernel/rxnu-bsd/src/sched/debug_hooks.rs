@@ -306,7 +306,7 @@ pub(crate) fn log_fatal_user_crash(
             }
         }
     }
-    let comm = proc.comm.lock().clone();
+    let comm = proc.comm.read().clone();
     rxnu_hal::kprintln!(
         "[RXNU-CRASH] pid={} tid=0x{:x} comm='{}' sig={} vec={} err=0x{:x} addr=0x{:x} rip=0x{:x} rsp=0x{:x} rbp=0x{:x} frames=[{}]",
         proc.pid, cur_tid, comm, signo, vector, error_code, fault_addr, ctx.rip, ctx.rsp, ctx.rbp, frames

@@ -196,3 +196,78 @@ impl CfilFlowVerdictWire {
         })
     }
 }
+
+// ============================================================================
+// Phase 159 (Wave 26 Track 6) — Darwin 25 (`xnu-12377.121.6`)
+// `bsd/net/content_filter.h` Complete Constants & Message Validators
+// ============================================================================
+
+/// Darwin 25 `CONTENT_FILTER_CONTROL_NAME` (`"com.apple.content-filter"`).
+pub const CONTENT_FILTER_CONTROL_NAME: &str = CFIL_CONTROL_NAME;
+
+/// Sentinel invalid content filter socket ID (`UINT64_MAX`).
+pub const CFIL_SOCK_ID_NONE: u64 = u64::MAX;
+
+/// `SYSPROTO_CONTROL` socket options for `com.apple.content-filter`.
+pub const CFIL_OPT_NECP_CONTROL_UNIT: u32 = 1;
+pub const CFIL_OPT_GET_SOCKET_INFO: u32 = 2;
+pub const CFIL_OPT_PRESERVE_CONNECTIONS: u32 = 3;
+
+/// Maximum simultaneously active content filters (`CFIL_MAX_FILTER_COUNT`).
+pub const CFIL_MAX_FILTER_COUNT: usize = 8;
+
+/// Content filter crypto support constants (`bsd/net/content_filter.h`).
+pub const CFIL_CRYPTO: u32 = 1;
+pub const CFIL_CRYPTO_SIGNATURE_SIZE: usize = 32;
+pub const CFIL_CRYPTO_DATA_EVENT: u32 = 1;
+pub const CFIL_RESPONSIBLE_PID_SUPPORT: u32 = 1;
+
+/// Content filter message direction types (`bsd/net/content_filter.h`).
+pub const CFM_TYPE_EVENT: u32 = 1;
+pub const CFM_TYPE_ACTION: u32 = 2;
+
+/// Content filter message header version (`bsd/net/content_filter.h`).
+pub const CFM_VERSION_CURRENT: u32 = 1;
+
+/// Maximum offset sentinel (`UINT64_MAX`).
+pub const CFM_MAX_OFFSET: u64 = u64::MAX;
+
+/// Event operations sent from kernel to user space (`CFM_TYPE_EVENT`).
+pub const CFM_OP_SOCKET_ATTACHED: u32 = 1;
+pub const CFM_OP_SOCKET_CLOSED: u32 = 2;
+pub const CFM_OP_DATA_OUT: u32 = 3;
+pub const CFM_OP_DATA_IN: u32 = 4;
+pub const CFM_OP_DISCONNECT_OUT: u32 = 5;
+pub const CFM_OP_DISCONNECT_IN: u32 = 6;
+pub const CFM_OP_STATS: u32 = 7;
+
+/// Action operations sent from filter to kernel (`CFM_TYPE_ACTION`).
+pub const CFM_OP_DATA_UPDATE: u32 = 16;
+pub const CFM_OP_DROP: u32 = 17;
+pub const CFM_OP_BLESS_CLIENT: u32 = 18;
+pub const CFM_OP_SET_CRYPTO_KEY: u32 = 19;
+pub const CFM_OP_QUALIFY_FLOW: u32 = 20;
+
+/// Connection direction and metadata constants (`bsd/net/content_filter.h`).
+pub const CFS_CONNECTION_DIR_IN: u32 = 0;
+pub const CFS_CONNECTION_DIR_OUT: u32 = 1;
+pub const CFS_REAL_AUDIT_TOKEN: u32 = 1;
+pub const CFS_MAX_DOMAIN_NAME_LENGTH: usize = 256;
+
+/// Data event flags and metadata markers (`bsd/net/content_filter.h`).
+pub const CFD_DATA_FLAG_IP_HEADER: u32 = 0x0000_0001;
+pub const CFIL_DATA_HAS_DELEGATED_PID: u32 = 1;
+pub const CFI_MAX_TIME_LOG_ENTRY: usize = 6;
+pub const CFC_CLOSED_EVENT_LADDR: u32 = 1;
+
+/// Returns `true` if `op` is a valid Darwin 25 `CFM_TYPE_EVENT` operation (`1..=7`).
+#[inline]
+pub const fn is_valid_cfm_event_op(op: u32) -> bool {
+    op >= CFM_OP_SOCKET_ATTACHED && op <= CFM_OP_STATS
+}
+
+/// Returns `true` if `op` is a valid Darwin 25 `CFM_TYPE_ACTION` operation (`16..=20`).
+#[inline]
+pub const fn is_valid_cfm_action_op(op: u32) -> bool {
+    op >= CFM_OP_DATA_UPDATE && op <= CFM_OP_QUALIFY_FLOW
+}

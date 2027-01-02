@@ -228,7 +228,7 @@ pub fn format_rxnu_sched_dump() -> alloc::string::String {
             }
             SchedProcState::SleepingUntilNs(dl) => alloc::format!("BlockedSleepUntilNs({})", dl),
         };
-        let comm = proc.comm.lock().clone();
+        let comm = proc.comm.read().clone();
         let _ = writeln!(out, "{}\t0x{:x}\t{:?}\t0x{:x}\t{}\t{}", proc.pid, tid, role, rip, comm, st);
     }
     let ((ring, total), stderr_snap) = snapshot_diag_rings();

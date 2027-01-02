@@ -94,7 +94,7 @@ pub fn apply_posix_spawn_desc_to_child(
                 oflag,
                 ..
             } => {
-                let cwd = child.cwd.lock().clone();
+                let cwd = child.cwd.read().clone();
                 let abs = resolve_cwd_path(&cwd, path)?;
                 let opened = child.fds.lock().open(&abs, *oflag)?;
                 if opened != *target_fd {
@@ -139,7 +139,7 @@ pub fn apply_posix_spawn_desc_to_child(
                 inherited_keep.insert(*fd);
             }
             PosixSpawnFileAction::Chdir { path } => {
-                let cur = child.cwd.lock().clone();
+                let cur = child.cwd.read().clone();
                 let abs = resolve_cwd_path(&cur, path)?;
                 let st = child.vfs.stat_path_ex(&abs, true)?;
                 if (st.mode & 0o170000) != 0o040000 {

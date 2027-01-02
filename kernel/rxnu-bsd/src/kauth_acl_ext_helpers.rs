@@ -45,7 +45,7 @@ fn read_resolved_user_path(proc: &BsdProcess, path_va: u64) -> BsdResult<String>
     if path_va == 0 { return Err(Errno::Efault); }
     let raw = proc.task.vm.lock().read_user_cstring(path_va, KAUTH_PATH_MAX_LEN).map_err(Errno::from_kern_return)?;
     if raw.is_empty() { return Err(Errno::Enoent); }
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     resolve_cwd_path(&cwd, &raw)
 }
 
@@ -255,7 +255,7 @@ impl KauthAclExtSubsystem {
         };
 
         let raw_buf = vm_read_bytes(proc, entries_va, size)?;
-        let base_cwd = proc.cwd.lock().clone();
+        let base_cwd = proc.cwd.read().clone();
         let results = self.evaluate_accessx_batch_with_flags(
             &base_cwd,
             &raw_buf,

@@ -240,7 +240,7 @@ impl MacLabelSubsystem {
             .lock()
             .read_user_cstring(path_uptr, MAC_MAX_PATH_LEN)
             .map_err(Errno::from_kern_return)?;
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let norm = resolve_cwd_path(&cwd, &raw_path)?;
         let resolved = proc.vfs.resolve_path_with_symlinks(&norm, follow_leaf)?;
         let _ = proc.vfs.stat_path_ex(&resolved, follow_leaf)?;

@@ -263,7 +263,7 @@ impl BsmAuditKauthSubsystem {
                 if data_va == 0 || len < 2 {
                     return Err(Errno::Einval);
                 }
-                let s = if cmd == A_GETCWD { proc.cwd.lock().clone() } else { String::from("/") };
+                let s = if cmd == A_GETCWD { proc.cwd.read().clone() } else { String::from("/") };
                 let mut b = s.into_bytes();
                 b.push(0);
                 if b.len() > len {

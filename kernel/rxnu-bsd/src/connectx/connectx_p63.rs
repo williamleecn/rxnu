@@ -58,7 +58,7 @@ impl ConnectxSubsystem {
                         .unwrap_or(path_slice.len());
                     if let Ok(sun_p) = core::str::from_utf8(&path_slice[..end]) {
                         if !sun_p.is_empty() {
-                            let cwd = proc.cwd.lock().clone();
+                            let cwd = proc.cwd.read().clone();
                             if let Ok(abs_p) = resolve_cwd_path(&cwd, sun_p) {
                                 let _ = proc.vfs.insert_file_with_mode(
                                     &abs_p,

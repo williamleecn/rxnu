@@ -133,7 +133,7 @@ pub(crate) fn check_proc_op(
     };
     let allowed = proc
         .sandbox
-        .lock()
+        .read()
         .evaluate_canonicalized(op, target_ref, is_loopback_ip);
     if allowed {
         Ok(())
@@ -146,7 +146,7 @@ pub(crate) fn check_proc_op(
 pub fn apply_sandbox_state_to_process(proc: &BsdProcess, mut state: SandboxProcessState) {
     let g = global_sandbox();
     if state.container_path.is_none() {
-        let local_cp = { proc.sandbox.lock().container_path.clone() };
+        let local_cp = { proc.sandbox.read().container_path.clone() };
         state.container_path = local_cp.or_else(|| {
             g.pid_table
                 .get_cloned(proc.pid)
@@ -169,7 +169,7 @@ pub fn check_and_inherit_on_fork(parent: &BsdProcess) -> BsdResult<Option<Sandbo
         return Ok(None);
     }
     check_proc_op(parent, SandboxOpKind::ProcessFork, None, false)?;
-    let mut cloned = parent.sandbox.lock().clone();
+    let mut cloned = parent.sandbox.read().clone();
     cloned.pending_initial_exec = false;
     Ok(Some(cloned))
 }
@@ -183,10 +183,10 @@ pub fn check_posix_spawn_allowed(parent: &BsdProcess, exec_path: &str) -> BsdRes
 }
 
 pub fn inherit_sandbox_to_child(parent: &BsdProcess, child: &BsdProcess) {
-    let sid = parent.code_sig.lock().identity.clone();
+    let sid = parent.code_sig.read().identity.clone();
     register_sandbox_pid_signing_id(child.pid, &sid);
     if parent.is_sandboxed() {
-        let mut cloned = parent.sandbox.lock().clone();
+        let mut cloned = parent.sandbox.read().clone();
         cloned.pending_initial_exec = false;
         *child.sandbox.lock() = cloned.clone();
         child.set_sandboxed(true);

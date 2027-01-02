@@ -34,7 +34,7 @@ fn read_resolved_user_path(proc: &BsdProcess, path_va: u64) -> BsdResult<String>
     if raw.is_empty() {
         return Err(Errno::Enoent);
     }
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     resolve_cwd_path(&cwd, &raw)
 }
 

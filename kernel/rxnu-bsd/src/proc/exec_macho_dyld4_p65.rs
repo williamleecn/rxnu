@@ -81,7 +81,7 @@ impl BsdProcess {
 
         let verified_exe_src = crate::codesign::MachOCodeSignature::wrap_verified_source(
             Arc::clone(exe_source),
-            &self.code_sig.lock(),
+            &self.code_sig.read(),
         );
         let verified_dyld_src = if let Some(ref dyld_cs) =
             crate::codesign::MachOCodeSignature::extract_from_source(dyld_source, true)

@@ -29,7 +29,7 @@ impl PthreadCwdCancelSubsystem {
         if raw_path.is_empty() {
             return Err(Errno::Enoent);
         }
-        let proc_cwd = proc.cwd.lock().clone();
+        let proc_cwd = proc.cwd.read().clone();
         let base_cwd = self.effective_cwd(proc.pid, tid, &proc_cwd);
         let cwd_norm = resolve_cwd_path(&base_cwd, &raw_path)?;
         let clamped_norm = self.clamp_to_chroot(proc.pid, &cwd_norm);

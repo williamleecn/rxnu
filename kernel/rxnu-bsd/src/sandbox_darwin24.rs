@@ -47,7 +47,7 @@ pub fn apply_darwin24_compiled_bytecode(
         }
     }
     let (prev_exts, prev_next_h, prev_cp) = {
-        let sb = proc.sandbox.lock();
+        let sb = proc.sandbox.read();
         (
             sb.extensions.clone(),
             sb.next_ext_handle.max(1),
@@ -199,7 +199,7 @@ pub fn evaluate_darwin24_sandbox_selector(
                     target,
                 });
                 let snap = sb.clone();
-                global_sandbox().pid_table.lock().insert(proc.pid, snap);
+                global_sandbox().pid_table.insert(proc.pid, snap);
                 h
             };
             global_sandbox()
@@ -235,7 +235,7 @@ pub fn evaluate_darwin24_sandbox_selector(
                 sb.extensions.retain(|e| e.handle != handle);
                 if sb.active || sb.container_path.is_some() || !sb.extensions.is_empty() {
                     let snap = sb.clone();
-                    global_sandbox().pid_table.lock().insert(proc.pid, snap);
+                    global_sandbox().pid_table.insert(proc.pid, snap);
                 }
             }
             if call == SANDBOX_DARWIN24_EXTENSION_RELEASE_LAST {
@@ -314,12 +314,12 @@ pub fn try_evaluate_darwin24_sandbox_check(
     };
     let sb_opt = if eff_pid == proc.pid {
         if proc.is_sandboxed() {
-            Some(proc.sandbox.lock().clone())
+            Some(proc.sandbox.read().clone())
         } else {
             None
         }
     } else {
-        global_sandbox().pid_table.lock().get(&eff_pid).cloned()
+        global_sandbox().pid_table.get_cloned(eff_pid)
     };
     let out_val: u64 = match sb_opt {
         None => 0,

@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard};
 
 pub mod consts;
+pub mod consts_if_pktap;
 pub mod consts_route;
 pub mod icmp_route;
 pub mod ipv6_pfsystem;
@@ -29,6 +30,7 @@ pub mod pf_consts;
 pub mod wire_proto;
 
 pub use consts::*;
+pub use self::consts_if_pktap::*;
 pub use consts_route::*;
 pub use icmp_route::{encode_sockaddr_dl, NetIfSnapshot};
 pub use ipv6_pfsystem::*;

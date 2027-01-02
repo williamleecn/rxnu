@@ -7,6 +7,10 @@
 mod necp_consts_ext;
 pub use self::necp_consts_ext::*;
 
+#[path = "necp_netagent_darwin25.rs"]
+mod necp_netagent_darwin25;
+pub use self::necp_netagent_darwin25::*;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 

@@ -163,14 +163,14 @@ pub fn handle_kern_kdebug_sysctl(
                 .proc_signals
                 .lock()
                 .iter()
-                .map(|(&pid, m)| (pid, m.comm.lock().clone()))
+                .map(|(&pid, m)| (pid, m.comm.read().clone()))
                 .collect();
             let mut blob = Vec::with_capacity(procs.len().max(1) * KD_THREADMAP_SIZE);
             if procs.is_empty() {
                 let mut ent = [0u8; KD_THREADMAP_SIZE];
                 ent[0..8].copy_from_slice(&proc.main_tid().to_le_bytes());
                 ent[8..12].copy_from_slice(&(proc.pid as i32).to_le_bytes());
-                let c = proc.comm.lock();
+                let c = proc.comm.read();
                 let clen = c.len().min(19);
                 ent[12..12 + clen].copy_from_slice(&c.as_bytes()[..clen]);
                 blob.extend_from_slice(&ent);

@@ -350,7 +350,7 @@ impl ConnectxSubsystem {
         if sun_p.is_empty() {
             return Err(Errno::Einval);
         }
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let abs_p = resolve_cwd_path(&cwd, sun_p)?;
         let canon_p = Self::canonicalize_unix_socket_path(proc, &abs_p);
         let found = proc

@@ -55,7 +55,7 @@ impl MountPrivexecSubsystem {
         if raw_path.is_empty() {
             return Err(Errno::Enoent);
         }
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let cwd_norm = resolve_cwd_path(&cwd, &raw_path)?;
         proc.vfs.resolve_path_with_symlinks(&cwd_norm, true)
     }

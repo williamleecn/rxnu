@@ -10,6 +10,9 @@ extern crate alloc;
 mod gpt_p63;
 pub use self::gpt_p63::*;
 
+pub mod block_proto_consts;
+pub use self::block_proto_consts::*;
+
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;

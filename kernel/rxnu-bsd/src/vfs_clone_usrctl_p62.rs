@@ -25,7 +25,7 @@ fn resolve_at_path(proc: &BsdProcess, dirfd: i32, raw_path: &str) -> BsdResult<S
         return resolve_cwd_path("/", raw_path);
     }
     if dirfd == AT_FDCWD_DARWIN {
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         return resolve_cwd_path(&cwd, raw_path);
     }
     let base = proc.fds.lock().get_fd_path(dirfd)?;

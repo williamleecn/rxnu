@@ -260,7 +260,7 @@ impl MacExecV23Subsystem {
         if raw_fname.is_empty() {
             return Err(Errno::Enoent);
         }
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let cwd_norm = resolve_cwd_path(&cwd, &raw_fname)?;
         let resolved = proc.vfs.resolve_path_with_symlinks(&cwd_norm, true)?;
         let st = proc.vfs.stat_path_ex(&resolved, true)?;
