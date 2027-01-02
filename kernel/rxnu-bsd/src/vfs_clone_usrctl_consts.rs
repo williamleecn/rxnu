@@ -47,6 +47,39 @@ pub const CLONE_RESOLVE_BENEATH: u32 = 0x0010;
 pub const CLONE_VALID_FLAGS_MASK: u32 =
     CLONE_NOFOLLOW | CLONE_NOOWNERCOPY | CLONE_ACL | CLONE_NOFOLLOW_ANY | CLONE_RESOLVE_BENEATH;
 
+// Darwin 25 `bsd/sys/snapshot.h` (`xnu-12377.121.6`) `#518 fs_snapshot` flags & opcodes
+pub const SYS_FS_SNAPSHOT_NUM: u32 = 518;
+
+pub const SNAPSHOT_MNT_RESERVED1: u32 = 0x0000_0001;
+pub const SNAPSHOT_MNT_NOEXEC: u32 = 0x0000_0004;
+pub const SNAPSHOT_MNT_NOSUID: u32 = 0x0000_0008;
+pub const SNAPSHOT_MNT_NODEV: u32 = 0x0000_0010;
+pub const SNAPSHOT_MNT_DONTBROWSE: u32 = 0x0010_0000;
+pub const SNAPSHOT_MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+pub const SNAPSHOT_MNT_NOFOLLOW: u32 = 0x0800_0000;
+pub const SNAPSHOT_MNT_VALIDMASK: u32 = 0x0830_001D;
+
+pub const SNAPSHOT_OP_CREATE: u32 = 0x01;
+pub const SNAPSHOT_OP_DELETE: u32 = 0x02;
+pub const SNAPSHOT_OP_RENAME: u32 = 0x03;
+pub const SNAPSHOT_OP_MOUNT: u32 = 0x04;
+pub const SNAPSHOT_OP_REVERT: u32 = 0x05;
+pub const SNAPSHOT_OP_ROOT: u32 = 0x06;
+
+/// Maps a Darwin 25 `bsd/sys/snapshot.h` `SNAPSHOT_OP_*` opcode to its canonical name.
+#[inline]
+pub const fn snapshot_op_name(op: u32) -> &'static str {
+    match op {
+        SNAPSHOT_OP_CREATE => "SNAPSHOT_OP_CREATE",
+        SNAPSHOT_OP_DELETE => "SNAPSHOT_OP_DELETE",
+        SNAPSHOT_OP_RENAME => "SNAPSHOT_OP_RENAME",
+        SNAPSHOT_OP_MOUNT => "SNAPSHOT_OP_MOUNT",
+        SNAPSHOT_OP_REVERT => "SNAPSHOT_OP_REVERT",
+        SNAPSHOT_OP_ROOT => "SNAPSHOT_OP_ROOT",
+        _ => "SNAPSHOT_OP_UNKNOWN",
+    }
+}
+
 /// Maximum user C-string pathname length accepted by `clonefileat` and `fclonefileat` (`1024`).
 pub const CLONE_PATH_MAX_LEN: usize = 1024;
 

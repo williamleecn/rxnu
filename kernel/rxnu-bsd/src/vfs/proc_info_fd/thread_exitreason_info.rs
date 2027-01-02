@@ -94,7 +94,7 @@ impl RamFs {
     pub(crate) fn resolve_caller_tid_for_proc(proc: &BsdProcess) -> u64 {
         let gs = current_syscall_user_gs_base();
         if gs != 0 {
-            if let Some(t) = proc.threads.lock().iter().find(|t| t.active && t.user_gs_base == gs) {
+            if let Some(t) = proc.threads.read().iter().find(|t| t.active && t.user_gs_base == gs) {
                 return t.tid;
             }
         }
@@ -145,7 +145,7 @@ impl RamFs {
     pub(crate) fn sync_proc_threads_from_bsd(&self, proc: &BsdProcess) {
         let Ok(meta) = self.clone_live_meta(proc.pid) else { return };
         let (active_tids, inactive_tids): (Vec<u64>, Vec<u64>) = {
-            let tg = proc.threads.lock();
+            let tg = proc.threads.read();
             (
                 tg.iter().filter(|t| t.active).map(|t| t.tid).collect(),
                 tg.iter().filter(|t| !t.active).map(|t| t.tid).collect(),
@@ -267,7 +267,7 @@ impl RamFs {
         if rec.has_explicit_name {
             b[48..112].copy_from_slice(&rec.name);
         } else {
-            let comm = meta.comm.lock().clone();
+            let comm = meta.comm.read().clone();
             let short = comm.rsplit('/').next().unwrap_or(comm.as_str());
             let fb = (if short.is_empty() { "rxnu" } else { short }).as_bytes();
             let take = fb.len().min(PROC_SELFSET_THREADNAME_SIZE);

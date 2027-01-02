@@ -261,14 +261,14 @@ fn test_wave11_t6_fsctl_apfs_vol_and_proc_meta_sig_fastpaths() {
         "query_proc_info callnum=9 should add 0 proc_signals locks over direct rlimit_ledger call"
     );
 
-    // signal_pid without kqueue watchers: proc_signals.read() + mach_exc read (2 rw_reads), 0 proc_kqueues locks.
+    // signal_pid without kqueue watchers: proc_signals.read() + meta.comm.read() + mach_exc read (3 rw_reads), 0 proc_kqueues locks.
     let before = snapshot_lock_stats();
     vfs.signal_pid(proc.pid, rxnu_bsd::signal::SIGUSR1).unwrap();
     let after = snapshot_lock_stats();
     assert_eq!(
         total_rw_reads(&after).saturating_sub(total_rw_reads(&before)),
-        2,
-        "signal_pid without watchers should take only proc_signals.read() + mach_exc read (0 proc_kqueues)"
+        3,
+        "signal_pid without watchers should take only proc_signals.read() + meta.comm.read() + mach_exc read (0 proc_kqueues)"
     );
     assert_eq!(
         total_rw_writes(&after).saturating_sub(total_rw_writes(&before)),

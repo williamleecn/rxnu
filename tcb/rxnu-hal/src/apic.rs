@@ -45,6 +45,64 @@ const LAPIC_REG_TIMER_DIV_CFG: usize = 0x3E0;
 const LVT_TIMER_MASKED: u32 = 1 << 16;
 const LVT_TIMER_PERIODIC: u32 = 1 << 17;
 
+// ---- Darwin 25 `osfmk/i386/lapic.h` xAPIC MMIO Register Offsets ----
+pub const LAPIC_DEFAULT_PHYS_BASE: u64 = 0xFEE0_0000;
+pub const LAPIC_ID_REG: u32 = 0x020;
+pub const LAPIC_VERSION_REG: u32 = 0x030;
+pub const LAPIC_TPR_REG: u32 = 0x080;
+pub const LAPIC_APR_REG: u32 = 0x090;
+pub const LAPIC_PPR_REG: u32 = 0x0A0;
+pub const LAPIC_EOI_REG: u32 = 0x0B0;
+pub const LAPIC_LDR_REG: u32 = 0x0D0;
+pub const LAPIC_DFR_REG: u32 = 0x0E0;
+pub const LAPIC_SVR_REG: u32 = 0x0F0;
+pub const LAPIC_ESR_REG: u32 = 0x280;
+pub const LAPIC_ICR_LOW_REG: u32 = 0x300;
+pub const LAPIC_ICR_HIGH_REG: u32 = 0x310;
+pub const LAPIC_LVT_TIMER_REG: u32 = 0x320;
+pub const LAPIC_LVT_THERMAL_REG: u32 = 0x330;
+pub const LAPIC_LVT_PERFCNT_REG: u32 = 0x340;
+pub const LAPIC_LVT_LINT0_REG: u32 = 0x350;
+pub const LAPIC_LVT_LINT1_REG: u32 = 0x360;
+pub const LAPIC_LVT_ERROR_REG: u32 = 0x370;
+pub const LAPIC_TIMER_ICR_REG: u32 = 0x380;
+pub const LAPIC_TIMER_CCR_REG: u32 = 0x390;
+pub const LAPIC_TIMER_DCR_REG: u32 = 0x3E0;
+
+// ---- Darwin 25 `osfmk/i386/lapic.h` x2APIC Architectural MSRs ----
+pub const MSR_IA32_X2APIC_BASE: u32 = 0x800;
+pub const MSR_IA32_X2APIC_ID: u32 = 0x802;
+pub const MSR_IA32_X2APIC_EOI: u32 = 0x80B;
+pub const MSR_IA32_X2APIC_SVR: u32 = 0x80F;
+pub const MSR_IA32_X2APIC_ICR: u32 = 0x830;
+pub const MSR_IA32_X2APIC_LVT_TIMER: u32 = 0x832;
+
+// ---- Darwin 25 `osfmk/i386/lapic.h` SVR, LVT & ICR Flags ----
+pub const LAPIC_SVR_ENABLE: u32 = 0x100;
+pub const LAPIC_LVT_MASKED: u32 = 1 << 16;
+pub const LAPIC_LVT_TIMER_ONE_SHOT: u32 = 0 << 17;
+pub const LAPIC_LVT_TIMER_PERIODIC: u32 = 1 << 17;
+pub const LAPIC_LVT_TIMER_TSC_DEADLINE: u32 = 2 << 17;
+
+pub const LAPIC_ICR_DM_FIXED: u32 = 0 << 8;
+pub const LAPIC_ICR_DM_LOWEST: u32 = 1 << 8;
+pub const LAPIC_ICR_DM_SMI: u32 = 2 << 8;
+pub const LAPIC_ICR_DM_NMI: u32 = 4 << 8;
+pub const LAPIC_ICR_DM_INIT: u32 = 5 << 8;
+pub const LAPIC_ICR_DM_STARTUP: u32 = 6 << 8;
+pub const LAPIC_ICR_LEVEL_ASSERT: u32 = 1 << 14;
+pub const LAPIC_ICR_TRIGGER_LEVEL: u32 = 1 << 15;
+pub const LAPIC_ICR_DSH_NONE: u32 = 0 << 18;
+pub const LAPIC_ICR_DSH_SELF: u32 = 1 << 18;
+pub const LAPIC_ICR_DSH_ALL_INCL_SELF: u32 = 2 << 18;
+pub const LAPIC_ICR_DSH_ALL_EXCL_SELF: u32 = 3 << 18;
+
+/// Converts an xAPIC MMIO register offset (16-byte aligned) to its x2APIC MSR index.
+#[inline]
+pub const fn lapic_mmio_to_x2apic_msr(mmio_off: u32) -> u32 {
+    MSR_IA32_X2APIC_BASE + (mmio_off >> 4)
+}
+
 /// Assembled 16-bit Real Mode -> 64-bit Long Mode SMP startup trampoline (`0x0000_8000`, SIPI Vector `0x08`).
 #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
 const AP_TRAMPOLINE_CODE: [u8; 143] = [

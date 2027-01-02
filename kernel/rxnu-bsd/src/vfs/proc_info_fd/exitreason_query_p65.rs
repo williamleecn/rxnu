@@ -83,9 +83,9 @@ impl RamFs {
                     .phase24
                     .pthread_cwd_cancel
                     .thread_cwd_override(pid, resolved_tid)
-                    .or_else(|| meta.cwd.upgrade().map(|c| c.lock().clone()).filter(|s| !s.is_empty()))
+                    .or_else(|| meta.cwd.upgrade().map(|c| c.read().clone()).filter(|s| !s.is_empty()))
                     .unwrap_or_else(|| {
-                        let ep = meta.exec_path.lock().clone();
+                        let ep = meta.exec_path.read().clone();
                         if ep.is_empty() { String::from("/") } else { ep }
                     });
                 let st = self.stat_path_ex(&vpath, true).unwrap_or(VfsStatInfo {

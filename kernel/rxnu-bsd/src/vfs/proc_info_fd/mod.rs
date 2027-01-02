@@ -117,7 +117,7 @@ impl RamFs {
                 if buffersize == 0 {
                     return Some(Ok((Vec::new(), SIZEOF_PROC_VNODEPATHINFO as i64)));
                 }
-                let cwd = meta.cwd.upgrade().map(|c| c.lock().clone()).unwrap_or_else(|| String::from("/"));
+                let cwd = meta.cwd.upgrade().map(|c| c.read().clone()).unwrap_or_else(|| String::from("/"));
                 let cwd_ino = self.stat_path_ex(&cwd, true).map(|s| s.ino).unwrap_or(2);
                 let mut out = vec![0u8; SIZEOF_PROC_VNODEPATHINFO];
                 let cdir = encode_vnode_info_path(self, &cwd, 0o040755, cwd_ino, 0, 0, 0, 0);

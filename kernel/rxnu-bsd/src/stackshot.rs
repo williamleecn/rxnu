@@ -45,11 +45,11 @@ fn collect_sampled_tasks(
     let mut tasks = BTreeMap::new();
 
     if target_pid == STACKSHOT_TARGET_ALL_PIDS || proc.pid == target_pid as u32 {
-        let comm = proc.comm.lock().clone();
+        let comm = proc.comm.read().clone();
         let uid = proc.euid.load(Ordering::Acquire);
         let mut threads = Vec::new();
         {
-            let th_guard = proc.threads.lock();
+            let th_guard = proc.threads.read();
             for th in th_guard.iter() {
                 if th.active {
                     let state = if th.is_main {
@@ -100,7 +100,7 @@ fn collect_sampled_tasks(
     }
 
     for (pid, ppid, uid, comm_arc) in remote_procs {
-        let comm = comm_arc.lock().clone();
+        let comm = comm_arc.read().clone();
         tasks.insert(
             pid,
             SampledTaskSnapshot {

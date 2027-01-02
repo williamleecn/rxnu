@@ -523,18 +523,18 @@ pub struct RegisteredProcMeta {
     pub dirty_state: AtomicU32,
     pub pgid: Arc<AtomicU32>,
     pub sid: Arc<AtomicU32>,
-    pub code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
+    pub code_sig: Arc<crate::proc::ProcRwField<crate::codesign::MachOCodeSignature>>,
     pub uid: Arc<AtomicU32>,
     pub gid: Arc<AtomicU32>,
-    pub comm: Arc<IrqSpinLock<String>>,
-    pub exec_path: Arc<IrqSpinLock<String>>,
-    pub argv: Arc<IrqSpinLock<Vec<String>>>,
+    pub comm: Arc<crate::proc::ProcRwField<String>>,
+    pub exec_path: Arc<crate::proc::ProcRwField<String>>,
+    pub argv: Arc<crate::proc::ProcRwField<Vec<String>>>,
     pub start_sec: i64,
     pub start_usec: i32,
     pub sigs: Weak<IrqSpinLock<SignalTable>>,
     pub task: Weak<rxnu_mach::vm::MachTaskContext>,
     pub fds: Weak<IrqSpinLock<FdTable>>,
-    pub cwd: Weak<IrqSpinLock<String>>,
+    pub cwd: Weak<crate::proc::ProcRwField<String>>,
 }
 
 impl RegisteredProcMeta {

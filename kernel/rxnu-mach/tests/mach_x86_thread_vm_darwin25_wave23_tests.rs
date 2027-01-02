@@ -1,0 +1,258 @@
+#![forbid(unsafe_code)]
+
+use rxnu_mach::vm::{
+    x86_thread_state_expected_count, I386_EXCEPTION_STATE, I386_FLOAT_STATE, I386_THREAD_STATE,
+    KERN_CODE_SELECTOR, KERN_DATA_SELECTOR, MACHINE_THREAD_STATE, MACHINE_THREAD_STATE_COUNT,
+    THREAD_STATE_FLAVORS, THREAD_STATE_NONE, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
+    VM_BEHAVIOR_CAN_REUSE, VM_BEHAVIOR_DEFAULT, VM_BEHAVIOR_DONTNEED, VM_BEHAVIOR_FREE,
+    VM_BEHAVIOR_LAST_VALID, VM_BEHAVIOR_PAGEOUT, VM_BEHAVIOR_RANDOM, VM_BEHAVIOR_REUSABLE,
+    VM_BEHAVIOR_REUSE, VM_BEHAVIOR_RSEQNTL, VM_BEHAVIOR_SEQUENTIAL, VM_BEHAVIOR_WILLNEED,
+    VM_BEHAVIOR_ZERO, VM_BEHAVIOR_ZERO_WIRED_PAGES, VM_INHERIT_COPY, VM_INHERIT_DEFAULT,
+    VM_INHERIT_DONATE_COPY, VM_INHERIT_LAST_VALID, VM_INHERIT_NONE, VM_INHERIT_SHARE, VM_PROT_ALL,
+    VM_PROT_ALLEXEC, VM_PROT_COPY, VM_PROT_DEFAULT, VM_PROT_EXECUTE, VM_PROT_EXECUTE_ONLY,
+    VM_PROT_IS_MASK, VM_PROT_NONE, VM_PROT_NO_CHANGE, VM_PROT_NO_CHANGE_LEGACY, VM_PROT_READ,
+    VM_PROT_STRIP_READ, VM_PROT_TPRO, VM_PROT_TRUSTED, VM_PROT_UEXEC, VM_PROT_WANTS_COPY,
+    VM_PROT_WRITE, VM_PURGABLE_ALL_MASKS, VM_PURGABLE_BEHAVIOR_FIFO, VM_PURGABLE_BEHAVIOR_LIFO,
+    VM_PURGABLE_BEHAVIOR_MASK, VM_PURGABLE_BEHAVIOR_SHIFT, VM_PURGABLE_DEBUG_EMPTY,
+    VM_PURGABLE_DEBUG_FAULT, VM_PURGABLE_DEBUG_MASK, VM_PURGABLE_DEBUG_SHIFT, VM_PURGABLE_DENY,
+    VM_PURGABLE_EMPTY, VM_PURGABLE_GET_STATE, VM_PURGABLE_NONVOLATILE, VM_PURGABLE_NO_AGING,
+    VM_PURGABLE_NO_AGING_MASK, VM_PURGABLE_NO_AGING_SHIFT, VM_PURGABLE_ORDERING_MASK,
+    VM_PURGABLE_ORDERING_NORMAL, VM_PURGABLE_ORDERING_OBSOLETE, VM_PURGABLE_ORDERING_SHIFT,
+    VM_PURGABLE_PURGE_ALL, VM_PURGABLE_SET_STATE, VM_PURGABLE_SET_STATE_FROM_KERNEL,
+    VM_PURGABLE_STATE_MASK, VM_PURGABLE_STATE_MAX, VM_PURGABLE_STATE_MIN, VM_PURGABLE_VOLATILE,
+    VM_SYNC_ASYNCHRONOUS, VM_SYNC_CONTIGUOUS, VM_SYNC_DEACTIVATE, VM_SYNC_INVALIDATE,
+    VM_SYNC_KILLPAGES, VM_SYNC_REUSABLEPAGES, VM_SYNC_SYNCHRONOUS, VM_VOLATILE_GROUP_0,
+    VM_VOLATILE_GROUP_1, VM_VOLATILE_GROUP_2, VM_VOLATILE_GROUP_3, VM_VOLATILE_GROUP_4,
+    VM_VOLATILE_GROUP_5, VM_VOLATILE_GROUP_6, VM_VOLATILE_GROUP_7, VM_VOLATILE_GROUP_DEFAULT,
+    VM_VOLATILE_GROUP_MASK, VM_VOLATILE_GROUP_SHIFT, VM_VOLATILE_MAKE_FIRST_IN_GROUP,
+    VM_VOLATILE_MAKE_LAST_IN_GROUP, VM_VOLATILE_ORDER_MASK, VM_VOLATILE_ORDER_SHIFT,
+    X86_AVX512_STATE, X86_AVX512_STATE32, X86_AVX512_STATE32_COUNT, X86_AVX512_STATE64,
+    X86_AVX512_STATE64_COUNT, X86_AVX512_STATE_COUNT, X86_AVX_STATE, X86_AVX_STATE32,
+    X86_AVX_STATE32_COUNT, X86_AVX_STATE64, X86_AVX_STATE64_COUNT, X86_AVX_STATE_COUNT,
+    X86_DEBUG_STATE, X86_DEBUG_STATE32, X86_DEBUG_STATE32_COUNT, X86_DEBUG_STATE64,
+    X86_DEBUG_STATE64_COUNT, X86_DEBUG_STATE_COUNT, X86_EXCEPTION_STATE, X86_EXCEPTION_STATE32,
+    X86_EXCEPTION_STATE32_COUNT, X86_EXCEPTION_STATE64, X86_EXCEPTION_STATE64_COUNT,
+    X86_EXCEPTION_STATE_COUNT, X86_FLOAT_STATE, X86_FLOAT_STATE32, X86_FLOAT_STATE32_COUNT,
+    X86_FLOAT_STATE64, X86_FLOAT_STATE64_COUNT, X86_FLOAT_STATE_COUNT, X86_INSTRUCTION_STATE,
+    X86_INSTRUCTION_STATE_COUNT, X86_LAST_BRANCH_STATE, X86_LAST_BRANCH_STATE_COUNT,
+    X86_PAGEIN_STATE, X86_PAGEIN_STATE_COUNT, X86_THREAD_FULL_STATE64,
+    X86_THREAD_FULL_STATE64_COUNT, X86_THREAD_STATE, X86_THREAD_STATE32, X86_THREAD_STATE32_COUNT,
+    X86_THREAD_STATE64, X86_THREAD_STATE64_COUNT, X86_THREAD_STATE_COUNT,
+};
+
+#[test]
+fn darwin25_x86_thread_state_flavors_and_selectors_match_header() {
+    assert_eq!(I386_THREAD_STATE, X86_THREAD_STATE32);
+    assert_eq!(I386_FLOAT_STATE, X86_FLOAT_STATE32);
+    assert_eq!(I386_EXCEPTION_STATE, X86_EXCEPTION_STATE32);
+
+    assert_eq!(X86_THREAD_STATE32, 1);
+    assert_eq!(X86_FLOAT_STATE32, 2);
+    assert_eq!(X86_EXCEPTION_STATE32, 3);
+    assert_eq!(X86_THREAD_STATE64, 4);
+    assert_eq!(X86_FLOAT_STATE64, 5);
+    assert_eq!(X86_EXCEPTION_STATE64, 6);
+    assert_eq!(X86_THREAD_STATE, 7);
+    assert_eq!(X86_FLOAT_STATE, 8);
+    assert_eq!(X86_EXCEPTION_STATE, 9);
+    assert_eq!(X86_DEBUG_STATE32, 10);
+    assert_eq!(X86_DEBUG_STATE64, 11);
+    assert_eq!(X86_DEBUG_STATE, 12);
+    assert_eq!(THREAD_STATE_NONE, 13);
+    assert_eq!(X86_AVX_STATE32, 16);
+    assert_eq!(X86_AVX_STATE64, 17);
+    assert_eq!(X86_AVX_STATE, 18);
+    assert_eq!(X86_AVX512_STATE32, 19);
+    assert_eq!(X86_AVX512_STATE64, 20);
+    assert_eq!(X86_AVX512_STATE, 21);
+    assert_eq!(X86_PAGEIN_STATE, 22);
+    assert_eq!(X86_THREAD_FULL_STATE64, 23);
+    assert_eq!(X86_INSTRUCTION_STATE, 24);
+    assert_eq!(X86_LAST_BRANCH_STATE, 25);
+    assert_eq!(THREAD_STATE_FLAVORS, 26);
+
+    assert_eq!(MACHINE_THREAD_STATE, X86_THREAD_STATE);
+    assert_eq!(MACHINE_THREAD_STATE_COUNT, X86_THREAD_STATE_COUNT);
+
+    assert_eq!(USER_CODE_SELECTOR, 0x0017);
+    assert_eq!(USER_DATA_SELECTOR, 0x001f);
+    assert_eq!(KERN_CODE_SELECTOR, 0x0008);
+    assert_eq!(KERN_DATA_SELECTOR, 0x0010);
+}
+
+#[test]
+fn darwin25_x86_thread_state_counts_and_lookup_match_lp64_abi() {
+    assert_eq!(X86_THREAD_STATE32_COUNT, 16);
+    assert_eq!(X86_FLOAT_STATE32_COUNT, 131);
+    assert_eq!(X86_AVX_STATE32_COUNT, 179);
+    assert_eq!(X86_AVX512_STATE32_COUNT, 259);
+    assert_eq!(X86_EXCEPTION_STATE32_COUNT, 3);
+    assert_eq!(X86_DEBUG_STATE32_COUNT, 8);
+
+    assert_eq!(X86_THREAD_STATE64_COUNT, 42);
+    assert_eq!(X86_THREAD_FULL_STATE64_COUNT, 50);
+    assert_eq!(X86_FLOAT_STATE64_COUNT, 131);
+    assert_eq!(X86_AVX_STATE64_COUNT, 211);
+    assert_eq!(X86_AVX512_STATE64_COUNT, 611);
+    assert_eq!(X86_EXCEPTION_STATE64_COUNT, 4);
+    assert_eq!(X86_DEBUG_STATE64_COUNT, 16);
+
+    assert_eq!(X86_PAGEIN_STATE_COUNT, 1);
+    assert_eq!(X86_INSTRUCTION_STATE_COUNT, 614);
+    assert_eq!(X86_LAST_BRANCH_STATE_COUNT, 194);
+
+    assert_eq!(X86_THREAD_STATE_COUNT, 44);
+    assert_eq!(X86_FLOAT_STATE_COUNT, 133);
+    assert_eq!(X86_EXCEPTION_STATE_COUNT, 6);
+    assert_eq!(X86_DEBUG_STATE_COUNT, 18);
+    assert_eq!(X86_AVX_STATE_COUNT, 213);
+    assert_eq!(X86_AVX512_STATE_COUNT, 613);
+
+    assert_eq!(x86_thread_state_expected_count(X86_THREAD_STATE64), Some(42));
+    assert_eq!(
+        x86_thread_state_expected_count(X86_THREAD_FULL_STATE64),
+        Some(50)
+    );
+    assert_eq!(x86_thread_state_expected_count(X86_FLOAT_STATE64), Some(131));
+    assert_eq!(
+        x86_thread_state_expected_count(X86_EXCEPTION_STATE64),
+        Some(4)
+    );
+    assert_eq!(x86_thread_state_expected_count(X86_DEBUG_STATE64), Some(16));
+    assert_eq!(x86_thread_state_expected_count(X86_AVX_STATE64), Some(211));
+    assert_eq!(
+        x86_thread_state_expected_count(X86_AVX512_STATE64),
+        Some(611)
+    );
+    assert_eq!(x86_thread_state_expected_count(X86_PAGEIN_STATE), Some(1));
+    assert_eq!(
+        x86_thread_state_expected_count(X86_INSTRUCTION_STATE),
+        Some(614)
+    );
+    assert_eq!(
+        x86_thread_state_expected_count(X86_LAST_BRANCH_STATE),
+        Some(194)
+    );
+    assert_eq!(x86_thread_state_expected_count(THREAD_STATE_NONE), Some(0));
+    assert_eq!(x86_thread_state_expected_count(0), None);
+    assert_eq!(x86_thread_state_expected_count(14), None);
+    assert_eq!(x86_thread_state_expected_count(15), None);
+    assert_eq!(x86_thread_state_expected_count(THREAD_STATE_FLAVORS), None);
+}
+
+#[test]
+fn darwin25_vm_prot_constants_match_header() {
+    assert_eq!(VM_PROT_NONE, 0x00);
+    assert_eq!(VM_PROT_READ, 0x01);
+    assert_eq!(VM_PROT_WRITE, 0x02);
+    assert_eq!(VM_PROT_EXECUTE, 0x04);
+    assert_eq!(VM_PROT_DEFAULT, 0x03);
+    assert_eq!(VM_PROT_ALL, 0x07);
+    assert_eq!(VM_PROT_NO_CHANGE_LEGACY, 0x08);
+    assert_eq!(VM_PROT_NO_CHANGE, 0x0100_0000);
+    assert_eq!(VM_PROT_COPY, 0x10);
+    assert_eq!(VM_PROT_WANTS_COPY, 0x10);
+    assert_eq!(VM_PROT_TRUSTED, 0x20);
+    assert_eq!(VM_PROT_IS_MASK, 0x40);
+    assert_eq!(VM_PROT_STRIP_READ, 0x80);
+    assert_eq!(VM_PROT_EXECUTE_ONLY, 0x84);
+    assert_eq!(VM_PROT_TPRO, 0x200);
+    assert_eq!(VM_PROT_UEXEC, 0x08);
+    assert_eq!(VM_PROT_ALLEXEC, 0x0C);
+}
+
+#[test]
+fn darwin25_vm_inherit_constants_match_header() {
+    assert_eq!(VM_INHERIT_SHARE, 0);
+    assert_eq!(VM_INHERIT_COPY, 1);
+    assert_eq!(VM_INHERIT_NONE, 2);
+    assert_eq!(VM_INHERIT_DONATE_COPY, 3);
+    assert_eq!(VM_INHERIT_DEFAULT, VM_INHERIT_COPY);
+    assert_eq!(VM_INHERIT_LAST_VALID, VM_INHERIT_NONE);
+}
+
+#[test]
+fn darwin25_vm_behavior_constants_match_header() {
+    assert_eq!(VM_BEHAVIOR_DEFAULT, 0);
+    assert_eq!(VM_BEHAVIOR_RANDOM, 1);
+    assert_eq!(VM_BEHAVIOR_SEQUENTIAL, 2);
+    assert_eq!(VM_BEHAVIOR_RSEQNTL, 3);
+    assert_eq!(VM_BEHAVIOR_WILLNEED, 4);
+    assert_eq!(VM_BEHAVIOR_DONTNEED, 5);
+    assert_eq!(VM_BEHAVIOR_FREE, 6);
+    assert_eq!(VM_BEHAVIOR_ZERO_WIRED_PAGES, 7);
+    assert_eq!(VM_BEHAVIOR_REUSABLE, 8);
+    assert_eq!(VM_BEHAVIOR_REUSE, 9);
+    assert_eq!(VM_BEHAVIOR_CAN_REUSE, 10);
+    assert_eq!(VM_BEHAVIOR_PAGEOUT, 11);
+    assert_eq!(VM_BEHAVIOR_ZERO, 12);
+    assert_eq!(VM_BEHAVIOR_LAST_VALID, VM_BEHAVIOR_ZERO);
+}
+
+#[test]
+fn darwin25_vm_purgable_constants_match_header() {
+    assert_eq!(VM_PURGABLE_SET_STATE, 0);
+    assert_eq!(VM_PURGABLE_GET_STATE, 1);
+    assert_eq!(VM_PURGABLE_PURGE_ALL, 2);
+    assert_eq!(VM_PURGABLE_SET_STATE_FROM_KERNEL, 3);
+
+    assert_eq!(VM_PURGABLE_NO_AGING_SHIFT, 16);
+    assert_eq!(VM_PURGABLE_NO_AGING_MASK, 1 << 16);
+    assert_eq!(VM_PURGABLE_NO_AGING, 1 << 16);
+
+    assert_eq!(VM_PURGABLE_DEBUG_SHIFT, 12);
+    assert_eq!(VM_PURGABLE_DEBUG_MASK, 0x3 << 12);
+    assert_eq!(VM_PURGABLE_DEBUG_EMPTY, 0x1 << 12);
+    assert_eq!(VM_PURGABLE_DEBUG_FAULT, 0x2 << 12);
+
+    assert_eq!(VM_VOLATILE_GROUP_SHIFT, 8);
+    assert_eq!(VM_VOLATILE_GROUP_MASK, 7 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_DEFAULT, VM_VOLATILE_GROUP_0);
+    assert_eq!(VM_VOLATILE_GROUP_0, 0 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_1, 1 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_2, 2 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_3, 3 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_4, 4 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_5, 5 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_6, 6 << 8);
+    assert_eq!(VM_VOLATILE_GROUP_7, 7 << 8);
+
+    assert_eq!(VM_PURGABLE_BEHAVIOR_SHIFT, 6);
+    assert_eq!(VM_PURGABLE_BEHAVIOR_MASK, 1 << 6);
+    assert_eq!(VM_PURGABLE_BEHAVIOR_FIFO, 0 << 6);
+    assert_eq!(VM_PURGABLE_BEHAVIOR_LIFO, 1 << 6);
+
+    assert_eq!(VM_PURGABLE_ORDERING_SHIFT, 5);
+    assert_eq!(VM_PURGABLE_ORDERING_MASK, 1 << 5);
+    assert_eq!(VM_PURGABLE_ORDERING_OBSOLETE, 1 << 5);
+    assert_eq!(VM_PURGABLE_ORDERING_NORMAL, 0 << 5);
+
+    assert_eq!(VM_VOLATILE_ORDER_SHIFT, 4);
+    assert_eq!(VM_VOLATILE_ORDER_MASK, 1 << 4);
+    assert_eq!(VM_VOLATILE_MAKE_FIRST_IN_GROUP, 1 << 4);
+    assert_eq!(VM_VOLATILE_MAKE_LAST_IN_GROUP, 0 << 4);
+
+    assert_eq!(VM_PURGABLE_STATE_MIN, 0);
+    assert_eq!(VM_PURGABLE_STATE_MAX, 3);
+    assert_eq!(VM_PURGABLE_STATE_MASK, 3);
+    assert_eq!(VM_PURGABLE_NONVOLATILE, 0);
+    assert_eq!(VM_PURGABLE_VOLATILE, 1);
+    assert_eq!(VM_PURGABLE_EMPTY, 2);
+    assert_eq!(VM_PURGABLE_DENY, 3);
+
+    assert_eq!(
+        VM_PURGABLE_ALL_MASKS,
+        0x0001_3773
+    );
+}
+
+#[test]
+fn darwin25_vm_sync_constants_match_header() {
+    assert_eq!(VM_SYNC_ASYNCHRONOUS, 0x01);
+    assert_eq!(VM_SYNC_SYNCHRONOUS, 0x02);
+    assert_eq!(VM_SYNC_INVALIDATE, 0x04);
+    assert_eq!(VM_SYNC_KILLPAGES, 0x08);
+    assert_eq!(VM_SYNC_DEACTIVATE, 0x10);
+    assert_eq!(VM_SYNC_CONTIGUOUS, 0x20);
+    assert_eq!(VM_SYNC_REUSABLEPAGES, 0x40);
+}

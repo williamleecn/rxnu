@@ -105,8 +105,8 @@ impl RamFs {
         if arg > MAX_CANONICAL_USER_REGION_VA { return Some(Err(Errno::Einval)); }
         let want_sz = if flavor == PROC_PIDREGIONINFO { SIZEOF_PROC_REGIONINFO } else { SIZEOF_PROC_REGIONWITHPATHINFO };
         let ep = {
-            let s = meta.exec_path.lock().clone();
-            if s.is_empty() { meta.comm.lock().clone() } else { s }
+            let s = meta.exec_path.read().clone();
+            if s.is_empty() { meta.comm.read().clone() } else { s }
         };
         let has_valid_ep = !ep.is_empty() && ep.starts_with('/');
         let exe_st = if has_valid_ep {

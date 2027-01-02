@@ -104,9 +104,9 @@ pub fn snapshot_live_proc_row(
     let ppid = meta.ppid.load(Ordering::Acquire);
     let pgid = meta.pgid.load(Ordering::Acquire);
     let sid = meta.sid.load(Ordering::Acquire);
-    let raw_comm = meta.comm.lock().clone();
-    let exec_raw = meta.exec_path.lock().clone();
-    let argv = meta.argv.lock().clone();
+    let raw_comm = meta.comm.read().clone();
+    let exec_raw = meta.exec_path.read().clone();
+    let argv = meta.argv.read().clone();
 
     let exec_path = if !exec_raw.is_empty() {
         exec_raw

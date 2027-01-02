@@ -13,6 +13,15 @@ pub const UL_COMPARE_AND_WAIT64: u32 = 5;
 pub const UL_COMPARE_AND_WAIT64_SHARED: u32 = 6;
 
 pub const UL_OPCODE_MASK: u64 = 0x0000_00FF;
+pub const UL_FLAGS_MASK: u64 = 0xFFFF_FF00;
+pub const ULF_GENERIC_MASK: u64 = 0xFFFF_0000;
+
+// Obsolete/debug `ulock` opcodes (`xnu-12377.121.6/bsd/sys/ulock.h:91-96`)
+pub const UL_OSSPINLOCK: u32 = UL_COMPARE_AND_WAIT;
+pub const UL_HANDOFFLOCK: u32 = UL_UNFAIR_LOCK;
+pub const UL_DEBUG_SIMULATE_COPYIN_FAULT: u32 = 253;
+pub const UL_DEBUG_HASH_DUMP_ALL: u32 = 254;
+pub const UL_DEBUG_HASH_DUMP_PID: u32 = 255;
 
 // `ulock` flags (`xnu/bsd/sys/ulock.h`)
 pub const ULF_WAKE_ALL: u64 = 0x0000_0100;
@@ -25,6 +34,14 @@ pub const ULF_WAIT_ADAPTIVE_SPIN: u64 = 0x0004_0000;
 
 pub const ULF_NO_ERRNO: u64 = 0x0100_0000;
 pub const ULF_DEADLINE: u64 = 0x0200_0000;
+
+pub const ULF_WAIT_MASK: u64 = ULF_NO_ERRNO
+    | ULF_DEADLINE
+    | ULF_WAIT_WORKQ_DATA_CONTENTION
+    | ULF_WAIT_CANCEL_POINT
+    | ULF_WAIT_ADAPTIVE_SPIN;
+pub const ULF_WAKE_MASK: u64 =
+    ULF_NO_ERRNO | ULF_WAKE_ALL | ULF_WAKE_THREAD | ULF_WAKE_ALLOW_NON_OWNER;
 
 /// Cycle-safe maximum transitive Turnstile priority-inheritance chain hops (`xnu/osfmk/kern/turnstile.h`).
 pub const TURNSTILE_MAX_HOP: usize = 8;
@@ -72,3 +89,45 @@ pub const PRIO_USER: i32 = 2;
 pub const PRIO_DARWIN_THREAD: i32 = 3;
 pub const PRIO_DARWIN_PROCESS: i32 = 4;
 pub const PRIO_DARWIN_BG: i32 = 0x1000;
+
+// Darwin `bsd/sys/proc.h` process status values (`xnu-12377.121.6/bsd/sys/proc.h:155-159`)
+pub const SIDL: u32 = 1;
+pub const SRUN: u32 = 2;
+pub const SSLEEP: u32 = 3;
+pub const SSTOP: u32 = 4;
+pub const SZOMB: u32 = 5;
+
+// Darwin `bsd/sys/proc.h` `extern_proc.p_flag` bits (`xnu-12377.121.6/bsd/sys/proc.h:162-205`)
+pub const P_ADVLOCK: u32 = 0x0000_0001;
+pub const P_CONTROLT: u32 = 0x0000_0002;
+pub const P_LP64: u32 = 0x0000_0004;
+pub const P_NOCLDSTOP: u32 = 0x0000_0008;
+pub const P_PPWAIT: u32 = 0x0000_0010;
+pub const P_PROFIL: u32 = 0x0000_0020;
+pub const P_SELECT: u32 = 0x0000_0040;
+pub const P_CONTINUED: u32 = 0x0000_0080;
+pub const P_SUGID: u32 = 0x0000_0100;
+pub const P_SYSTEM: u32 = 0x0000_0200;
+pub const P_TIMEOUT: u32 = 0x0000_0400;
+pub const P_TRACED: u32 = 0x0000_0800;
+pub const P_DISABLE_ASLR: u32 = 0x0000_1000;
+pub const P_WEXIT: u32 = 0x0000_2000;
+pub const P_EXEC: u32 = 0x0000_4000;
+pub const P_OWEUPC: u32 = 0x0000_8000;
+pub const P_AFFINITY: u32 = 0x0001_0000;
+pub const P_TRANSLATED: u32 = 0x0002_0000;
+pub const P_CLASSIC: u32 = P_TRANSLATED;
+pub const P_DELAYIDLESLEEP: u32 = 0x0004_0000;
+pub const P_CHECKOPENEVT: u32 = 0x0008_0000;
+pub const P_DEPENDENCY_CAPABLE: u32 = 0x0010_0000;
+pub const P_REBOOT: u32 = 0x0020_0000;
+pub const P_THCWD: u32 = 0x0100_0000;
+pub const P_ADOPTPERSONA: u32 = 0x0400_0000;
+pub const P_NOSHLIB: u32 = 0x1000_0000;
+pub const P_FORCEQUOTA: u32 = 0x2000_0000;
+pub const P_NOCLDWAIT: u32 = 0x4000_0000;
+pub const P_NOREMOTEHANG: u32 = 0x8000_0000;
+
+/// Jetsam memorystatus state flag (`xnu-12377.121.6/bsd/sys/kern_memorystatus.h:554`).
+/// Note: distinct bitspace from `extern_proc.p_flag` (`P_DISABLE_ASLR` is also `0x1000`).
+pub const P_MEMSTAT_INTERNAL: u32 = 0x0000_1000;

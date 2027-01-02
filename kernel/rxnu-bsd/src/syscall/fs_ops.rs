@@ -25,7 +25,7 @@ fn resolve_ctty_alias(proc: &BsdProcess, path: String) -> String {
 #[inline]
 fn copyin_cwd_path(proc: &BsdProcess, va: u64) -> BsdResult<String> {
     let raw = proc.task.vm.lock().read_user_cstring(va, 1024).map_err(Errno::from_kern_return)?;
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     resolve_cwd_path(&cwd, &raw)
 }
 
@@ -39,7 +39,7 @@ fn copyin_dirfd_path(proc: &BsdProcess, dirfd: i32, va: u64) -> BsdResult<String
 fn copyin_uncollapsed_cwd_path(proc: &BsdProcess, va: u64) -> BsdResult<String> {
     let raw = proc.task.vm.lock().read_user_cstring(va, 1024).map_err(Errno::from_kern_return)?;
     if raw.is_empty() { return Err(Errno::Enoent); }
-    if raw.starts_with("/.vol/") { return resolve_cwd_path(&proc.cwd.lock(), &raw); }
+    if raw.starts_with("/.vol/") { return resolve_cwd_path(&proc.cwd.read(), &raw); }
     uncollapsed_dirfd_path(proc, AT_FDCWD_DARWIN, &raw)
 }
 
@@ -60,7 +60,7 @@ fn uncollapsed_dirfd_path(proc: &BsdProcess, dirfd: i32, raw: &str) -> BsdResult
         return Ok(String::from(raw));
     }
     let base = if dirfd == AT_FDCWD_DARWIN {
-        proc.cwd.lock().clone()
+        proc.cwd.read().clone()
     } else {
         proc.fds.lock().get_fd_path(dirfd)?
     };
@@ -173,7 +173,7 @@ impl XnuSyscallRouter {
                 };
                 if raw_path.is_empty() { return Err(Errno::Enoent); }
                 let uncol = if raw_path.starts_with("/.vol/") {
-                    resolve_cwd_path(&proc.cwd.lock(), &raw_path)?
+                    resolve_cwd_path(&proc.cwd.read(), &raw_path)?
                 } else {
                     uncollapsed_dirfd_path(proc, AT_FDCWD_DARWIN, &raw_path)?
                 };
@@ -357,7 +357,7 @@ impl XnuSyscallRouter {
                     let n = vm.read_user_cstring(frame.arg1_rsi, 1024).map_err(Errno::from_kern_return)?;
                     (o, n)
                 };
-                let cwd = proc.cwd.lock().clone();
+                let cwd = proc.cwd.read().clone();
                 proc.vfs.rename_with_flags(
                     &resolve_cwd_path(&cwd, &old_raw)?,
                     &resolve_cwd_path(&cwd, &new_raw)?,

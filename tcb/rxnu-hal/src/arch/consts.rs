@@ -163,3 +163,127 @@ pub const XCR0_OPMASK: u64 = 1 << 5;
 pub const XCR0_ZMM_HI256: u64 = 1 << 6;
 pub const XCR0_HI16_ZMM: u64 = 1 << 7;
 
+// ---- Darwin 25 `osfmk/i386/trap.h` x86_64 Hardware Exception Vectors ----
+pub const T_DIVIDE_ERROR: u8 = 0;
+pub const T_DEBUG: u8 = 1;
+pub const T_NMI: u8 = 2;
+pub const T_INT3: u8 = 3;
+pub const T_OVERFLOW: u8 = 4;
+pub const T_OUT_OF_BOUNDS: u8 = 5;
+pub const T_INVALID_OPCODE: u8 = 6;
+pub const T_NO_FPU: u8 = 7;
+pub const T_DOUBLE_FAULT: u8 = 8;
+pub const T_FPU_FAULT: u8 = 9;
+pub const T_INVALID_TSS: u8 = 10;
+pub const T_SEGMENT_NOT_PRESENT: u8 = 11;
+pub const T_STACK_FAULT: u8 = 12;
+pub const T_GENERAL_PROTECTION: u8 = 13;
+pub const T_PAGE_FAULT: u8 = 14;
+pub const T_FLOATING_POINT_ERROR: u8 = 16;
+pub const T_ALIGNMENT_CHECK: u8 = 17;
+/// XNU `trap.h` alias for vector 17 (`#AC` / watchpoint).
+pub const T_WATCHPOINT: u8 = 17;
+pub const T_MACHINE_CHECK: u8 = 18;
+pub const T_SSE_FLOAT_ERROR: u8 = 19;
+pub const T_VIRTUALIZATION: u8 = 20;
+pub const T_CONTROL_PROTECTION: u8 = 21;
+pub const T_PREEMPT: u8 = 255;
+
+// ---- Darwin 25 `osfmk/i386/trap.h` Page-Fault Error-Code Flags (`#PF`) ----
+pub const T_PF_PROT: u64 = 0x1;
+pub const T_PF_WRITE: u64 = 0x2;
+pub const T_PF_USER: u64 = 0x4;
+pub const T_PF_RSVD: u64 = 0x8;
+pub const T_PF_EXECUTE: u64 = 0x10;
+pub const T_PF_PK: u64 = 0x20;
+
+// ---- Darwin 25 `osfmk/i386/cpuid.h` Leaf 1 Features (`%ecx:%edx`) ----
+pub const CPUID_FEATURE_FPU: u64 = 1u64 << 0;
+pub const CPUID_FEATURE_VME: u64 = 1u64 << 1;
+pub const CPUID_FEATURE_DE: u64 = 1u64 << 2;
+pub const CPUID_FEATURE_PSE: u64 = 1u64 << 3;
+pub const CPUID_FEATURE_TSC: u64 = 1u64 << 4;
+pub const CPUID_FEATURE_MSR: u64 = 1u64 << 5;
+pub const CPUID_FEATURE_PAE: u64 = 1u64 << 6;
+pub const CPUID_FEATURE_MCE: u64 = 1u64 << 7;
+pub const CPUID_FEATURE_CX8: u64 = 1u64 << 8;
+pub const CPUID_FEATURE_APIC: u64 = 1u64 << 9;
+pub const CPUID_FEATURE_SEP: u64 = 1u64 << 11;
+pub const CPUID_FEATURE_MTRR: u64 = 1u64 << 12;
+pub const CPUID_FEATURE_PGE: u64 = 1u64 << 13;
+pub const CPUID_FEATURE_MCA: u64 = 1u64 << 14;
+pub const CPUID_FEATURE_CMOV: u64 = 1u64 << 15;
+pub const CPUID_FEATURE_PAT: u64 = 1u64 << 16;
+pub const CPUID_FEATURE_PSE36: u64 = 1u64 << 17;
+pub const CPUID_FEATURE_CLFSH: u64 = 1u64 << 19;
+pub const CPUID_FEATURE_MMX: u64 = 1u64 << 23;
+pub const CPUID_FEATURE_FXSR: u64 = 1u64 << 24;
+pub const CPUID_FEATURE_SSE: u64 = 1u64 << 25;
+pub const CPUID_FEATURE_SSE2: u64 = 1u64 << 26;
+pub const CPUID_FEATURE_HTT: u64 = 1u64 << 28;
+
+pub const CPUID_FEATURE_SSE3: u64 = 1u64 << (0 + 32);
+pub const CPUID_FEATURE_PCLMULQDQ: u64 = 1u64 << (1 + 32);
+pub const CPUID_FEATURE_MONITOR: u64 = 1u64 << (3 + 32);
+pub const CPUID_FEATURE_SSSE3: u64 = 1u64 << (9 + 32);
+pub const CPUID_FEATURE_FMA: u64 = 1u64 << (12 + 32);
+pub const CPUID_FEATURE_CX16: u64 = 1u64 << (13 + 32);
+pub const CPUID_FEATURE_PCID: u64 = 1u64 << (17 + 32);
+pub const CPUID_FEATURE_SSE4_1: u64 = 1u64 << (19 + 32);
+pub const CPUID_FEATURE_SSE4_2: u64 = 1u64 << (20 + 32);
+pub const CPUID_FEATURE_X2APIC: u64 = 1u64 << (21 + 32);
+pub const CPUID_FEATURE_MOVBE: u64 = 1u64 << (22 + 32);
+pub const CPUID_FEATURE_POPCNT: u64 = 1u64 << (23 + 32);
+pub const CPUID_FEATURE_TSCTMR: u64 = 1u64 << (24 + 32);
+pub const CPUID_FEATURE_AES: u64 = 1u64 << (25 + 32);
+pub const CPUID_FEATURE_XSAVE: u64 = 1u64 << (26 + 32);
+pub const CPUID_FEATURE_OSXSAVE: u64 = 1u64 << (27 + 32);
+pub const CPUID_FEATURE_AVX1_0: u64 = 1u64 << (28 + 32);
+pub const CPUID_FEATURE_F16C: u64 = 1u64 << (29 + 32);
+pub const CPUID_FEATURE_RDRAND: u64 = 1u64 << (30 + 32);
+pub const CPUID_FEATURE_VMM: u64 = 1u64 << (31 + 32);
+
+// ---- Darwin 25 `osfmk/i386/cpuid.h` Leaf 7, Subleaf 0 Features (`%ecx:%ebx`) ----
+pub const CPUID_LEAF7_FEATURE_RDWRFSGS: u64 = 1u64 << 0;
+pub const CPUID_LEAF7_FEATURE_TSC_THREAD_OFFSET: u64 = 1u64 << 1;
+pub const CPUID_LEAF7_FEATURE_BMI1: u64 = 1u64 << 3;
+pub const CPUID_LEAF7_FEATURE_AVX2: u64 = 1u64 << 5;
+pub const CPUID_LEAF7_FEATURE_SMEP: u64 = 1u64 << 7;
+pub const CPUID_LEAF7_FEATURE_BMI2: u64 = 1u64 << 8;
+pub const CPUID_LEAF7_FEATURE_ERMS: u64 = 1u64 << 9;
+pub const CPUID_LEAF7_FEATURE_INVPCID: u64 = 1u64 << 10;
+pub const CPUID_LEAF7_FEATURE_AVX512F: u64 = 1u64 << 16;
+pub const CPUID_LEAF7_FEATURE_RDSEED: u64 = 1u64 << 18;
+pub const CPUID_LEAF7_FEATURE_ADX: u64 = 1u64 << 19;
+pub const CPUID_LEAF7_FEATURE_SMAP: u64 = 1u64 << 20;
+pub const CPUID_LEAF7_FEATURE_CLFLUSHOPT: u64 = 1u64 << 23;
+pub const CPUID_LEAF7_FEATURE_CLWB: u64 = 1u64 << 24;
+pub const CPUID_LEAF7_FEATURE_SHA: u64 = 1u64 << 29;
+
+pub const CPUID_LEAF7_FEATURE_UMIP: u64 = 1u64 << (2 + 32);
+pub const CPUID_LEAF7_FEATURE_PKU: u64 = 1u64 << (3 + 32);
+pub const CPUID_LEAF7_FEATURE_OSPKE: u64 = 1u64 << (4 + 32);
+pub const CPUID_LEAF7_FEATURE_VAES: u64 = 1u64 << (9 + 32);
+pub const CPUID_LEAF7_FEATURE_VPCLMULQDQ: u64 = 1u64 << (10 + 32);
+
+// ---- Darwin 25 `osfmk/i386/cpuid.h` Leaf 7, Subleaf 0 EDX Features ----
+pub const CPUID_LEAF7_FEATURE_FSRM: u64 = 1u64 << 4;
+pub const CPUID_LEAF7_FEATURE_IBRS_IBPB: u64 = 1u64 << 26;
+pub const CPUID_LEAF7_FEATURE_STIBP: u64 = 1u64 << 27;
+pub const CPUID_LEAF7_FEATURE_L1DF: u64 = 1u64 << 28;
+pub const CPUID_LEAF7_FEATURE_ACAPMSR: u64 = 1u64 << 29;
+pub const CPUID_LEAF7_FEATURE_SSBD: u64 = 1u64 << 31;
+
+// ---- Darwin 25 `osfmk/i386/cpuid.h` Extended Leaf `0x8000_0001` Features (`%ecx:%edx`) ----
+pub const CPUID_EXTFEATURE_SYSCALL: u64 = 1u64 << 11;
+pub const CPUID_EXTFEATURE_XD: u64 = 1u64 << 20;
+/// XNU `CPUID_EXTFEATURE_1GBPAGE` (Rust identifiers cannot begin with a digit).
+pub const CPUID_EXTFEATURE_PDPE1GB: u64 = 1u64 << 26;
+pub const CPUID_EXTFEATURE_RDTSCP: u64 = 1u64 << 27;
+pub const CPUID_EXTFEATURE_EM64T: u64 = 1u64 << 29;
+
+pub const CPUID_EXTFEATURE_LAHF: u64 = 1u64 << (0 + 32);
+pub const CPUID_EXTFEATURE_LZCNT: u64 = 1u64 << (5 + 32);
+pub const CPUID_EXTFEATURE_PREFETCHW: u64 = 1u64 << (8 + 32);
+
+

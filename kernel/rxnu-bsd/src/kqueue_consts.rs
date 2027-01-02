@@ -4,8 +4,8 @@
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::vfs::fsevents_consts::{
-    NOTE_ATTRIB, NOTE_DELETE, NOTE_EXTEND, NOTE_FUNLOCK, NOTE_LINK, NOTE_NONE, NOTE_RENAME,
-    NOTE_REVOKE, NOTE_VNODE_ALL_MASK, NOTE_WRITE,
+    NOTE_ATTRIB, NOTE_DELETE, NOTE_EXTEND, NOTE_FUNLOCK, NOTE_LEASE_DOWNGRADE, NOTE_LEASE_RELEASE,
+    NOTE_LINK, NOTE_NONE, NOTE_RENAME, NOTE_REVOKE, NOTE_VNODE_ALL_MASK, NOTE_WRITE,
 };
 use alloc::vec::Vec;
 
@@ -26,6 +26,8 @@ pub const EVFILT_EXCEPT: i16 = -15;
 pub const EVFILT_NW_CHANNEL: i16 = -16;
 pub const EVFILT_WORKLOOP: i16 = -17;
 pub const EVFILT_EXCLAVES_NOTIFICATION: i16 = -18;
+pub const EVFILT_SYSCOUNT: i16 = 18;
+pub const EVFILT_THREADMARKER: i16 = EVFILT_SYSCOUNT;
 
 pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
 pub const NOTE_WL_SYNC_WAIT: u32 = 0x0000_0004;
@@ -44,6 +46,7 @@ pub const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x0000_0002;
 pub const KEVENT_FLAG_STACK_EVENTS: u32 = 0x0000_0004;
 pub const KEVENT_FLAG_STACK_DATA: u32 = 0x0000_0008;
 pub const KEVENT_FLAG_WORKQ: u32 = 0x0000_0020;
+pub const KEVENT_FLAG_LEGACY32: u32 = 0x0000_0040;
 pub const KEVENT_FLAG_WORKQ_MANAGER: u32 = 0x0000_0200;
 pub const KEVENT_FLAG_WORKLOOP: u32 = 0x0000_0400;
 pub const KEVENT_FLAG_WORKLOOP_SERVICER_ATTACH: u32 = 0x0000_8000;
@@ -64,11 +67,24 @@ pub const EV_CLEAR: u16 = 0x0020;
 pub const EV_RECEIPT: u16 = 0x0040;
 pub const EV_DISPATCH: u16 = 0x0080;
 pub const EV_UDATA_SPECIFIC: u16 = 0x0100;
+pub const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
 pub const EV_VANISHED: u16 = 0x0200;
+pub const EV_SYSFLAGS: u16 = 0xF000;
+pub const EV_FLAG0: u16 = 0x1000;
+pub const EV_FLAG1: u16 = 0x2000;
+pub const EV_POLL: u16 = EV_FLAG0;
+pub const EV_OOBAND: u16 = EV_FLAG1;
 pub const EV_ERROR: u16 = 0x4000;
 pub const EV_EOF: u16 = 0x8000;
 
+// `EVFILT_USER` (`-10`) trigger & fflags control masks (`xnu-12377.121.6/bsd/sys/event.h:212-226`)
 pub const NOTE_TRIGGER: u32 = 0x0100_0000;
+pub const NOTE_FFNOP: u32 = 0x0000_0000;
+pub const NOTE_FFAND: u32 = 0x4000_0000;
+pub const NOTE_FFOR: u32 = 0x8000_0000;
+pub const NOTE_FFCOPY: u32 = 0xC000_0000;
+pub const NOTE_FFCTRLMASK: u32 = 0xC000_0000;
+pub const NOTE_FFLAGSMASK: u32 = 0x00FF_FFFF;
 
 // `EVFILT_READ` / `EVFILT_WRITE` & `EVFILT_EXCEPT` fflags (`xnu/bsd/sys/event.h:234-237`)
 pub const NOTE_LOWAT: u32 = 0x0000_0001;
@@ -82,6 +98,8 @@ pub const NOTE_REAP: u32 = 0x1000_0000;
 pub const NOTE_SIGNAL: u32 = 0x0800_0000;
 pub const NOTE_EXITSTATUS: u32 = 0x0400_0000;
 pub const NOTE_EXIT_DETAIL: u32 = 0x0200_0000;
+pub const NOTE_PDATAMASK: u32 = 0x000F_FFFF;
+pub const NOTE_PCTRLMASK: u32 = !NOTE_PDATAMASK;
 pub const NOTE_EXIT_DETAIL_MASK: u32 = 0x0007_0000;
 pub const NOTE_EXIT_DECRYPTFAIL: u32 = 0x0001_0000;
 pub const NOTE_EXIT_MEMORY: u32 = 0x0002_0000;

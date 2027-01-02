@@ -526,3 +526,108 @@ pub const K_IOPM_SYSTEM_CAPABILITY_AUDIO: u32 = 0x04;
 pub const K_IOPM_SYSTEM_CAPABILITY_NETWORK: u32 = 0x08;
 pub const K_IOPM_SYSTEM_CAPABILITY_AOT: u32 = 0x10;
 
+// ============================================================================
+// Wave 23 Track 3 (Phase 135): Darwin 25 `iokit/IOKit/` Memory, DMA,
+// DataQueue, UserClient, Report, BSD & NVRAM Constants (`xnu-12377.121.6`)
+// ============================================================================
+
+/// Scale factors (`IOTypes.h:236-240`; `K_IO_NULL_SCALE` sentinel = 0).
+pub const K_IO_NULL_SCALE: u32 = 0;
+pub const K_IO_NANOSECOND_SCALE: u32 = 1;
+pub const K_IO_MICROSECOND_SCALE: u32 = 1_000;
+pub const K_IO_MILLISECOND_SCALE: u32 = 1_000 * 1_000;
+pub const K_IO_SECOND_SCALE: u32 = 1_000 * 1_000 * 1_000;
+pub const K_IO_TICK_SCALE: u32 = K_IO_SECOND_SCALE / 100;
+
+/// Transfer directions (`IOMemoryDescriptor.h:61-65`) and preparation flags (`:68-82`).
+pub const K_IO_DIRECTION_NONE: u32 = 0x0;
+pub const K_IO_DIRECTION_IN: u32 = 0x1;
+pub const K_IO_DIRECTION_OUT: u32 = 0x2;
+pub const K_IO_DIRECTION_OUT_IN: u32 = K_IO_DIRECTION_OUT | K_IO_DIRECTION_IN;
+pub const K_IO_DIRECTION_IN_OUT: u32 = K_IO_DIRECTION_IN | K_IO_DIRECTION_OUT;
+pub const K_IO_DIRECTION_PREPARE_TO_PHYS32: u32 = 0x0000_0004;
+pub const K_IO_DIRECTION_PREPARE_NO_FAULT: u32 = 0x0000_0008;
+pub const K_IO_DIRECTION_PREPARE_RESERVED1: u32 = 0x0000_0010;
+pub const K_IO_DIRECTION_PREPARE_NON_COHERENT: u32 = 0x0000_0020;
+pub const K_IO_DIRECTION_COMPLETE_WITH_ERROR: u32 = 0x0000_0040;
+pub const K_IO_DIRECTION_COMPLETE_WITH_DATA_VALID: u32 = 0x0000_0080;
+pub const K_IO_DIRECTION_PREPARE_AVOID_THROTTLING: u32 = 0x0000_0100;
+
+/// `IOMemoryDescriptor` / `IOBufferMemoryDescriptor` option bits (`xnu-12377.121.6`).
+pub const K_IO_MEMORY_PAGEABLE: u32 = 0x0000_0020;
+pub const K_IO_MEMORY_PURGEABLE: u32 = 0x0000_0040;
+pub const K_IO_MEMORY_MAPPER_NONE: u32 = 0x0000_0800;
+pub const K_IO_MEMORY_HOST_ONLY: u32 = 0x0000_1000;
+pub const K_IO_MEMORY_KERNEL_USER_SHARED: u32 = 0x0001_0000;
+pub const K_IO_MEMORY_MAP_COPY_ON_WRITE: u32 = 0x0002_0000;
+pub const K_IO_MEMORY_THREAD_SAFE: u32 = 0x0010_0000;
+pub const K_IO_MEMORY_CLEAR_ENCRYPT: u32 = 0x0020_0000;
+
+/// `IODMACommand` mapping options (`IODMACommand.h:38-47`).
+/// Note: `kIODMAMapOptionReadOnly`/`WriteOnly` do not exist in `xnu-12377.121.6`.
+pub const K_IODMA_MAP_OPTION_MAPPED: u32 = 0x0000_0000;
+pub const K_IODMA_MAP_OPTION_BYPASSED: u32 = 0x0000_0001;
+pub const K_IODMA_MAP_OPTION_NON_COHERENT: u32 = 0x0000_0002;
+pub const K_IODMA_MAP_OPTION_UNMAPPED: u32 = 0x0000_0003;
+pub const K_IODMA_MAP_OPTION_TYPE_MASK: u32 = 0x0000_000f;
+pub const K_IODMA_MAP_OPTION_NO_CACHE_STORE: u32 = 0x0000_0010;
+pub const K_IODMA_MAP_OPTION_ON_CHIP: u32 = 0x0000_0020;
+pub const K_IODMA_MAP_OPTION_ITERATE_ONLY: u32 = 0x0000_0040;
+pub const K_IODMA_MAP_OPTION_DEXT_OWNER: u32 = 0x0000_0080;
+
+/// `IODataQueueShared.h` header & appendix sizes (bytes).
+/// Note: In XNU, appendix is `sizeof(IODataQueueAppendix)` (`version` + `mach_msg_header_t`).
+pub const DATA_QUEUE_ENTRY_HEADER_SIZE: usize = 4;
+pub const DATA_QUEUE_MEMORY_HEADER_SIZE: usize = 12;
+pub const DATA_QUEUE_MEMORY_APPENDIX_SIZE: usize = 12;
+
+/// `IOUserClient.h` external method dispatch types & flags (`:49-63`).
+pub const K_IOUC_TYPE_MASK: u32 = 0x0000_000f;
+pub const K_IOUC_SCALAR_I_SCALAR_O: u32 = 0;
+pub const K_IOUC_SCALAR_I_STRUCT_O: u32 = 2;
+pub const K_IOUC_STRUCT_I_STRUCT_O: u32 = 3;
+pub const K_IOUC_SCALAR_I_STRUCT_I: u32 = 4;
+pub const K_IOUC_FOREGROUND_ONLY: u32 = 0x0000_0010;
+pub const K_IOUC_VARIABLE_STRUCTURE_SIZE: u32 = 0xffff_ffff;
+
+/// Additional `IOUserClient` property keys (`IOKitKeys.h:113,186,191`).
+/// (`K_IO_USER_CLIENT_CROSS_ENDIAN_KEY` is defined above.)
+pub const K_IO_USER_CLIENT_DEFAULT_LOCKING_KEY: &str = "IOUserClientDefaultLocking";
+pub const K_IO_USER_CLIENT_ENTITLEMENTS_KEY: &str = "IOUserClientEntitlements";
+pub const K_IO_USER_CLIENT_CREATOR_KEY: &str = "IOUserClientCreator";
+
+/// `IOReportTypes.h` invalid sentinel, categories (`:49-73`) & formats (`:79-83`).
+pub const K_IO_REPORT_INVALID_INT_VALUE: i64 = i64::MIN;
+pub const K_IO_REPORT_INVALID_VALUE: u64 = K_IO_REPORT_INVALID_INT_VALUE as u64;
+pub const K_IO_REPORT_CATEGORY_POWER: u32 = 1 << 1;
+pub const K_IO_REPORT_CATEGORY_TRAFFIC: u32 = 1 << 2;
+pub const K_IO_REPORT_CATEGORY_PERFORMANCE: u32 = 1 << 3;
+pub const K_IO_REPORT_CATEGORY_PERIPHERAL: u32 = 1 << 4;
+pub const K_IO_REPORT_CATEGORY_FIELD: u32 = 1 << 8;
+pub const K_IO_REPORT_CATEGORY_DEBUG: u32 = 1 << 15;
+pub const K_IO_REPORT_INVALID_CATEGORY: u16 = u16::MAX;
+pub const K_IO_REPORT_INVALID_FORMAT: u8 = 0;
+pub const K_IO_REPORT_FORMAT_SIMPLE: u8 = 1;
+pub const K_IO_REPORT_FORMAT_STATE: u8 = 2;
+pub const K_IO_REPORT_FORMAT_HISTOGRAM: u8 = 3;
+pub const K_IO_REPORT_FORMAT_SIMPLE_ARRAY: u8 = 4;
+
+/// `IOBSD.h` (`:35-40`) property keys.
+pub const K_IO_BSD_KEY: &str = "IOBSD";
+pub const K_IO_BSD_NAME_KEY: &str = "BSD Name";
+pub const K_IO_BSD_NAMES_KEY: &str = "BSD Names";
+pub const K_IO_BSD_MAJOR_KEY: &str = "BSD Major";
+pub const K_IO_BSD_MINOR_KEY: &str = "BSD Minor";
+pub const K_IO_BSD_UNIT_KEY: &str = "BSD Unit";
+
+/// `IONVRAM.h` partition types (`:43-45`) & OpenFirmware variable permissions (`:66-69`).
+/// (`IONVRAM_DELETE_PROPERTY_KEY`, `IONVRAM_SYNCNOW_PROPERTY_KEY`, and
+/// `IONVRAM_FORCESYNCNOW_PROPERTY_KEY` are defined above.)
+pub const K_IO_NVRAM_PARTITION_TYPE_UNKNOWN: u32 = 0;
+pub const K_IO_NVRAM_PARTITION_SYSTEM: u32 = 1;
+pub const K_IO_NVRAM_PARTITION_COMMON: u32 = 2;
+pub const K_OF_VARIABLE_PERM_ROOT_ONLY: u32 = 0;
+pub const K_OF_VARIABLE_PERM_USER_READ: u32 = 1;
+pub const K_OF_VARIABLE_PERM_USER_WRITE: u32 = 2;
+pub const K_OF_VARIABLE_PERM_KERNEL_ONLY: u32 = 3;
+

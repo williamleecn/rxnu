@@ -189,10 +189,10 @@ fn proc_signals_and_exited_children_concurrent_8_thread_queries() {
                 Arc::new(AtomicU32::new(20)),
                 Arc::new(AtomicU32::new(pid)),
                 Arc::new(AtomicU32::new(pid)),
-                Arc::new(IrqSpinLock::new(MachOCodeSignature::default())),
-                Arc::new(IrqSpinLock::new(format!("w7proc_{pid}"))),
-                Arc::new(IrqSpinLock::new(format!("/usr/bin/w7proc_{pid}"))),
-                Arc::new(IrqSpinLock::new(Vec::new())),
+                Arc::new(rxnu_bsd::proc::ProcRwField::new(MachOCodeSignature::default())),
+                Arc::new(rxnu_bsd::proc::ProcRwField::new(format!("w7proc_{pid}"))),
+                Arc::new(rxnu_bsd::proc::ProcRwField::new(format!("/usr/bin/w7proc_{pid}"))),
+                Arc::new(rxnu_bsd::proc::ProcRwField::new(Vec::new())),
                 &sigs,
             );
             kept_sigs.push((pid, sigs));

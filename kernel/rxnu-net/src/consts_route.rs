@@ -315,3 +315,74 @@ pub const fn rtm_type_name(rtm_type: u8) -> &'static str {
         _ => "UNKNOWN",
     }
 }
+
+// Wave 23 Track 2 (Phase 134): Darwin 25 (`xnu-12377.121.6`) `RTM_RTTUNIT`, `RTAX_*`,
+// and `bsd/net/bpf.h` `BPF_*`, `DLT_*`, & LP64 `BIOC*` ioctl constants.
+pub const RTM_RTTUNIT: u32 = 1_000_000;
+
+pub const RTAX_DST: usize = 0;
+pub const RTAX_GATEWAY: usize = 1;
+pub const RTAX_NETMASK: usize = 2;
+pub const RTAX_GENMASK: usize = 3;
+pub const RTAX_IFP: usize = 4;
+pub const RTAX_IFA: usize = 5;
+pub const RTAX_AUTHOR: usize = 6;
+pub const RTAX_BRD: usize = 7;
+pub const RTAX_MAX: usize = 8;
+
+// `xnu-12377.121.6/bsd/net/bpf.h` buffer/version/instruction limits
+pub const BPF_MAXINSNS: u32 = 512;
+pub const BPF_MAXBUFSIZE: u32 = 0x8_0000;
+pub const BPF_MINBUFSIZE: u32 = 32;
+pub const BPF_MAJOR_VERSION: u16 = 1;
+pub const BPF_MINOR_VERSION: u16 = 1;
+
+// `xnu-12377.121.6/bsd/net/bpf.h` link-layer data link types (`DLT_*`)
+pub const DLT_NULL: u32 = 0;
+pub const DLT_EN10MB: u32 = 1;
+pub const DLT_EN3MB: u32 = 2;
+pub const DLT_AX25: u32 = 3;
+pub const DLT_PRONET: u32 = 4;
+pub const DLT_CHAOS: u32 = 5;
+pub const DLT_IEEE802: u32 = 6;
+pub const DLT_ARCNET: u32 = 7;
+pub const DLT_SLIP: u32 = 8;
+pub const DLT_PPP: u32 = 9;
+pub const DLT_FDDI: u32 = 10;
+pub const DLT_RAW: u32 = 12;
+pub const DLT_PFSYNC: u32 = 18;
+pub const DLT_IEEE802_11: u32 = 105;
+pub const DLT_LOOP: u32 = 108;
+pub const DLT_PFLOG: u32 = 117;
+pub const DLT_IEEE802_11_RADIO: u32 = 127;
+pub const DLT_USER0: u32 = 147;
+pub const DLT_USER1: u32 = 148;
+pub const DLT_USER2: u32 = 149;
+/// Apple Packet Tap link-layer type (libpcap `DLT_PKTAP = 258`; `pktap.h` documents the header,
+/// while `xnu-12377.121.6/bsd/net/bpf.h` assigns `DLT_USER2 = 149`).
+pub const DLT_PKTAP: u32 = 258;
+
+// `xnu-12377.121.6/bsd/net/bpf.h` & `bsd/sys/ioccom.h` LP64 `BIOC*` ioctl encodings.
+// Note: `struct bpf_dltlist` is declared under `#pragma pack(4)` => sizeof = 12 (`0x0C`).
+pub const BIOCGBLEN: u64 = 0x4004_4266;
+pub const BIOCSBLEN: u64 = 0xC004_4266;
+pub const BIOCSETF: u64 = 0x8010_4267;
+pub const BIOCFLUSH: u64 = 0x2000_4268;
+pub const BIOCPROMISC: u64 = 0x2000_4269;
+pub const BIOCGDLT: u64 = 0x4004_426A;
+pub const BIOCGETIF: u64 = 0x4020_426B;
+pub const BIOCSETIF: u64 = 0x8020_426C;
+pub const BIOCSRTIMEOUT: u64 = 0x8010_426D;
+pub const BIOCGRTIMEOUT: u64 = 0x4010_426E;
+pub const BIOCGSTATS: u64 = 0x4008_426F;
+pub const BIOCIMMEDIATE: u64 = 0x8004_4270;
+pub const BIOCVERSION: u64 = 0x4004_4271;
+pub const BIOCGRSIG: u64 = 0x4004_4272;
+pub const BIOCSRSIG: u64 = 0x8004_4273;
+pub const BIOCGHDRCMPLT: u64 = 0x4004_4274;
+pub const BIOCSHDRCMPLT: u64 = 0x8004_4275;
+pub const BIOCGSEESENT: u64 = 0x4004_4276;
+pub const BIOCSSEESENT: u64 = 0x8004_4277;
+pub const BIOCSDLT: u64 = 0x8004_4278;
+pub const BIOCGDLTLIST: u64 = 0xC00C_4279;
+pub const BIOCSETFNR: u64 = 0x8010_427E;

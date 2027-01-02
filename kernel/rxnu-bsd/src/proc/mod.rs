@@ -412,16 +412,16 @@ pub struct BsdProcess {
     pub task: Arc<MachTaskContext>,
     pub vfs: Arc<RamFs>,
     pub fds: Arc<IrqSpinLock<FdTable>>,
-    pub cwd: Arc<IrqSpinLock<String>>,
-    pub comm: Arc<IrqSpinLock<String>>,
-    pub exec_path: Arc<IrqSpinLock<String>>,
-    pub cmdline_args: Arc<IrqSpinLock<Vec<String>>>,
+    pub cwd: Arc<ProcRwField<String>>,
+    pub comm: Arc<ProcRwField<String>>,
+    pub exec_path: Arc<ProcRwField<String>>,
+    pub cmdline_args: Arc<ProcRwField<Vec<String>>>,
     pub shared_region: ProcRwField<SharedRegionState>,
     pub pgid: Arc<AtomicU32>,
     pub sid: Arc<AtomicU32>,
     pub is_session_leader: AtomicBool,
     pub ctty_dev: ProcRwField<Option<String>>,
-    pub code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
+    pub code_sig: Arc<ProcRwField<crate::codesign::MachOCodeSignature>>,
     pub cthread_tls_base: AtomicTlsBase,
     pub pthread_reg: ProcPthreadReg,
     pub wqthread_rip_cached: AtomicU64,
@@ -433,7 +433,7 @@ pub struct BsdProcess {
     pub host_self_port: PortName,
     pub task_self_port: PortName,
     pub thread_self_port: PortName,
-    pub workq_kqueue: IrqSpinLock<Arc<KqueueInstance>>,
+    pub workq_kqueue: ProcRwField<Arc<KqueueInstance>>,
     pub workloop_kqueues: WorkloopKqueueTable,
     pub cached_clutch_role: AtomicU8,
     pub wq_clean_pid_gen: AtomicU64,
@@ -442,11 +442,11 @@ pub struct BsdProcess {
     pub wq_clean_timer_dl_ns: AtomicU64,
     pub workq_fast_active: AtomicBool,
     pub workq_fast: IrqSpinLock<ProcFastWorkq>,
-    pub threads: IrqSpinLock<Vec<BsdThreadMeta>>,
+    pub threads: ProcRwField<Vec<BsdThreadMeta>>,
     pub psynch: PsynchTable,
     pub umask: AtomicU16,
     pub sandbox_active: AtomicBool,
-    pub sandbox: IrqSpinLock<crate::sandbox::SandboxProcessState>,
+    pub sandbox: ProcRwField<crate::sandbox::SandboxProcessState>,
     pub exit_phase: AtomicU8,
 }
 
@@ -483,10 +483,10 @@ impl BsdProcess {
         let egid = Arc::new(AtomicU32::new(init_gid));
         let pgid = Arc::new(AtomicU32::new(pid));
         let sid = Arc::new(AtomicU32::new(pid));
-        let code_sig = Arc::new(IrqSpinLock::new(crate::codesign::MachOCodeSignature::default()));
-        let comm = Arc::new(IrqSpinLock::new(format!("proc-{}", pid)));
-        let exec_path = Arc::new(IrqSpinLock::new(String::new()));
-        let cmdline_args = Arc::new(IrqSpinLock::new(Vec::new()));
+        let code_sig = Arc::new(ProcRwField::new(crate::codesign::MachOCodeSignature::default()));
+        let comm = Arc::new(ProcRwField::new(format!("proc-{}", pid)));
+        let exec_path = Arc::new(ProcRwField::new(String::new()));
+        let cmdline_args = Arc::new(ProcRwField::new(Vec::new()));
         let signals = Arc::new(IrqSpinLock::new(SignalTable::new()));
         vfs.register_process_meta(
             pid,
@@ -508,7 +508,7 @@ impl BsdProcess {
         let mut fdt = FdTable::new_with_stdio(Arc::clone(&vfs));
         fdt.set_owner_pid(pid);
         let init_fds = Arc::new(IrqSpinLock::new(fdt));
-        let init_cwd = Arc::new(IrqSpinLock::new(String::from("/")));
+        let init_cwd = Arc::new(ProcRwField::new(String::from("/")));
         vfs.set_registered_fds_and_cwd(pid, &init_fds, &init_cwd);
         let init_cr3 = task.vm.lock().cr3_phys();
         let init_wkq = KqueueInstance::new();
@@ -549,7 +549,7 @@ impl BsdProcess {
             host_self_port,
             task_self_port,
             thread_self_port,
-            workq_kqueue: IrqSpinLock::new(init_wkq),
+            workq_kqueue: ProcRwField::new(init_wkq),
             workloop_kqueues: WorkloopKqueueTable::new(),
             cached_clutch_role: AtomicU8::new(CLUTCH_ROLE_DIRTY),
             wq_clean_pid_gen: AtomicU64::new(0),
@@ -558,7 +558,7 @@ impl BsdProcess {
             wq_clean_timer_dl_ns: AtomicU64::new(u64::MAX),
             workq_fast_active: AtomicBool::new(false),
             workq_fast: IrqSpinLock::new(ProcFastWorkq::default()),
-            threads: IrqSpinLock::new(vec![BsdThreadMeta {
+            threads: ProcRwField::new(vec![BsdThreadMeta {
                 tid: ((pid as u64) << 16) | 1,
                 is_main: true,
                 user_gs_base: 0,
@@ -568,7 +568,7 @@ impl BsdProcess {
             psynch: PsynchTable::new(),
             umask: AtomicU16::new(0o022),
             sandbox_active: AtomicBool::new(false),
-            sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
+            sandbox: ProcRwField::new(crate::sandbox::SandboxProcessState::default()),
             exit_phase: AtomicU8::new(0),
         })
     }

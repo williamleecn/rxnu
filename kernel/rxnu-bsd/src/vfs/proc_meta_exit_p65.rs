@@ -22,7 +22,7 @@ impl RamFs {
                     m.uid.load(Ordering::Acquire),
                     m.dirty_state.load(Ordering::Acquire),
                     m.gid.load(Ordering::Acquire),
-                    m.comm.lock().clone(),
+                    m.comm.read().clone(),
                 )
             } else {
                 (fallback_ppid, fallback_pgid, fallback_uid, 0, 0, String::new())

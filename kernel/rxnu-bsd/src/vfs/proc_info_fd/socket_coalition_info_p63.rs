@@ -100,7 +100,7 @@ fn parse_latest_created_cid(summary: &str) -> u64 {
 
 impl RamFs {
     pub(in crate::vfs::proc_info_fd) fn resolve_proc_executable_uuid(&self, pid: u32, meta: &RegisteredProcMeta) -> [u8; 16] {
-        let exec_path = meta.exec_path.lock().clone();
+        let exec_path = meta.exec_path.read().clone();
         if !exec_path.is_empty() {
             let entry_opt = self.lookup_ex(&exec_path, true).ok();
             if let Some(entry) = entry_opt {
@@ -128,7 +128,7 @@ impl RamFs {
             }
             return deterministic_darwin_proc_uuid(&exec_path, pid);
         }
-        let comm = meta.comm.lock().clone();
+        let comm = meta.comm.read().clone();
         deterministic_darwin_proc_uuid(&comm, pid)
     }
 

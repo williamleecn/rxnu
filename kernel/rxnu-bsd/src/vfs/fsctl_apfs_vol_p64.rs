@@ -324,10 +324,10 @@ impl RamFs {
         gid: Arc<AtomicU32>,
         pgid: Arc<AtomicU32>,
         sid: Arc<AtomicU32>,
-        code_sig: Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>,
-        comm: Arc<IrqSpinLock<String>>,
-        exec_path: Arc<IrqSpinLock<String>>,
-        argv: Arc<IrqSpinLock<Vec<String>>>,
+        code_sig: Arc<crate::proc::ProcRwField<crate::codesign::MachOCodeSignature>>,
+        comm: Arc<crate::proc::ProcRwField<String>>,
+        exec_path: Arc<crate::proc::ProcRwField<String>>,
+        argv: Arc<crate::proc::ProcRwField<Vec<String>>>,
         sigs: &Arc<IrqSpinLock<SignalTable>>,
     ) {
         let now_ns = monotonic_ns();
@@ -365,7 +365,7 @@ impl RamFs {
         &self,
         pid: u32,
         fds: &Arc<IrqSpinLock<FdTable>>,
-        cwd: &Arc<IrqSpinLock<String>>,
+        cwd: &Arc<crate::proc::ProcRwField<String>>,
     ) {
         if let Some(m) = self.proc_signals.lock().get_mut(&pid) {
             m.fds = Arc::downgrade(fds);

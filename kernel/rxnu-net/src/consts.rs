@@ -254,3 +254,78 @@ pub const TCPCI_FLAG_LOSSRECOVERY: u32 = 0x0000_0001;
 pub const TCPCI_FLAG_REORDERING_DETECTED: u32 = 0x0000_0002;
 // `tcp_info.tcpi_flags` (`xnu-12377.121.6/bsd/netinet/tcp_private.h`)
 pub const TCPI_FLAG_LOSSRECOVERY: u32 = 0x01;
+
+// Wave 23 Track 2 (Phase 134): Darwin 25 (`xnu-12377.121.6`) complete `IPPROTO_*`,
+// `IPV6_*`, `ICMP6_*`, `MLD_*`, and `ND_*` constants.
+// Note: `IPPROTO_IP` (0), `IPPROTO_ICMP` (1), `IPPROTO_TCP` (6), `IPPROTO_UDP` (17)
+// are defined above; `IPPROTO_IPV6` (41), `IPPROTO_ICMPV6` (58), `ICMP6_ECHO_REQUEST` (128),
+// and `ICMP6_ECHO_REPLY` (129) are defined in `consts_route.rs`.
+
+// `xnu-12377.121.6/bsd/netinet/in.h` protocol numbers
+pub const IPPROTO_HOPOPTS: i32 = 0;
+pub const IPPROTO_IGMP: u8 = 2;
+pub const IPPROTO_IPV4: u8 = 4;
+pub const IPPROTO_ROUTING: u8 = 43;
+pub const IPPROTO_FRAGMENT: u8 = 44;
+pub const IPPROTO_ESP: u8 = 50;
+pub const IPPROTO_AH: u8 = 51;
+pub const IPPROTO_NONE: u8 = 59;
+pub const IPPROTO_DSTOPTS: u8 = 60;
+pub const IPPROTO_SCTP: u8 = 132;
+pub const IPPROTO_RAW: u8 = 255;
+
+// `xnu-12377.121.6/bsd/netinet6/in6.h` remaining `IPV6_*` & `ICMP6_FILTER` options
+pub const IPV6_SOCKOPT_RESERVED1: i32 = 3;
+pub const IPV6_RECVDSTADDR: i32 = 7;
+pub const ICMP6_FILTER: i32 = 18;
+pub const IPV6_IPSEC_POLICY: i32 = 28;
+pub const IPV6_FAITH: i32 = 29;
+pub const IPV6_RECVRTHDR: i32 = 38;
+pub const IPV6_RECVHOPOPTS: i32 = 39;
+pub const IPV6_RECVDSTOPTS: i32 = 40;
+pub const IPV6_USE_MIN_MTU: i32 = 42;
+pub const IPV6_RECVPATHMTU: i32 = 43;
+pub const IPV6_PATHMTU: i32 = 44;
+pub const IPV6_REACHCONF: i32 = 45;
+pub const IPV6_3542NEXTHOP: i32 = 48;
+pub const IPV6_3542HOPOPTS: i32 = 49;
+pub const IPV6_3542DSTOPTS: i32 = 50;
+pub const IPV6_3542RTHDR: i32 = 51;
+pub const IPV6_NEXTHOP: i32 = IPV6_3542NEXTHOP;
+pub const IPV6_HOPOPTS: i32 = IPV6_3542HOPOPTS;
+pub const IPV6_DSTOPTS: i32 = IPV6_3542DSTOPTS;
+pub const IPV6_RTHDR: i32 = IPV6_3542RTHDR;
+pub const IPV6_RTHDR_LOOSE: i32 = 0;
+pub const IPV6_RTHDR_STRICT: i32 = 1;
+pub const IPV6_RTHDR_TYPE_0: i32 = 0;
+
+// `xnu-12377.121.6/bsd/netinet/icmp6.h` message types & error codes
+pub const ICMP6_DST_UNREACH: u8 = 1;
+pub const ICMP6_PACKET_TOO_BIG: u8 = 2;
+pub const ICMP6_TIME_EXCEEDED: u8 = 3;
+pub const ICMP6_PARAM_PROB: u8 = 4;
+
+pub const MLD_LISTENER_QUERY: u8 = 130;
+pub const MLD_LISTENER_REPORT: u8 = 131;
+pub const MLD_LISTENER_DONE: u8 = 132;
+pub const MLD_LISTENER_REDUCTION: u8 = MLD_LISTENER_DONE;
+
+pub const ND_ROUTER_SOLICIT: u8 = 133;
+pub const ND_ROUTER_ADVERT: u8 = 134;
+pub const ND_NEIGHBOR_SOLICIT: u8 = 135;
+pub const ND_NEIGHBOR_ADVERT: u8 = 136;
+pub const ND_REDIRECT: u8 = 137;
+
+pub const ICMP6_DST_UNREACH_NOROUTE: u8 = 0;
+pub const ICMP6_DST_UNREACH_ADMIN: u8 = 1;
+pub const ICMP6_DST_UNREACH_BEYONDSCOPE: u8 = 2;
+pub const ICMP6_DST_UNREACH_ADDR: u8 = 3;
+pub const ICMP6_DST_UNREACH_NOPORT: u8 = 4;
+
+pub const ICMP6_TIME_EXCEED_TRANSIT: u8 = 0;
+pub const ICMP6_TIME_EXCEED_REASSEMBLY: u8 = 1;
+
+pub const ICMP6_PARAMPROB_HEADER: u8 = 0;
+pub const ICMP6_PARAMPROB_NEXTHEADER: u8 = 1;
+pub const ICMP6_PARAMPROB_OPTION: u8 = 2;
+pub const ICMP6_PARAMPROB_FIRSTFRAG_INCOMP_HDR: u8 = 3;

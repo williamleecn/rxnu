@@ -57,12 +57,12 @@ impl BsdProcess {
         self.vfs
             .bsm_audit
             .inherit_on_fork_to_task(self.pid, child_pid, &child_task);
-        let cloned_cwd = self.cwd.lock().clone();
+        let cloned_cwd = self.cwd.read().clone();
         let cloned_sr = self.shared_region.read().clone();
         let gs_cur = rxnu_hal::arch::current_syscall_user_gs_base();
         let caller_tid = if gs_cur != 0 {
             self.threads
-                .lock()
+                .read()
                 .iter()
                 .find(|t| t.active && t.user_gs_base == gs_cur)
                 .map(|t| t.tid)
@@ -84,11 +84,11 @@ impl BsdProcess {
         let child_gid = Arc::new(AtomicU32::new(cur_gid));
         let child_egid = Arc::new(AtomicU32::new(cur_egid));
         let child_pgid = Arc::new(AtomicU32::new(self.pgid.load(Ordering::Acquire)));
-        let child_comm = Arc::new(IrqSpinLock::new(self.comm.lock().clone()));
-        let child_exec = Arc::new(IrqSpinLock::new(self.exec_path.lock().clone()));
-        let child_argv = Arc::new(IrqSpinLock::new(self.cmdline_args.lock().clone()));
+        let child_comm = Arc::new(ProcRwField::new(self.comm.read().clone()));
+        let child_exec = Arc::new(ProcRwField::new(self.exec_path.read().clone()));
+        let child_argv = Arc::new(ProcRwField::new(self.cmdline_args.read().clone()));
         let child_sid = Arc::new(AtomicU32::new(self.sid.load(Ordering::Acquire)));
-        let child_cs = Arc::new(IrqSpinLock::new(self.code_sig.lock().clone()));
+        let child_cs = Arc::new(ProcRwField::new(self.code_sig.read().clone()));
         let cloned_ctty = self.ctty_dev.read().clone();
         self.vfs.register_process_meta(
             child_pid,
@@ -105,7 +105,7 @@ impl BsdProcess {
         );
         self.vfs.set_registered_task(child_pid, &child_task);
         let child_fds = Arc::new(IrqSpinLock::new(cloned_fds));
-        let child_cwd = Arc::new(IrqSpinLock::new(cloned_cwd));
+        let child_cwd = Arc::new(ProcRwField::new(cloned_cwd));
         self.vfs
             .set_registered_fds_and_cwd(child_pid, &child_fds, &child_cwd);
         let wkq = KqueueInstance::new();
@@ -149,7 +149,7 @@ impl BsdProcess {
             host_self_port: hp,
             task_self_port: tp,
             thread_self_port: thp,
-            workq_kqueue: IrqSpinLock::new(wkq),
+            workq_kqueue: ProcRwField::new(wkq),
             workloop_kqueues: WorkloopKqueueTable::new(),
             cached_clutch_role: AtomicU8::new(self.cached_clutch_role.load(Ordering::Acquire)),
             wq_clean_pid_gen: AtomicU64::new(0),
@@ -158,7 +158,7 @@ impl BsdProcess {
             wq_clean_timer_dl_ns: AtomicU64::new(u64::MAX),
             workq_fast_active: AtomicBool::new(false),
             workq_fast: IrqSpinLock::new(ProcFastWorkq::default()),
-            threads: IrqSpinLock::new(vec![BsdThreadMeta {
+            threads: ProcRwField::new(vec![BsdThreadMeta {
                 tid: ((child_pid as u64) << 16) | 1,
                 is_main: true,
                 user_gs_base: cloned_tls,
@@ -168,7 +168,7 @@ impl BsdProcess {
             psynch: PsynchTable::new(),
             umask: AtomicU16::new(self.current_umask()),
             sandbox_active: AtomicBool::new(false),
-            sandbox: IrqSpinLock::new(crate::sandbox::SandboxProcessState::default()),
+            sandbox: ProcRwField::new(crate::sandbox::SandboxProcessState::default()),
             exit_phase: AtomicU8::new(0),
         });
         crate::sandbox::inherit_sandbox_to_child(self, &child);
@@ -206,7 +206,7 @@ impl BsdProcess {
     pub fn register_thread(&self, tid: u64, user_gs_base: u64) {
         let main_tid = self.main_tid();
         {
-            let mut g = self.threads.lock();
+            let mut g = self.threads.write();
             if let Some(existing) = g.iter_mut().find(|t| t.tid == tid) {
                 existing.user_gs_base = user_gs_base;
                 existing.active = true;
@@ -226,7 +226,7 @@ impl BsdProcess {
     pub fn thread_user_gs_base(&self, tid: u64) -> Option<u64> {
         let found_gs = self
             .threads
-            .lock()
+            .read()
             .iter()
             .find(|t| t.tid == tid && t.user_gs_base != 0)
             .map(|t| t.user_gs_base);
@@ -242,21 +242,21 @@ impl BsdProcess {
     }
 
     pub fn record_thread_cpu(&self, tid: u64, cpu_slot: usize) {
-        let mut g = self.threads.lock();
+        let mut g = self.threads.write();
         if let Some(t) = g.iter_mut().find(|t| t.tid == tid) {
             t.last_cpu_slot = cpu_slot;
         }
     }
 
     pub fn terminate_thread(&self, tid: u64) {
-        let mut g = self.threads.lock();
+        let mut g = self.threads.write();
         if let Some(t) = g.iter_mut().find(|t| t.tid == tid) {
             t.active = false;
         }
     }
 
     pub fn active_thread_count(&self) -> usize {
-        self.threads.lock().iter().filter(|t| t.active).count()
+        self.threads.read().iter().filter(|t| t.active).count()
     }
 
     pub fn main_tid(&self) -> u64 {

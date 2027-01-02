@@ -165,7 +165,7 @@ pub(in crate::vfs::proc_info_fd) fn query_proc_bsdshortinfo(
     let sid = meta.sid.load(Ordering::Acquire);
     let uid = meta.uid.load(Ordering::Acquire);
     let gid = meta.gid.load(Ordering::Acquire);
-    let comm = meta.comm.lock().clone();
+    let comm = meta.comm.read().clone();
     let mut flags = PROC_FLAG_LP64_PROCINFO;
     if sid == pid {
         flags |= PROC_FLAG_SLEADER_PROCINFO;

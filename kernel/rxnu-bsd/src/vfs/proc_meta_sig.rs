@@ -185,7 +185,7 @@ impl RamFs {
                 Arc::clone(&m.comm),
             )
         };
-        let comm_s = comm_arc.lock().clone();
+        let comm_s = comm_arc.read().clone();
         let shutting_down = self.os_reason.is_system_shutdown_initiated();
         let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo, shutting_down) else {
             return Ok(());
@@ -262,7 +262,7 @@ impl RamFs {
     pub fn get_pid_code_sig(
         &self,
         target_pid: u32,
-    ) -> Option<Arc<IrqSpinLock<crate::codesign::MachOCodeSignature>>> {
+    ) -> Option<Arc<crate::proc::ProcRwField<crate::codesign::MachOCodeSignature>>> {
         let g = self.proc_signals.read();
         let m = g.get(&target_pid)?;
         if m.sigs.strong_count() == 0 {
@@ -276,7 +276,7 @@ impl RamFs {
             u32,
             Arc<IrqSpinLock<SignalTable>>,
             Option<Arc<rxnu_mach::vm::MachTaskContext>>,
-            Arc<IrqSpinLock<String>>,
+            Arc<crate::proc::ProcRwField<String>>,
         )> = {
             let g = self.proc_signals.read();
             g.iter()
@@ -295,7 +295,7 @@ impl RamFs {
             let mut delivered: Vec<(u32, u32)> = Vec::with_capacity(targets.len());
             let shutting_down = self.os_reason.is_system_shutdown_initiated();
             for (tpid, sigs, task_opt, comm_arc) in &targets {
-                let comm_s = comm_arc.lock().clone();
+                let comm_s = comm_arc.read().clone();
                 let Some(eff_sig) = resolve_effective_daemon_signal(&comm_s, signo, shutting_down) else {
                     continue;
                 };

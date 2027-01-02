@@ -429,7 +429,7 @@ impl RamFs {
         for (&pid, m) in g.iter() {
             let pgid = m.pgid.load(Ordering::Acquire);
             let uid = m.uid.load(Ordering::Acquire);
-            let name = m.comm.lock().clone();
+            let name = m.comm.read().clone();
             out.push_str(&format!("{}\t{}\t{}\t{}\n", pid, pgid, uid, name));
         }
         out.into_bytes()

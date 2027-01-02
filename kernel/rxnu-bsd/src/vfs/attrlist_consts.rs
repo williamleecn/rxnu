@@ -258,3 +258,129 @@ pub const fn mode_to_darwin_vtype(mode: u16) -> u32 {
         _ => VNON_DARWIN,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 23 Track 6 (Phase 138): Darwin 25 `bsd/sys/dirent.h` & `bsd/sys/attr.h`
+// (`xnu-12377.121.6`) complete constants parity
+// ---------------------------------------------------------------------------
+
+// `bsd/sys/dirent.h` limits & `DT_*` directory entry file types (`0..=14`)
+pub const MAXNAMLEN_DARWIN: usize = 255;
+pub const __DARWIN_MAXPATHLEN: usize = 1024;
+
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+pub const DT_WHT: u8 = 14;
+
+/// Converts POSIX `st_mode` file-type bits to Darwin `dirent.d_type` (`IFTODT(mode)`).
+#[inline]
+pub const fn iftodt_darwin(mode: u16) -> u8 {
+    ((mode & 0o170000) >> 12) as u8
+}
+
+/// Converts Darwin `dirent.d_type` to POSIX `st_mode` file-type bits (`DTTOIF(dirtype)`).
+#[inline]
+pub const fn dttoif_darwin(dirtype: u8) -> u16 {
+    (dirtype as u16) << 12
+}
+
+// Additional `bsd/sys/attr.h` `FSOPT_*` flags & limits
+pub const FSOPT_RESOLVE_BENEATH: u64 = 0x0000_1000;
+pub const FSOPT_UNIQUE: u64 = 0x0000_2000;
+pub const SEARCHFS_MAX_SEARCHPARMS: usize = 4096;
+/// XNU `bsd/sys/attr.h:139` `ATTR_MAX_BUFFER` (`8192`); RXNU preserves `ATTR_MAX_BUFFER = 65_536`.
+pub const ATTR_MAX_BUFFER_XNU: usize = 8192;
+
+// `bsd/sys/attr.h` `vol_capabilities_set_t[4]` indices (`VOL_CAPABILITIES_*`)
+pub const VOL_CAPABILITIES_FORMAT: usize = 0;
+pub const VOL_CAPABILITIES_INTERFACES: usize = 1;
+pub const VOL_CAPABILITIES_RESERVED1: usize = 2;
+pub const VOL_CAPABILITIES_RESERVED2: usize = 3;
+
+// Missing `bsd/sys/attr.h` `VOL_CAP_FMT_*` capability bits
+pub const VOL_CAP_FMT_CASE_SENSITIVE: u32 = 0x0000_0100;
+pub const VOL_CAP_FMT_OPENDENYMODES: u32 = 0x0000_1000;
+pub const VOL_CAP_FMT_NO_VOLUME_SIZES: u32 = 0x0000_8000;
+/// Exact XNU 25 `attr.h:292` bit (`0x0004_0000`); `VOL_CAP_FMT_CLONE` is preserved above.
+pub const VOL_CAP_FMT_DIR_HARDLINKS: u32 = 0x0004_0000;
+pub const VOL_CAP_FMT_DOCUMENT_ID: u32 = 0x0008_0000;
+pub const VOL_CAP_FMT_WRITE_GENERATION_COUNT: u32 = 0x0010_0000;
+pub const VOL_CAP_FMT_NO_IMMUTABLE_FILES: u32 = 0x0020_0000;
+pub const VOL_CAP_FMT_NO_PERMISSIONS: u32 = 0x0040_0000;
+pub const VOL_CAP_FMT_SHARED_SPACE: u32 = 0x0080_0000;
+pub const VOL_CAP_FMT_VOL_GROUPS: u32 = 0x0100_0000;
+pub const VOL_CAP_FMT_SEALED: u32 = 0x0200_0000;
+pub const VOL_CAP_FMT_CLONE_MAPPING: u32 = 0x0400_0000;
+
+// Missing `bsd/sys/attr.h` `VOL_CAP_INT_*` capability bits
+pub const VOL_CAP_INT_SEARCHFS: u32 = 0x0000_0001;
+pub const VOL_CAP_INT_NFSEXPORT: u32 = 0x0000_0004;
+pub const VOL_CAP_INT_EXCHANGEDATA: u32 = 0x0000_0010;
+pub const VOL_CAP_INT_COPYFILE: u32 = 0x0000_0020;
+pub const VOL_CAP_INT_ALLOCATE: u32 = 0x0000_0040;
+pub const VOL_CAP_INT_VOL_RENAME: u32 = 0x0000_0080;
+pub const VOL_CAP_INT_ADVLOCK: u32 = 0x0000_0100;
+pub const VOL_CAP_INT_EXTENDED_SECURITY: u32 = 0x0000_0400;
+pub const VOL_CAP_INT_MANLOCK: u32 = 0x0000_1000;
+pub const VOL_CAP_INT_NAMEDSTREAMS: u32 = 0x0000_2000;
+pub const VOL_CAP_INT_CLONE: u32 = 0x0001_0000;
+pub const VOL_CAP_INT_SNAPSHOT: u32 = 0x0002_0000;
+pub const VOL_CAP_INT_RENAME_OPENFAIL: u32 = 0x0010_0000;
+pub const VOL_CAP_INT_RENAME_SECLUDE: u32 = 0x0020_0000;
+pub const VOL_CAP_INT_ATTRIBUTION_TAG: u32 = 0x0040_0000;
+pub const VOL_CAP_INT_PUNCHHOLE: u32 = 0x0080_0000;
+pub const VOL_CAP_INT_BARRIERFSYNC: u32 = 0x0100_0000;
+
+// `bsd/sys/attr.h` valid/set masks & missing `ATTR_FILE_*` / `ATTR_CMNEXT_*` / `ATTR_FORK_*` bits
+pub const ATTR_CMN_VALIDMASK: u32 = 0xFFFF_FFFF;
+pub const ATTR_CMN_SETMASK: u32 = 0x51C7_FF00;
+pub const ATTR_CMN_VOLSETMASK: u32 = 0x0000_6700;
+pub const ATTR_BULK_REQUIRED: u32 = ATTR_CMN_NAME | ATTR_CMN_RETURNED_ATTRS;
+
+pub const ATTR_VOL_VALIDMASK: u32 = 0xF0FF_FFFF;
+pub const ATTR_VOL_SETMASK: u32 = 0x8000_2000;
+
+pub const DIR_MNTSTATUS_MNTPOINT: u32 = 0x0000_0001;
+pub const DIR_MNTSTATUS_TRIGGER: u32 = 0x0000_0002;
+pub const ATTR_DIR_VALIDMASK: u32 = 0x0000_003F;
+pub const ATTR_DIR_SETMASK: u32 = 0x0000_0000;
+
+pub const ATTR_FILE_FILETYPE: u32 = 0x0000_0040;
+pub const ATTR_FILE_FORKLIST: u32 = 0x0000_0100;
+pub const ATTR_FILE_VALIDMASK: u32 = 0x0000_37FF;
+pub const ATTR_FILE_SETMASK: u32 = 0x0000_0020;
+
+pub const ATTR_CMNEXT_RECURSIVE_GENCOUNT: u32 = 0x0000_0400;
+pub const ATTR_CMNEXT_ATTRIBUTION_TAG: u32 = 0x0000_0800;
+pub const ATTR_CMNEXT_CLONE_REFCNT: u32 = 0x0000_1000;
+pub const ATTR_CMNEXT_VALIDMASK: u32 = 0x0000_1FFC;
+pub const ATTR_CMNEXT_SETMASK: u32 = 0x0000_0000;
+
+/// Exact XNU 25 `attr.h:584-589` deprecated `ATTR_FORK_*` values.
+pub const ATTR_FORK_TOTALSIZE_XNU25: u32 = 0x0000_0001;
+pub const ATTR_FORK_ALLOCSIZE_XNU25: u32 = 0x0000_0002;
+pub const ATTR_FORK_RESERVED: u32 = 0xFFFF_FFFF;
+pub const ATTR_FORK_VALIDMASK: u32 = 0x0000_0003;
+pub const ATTR_FORK_SETMASK: u32 = 0x0000_0000;
+
+// `bsd/sys/attr.h` `searchfs(2)` option flags (`SRCHFS_*`) & EOF sentinel
+pub const SRCHFS_START: u32 = 0x0000_0001;
+pub const SRCHFS_MATCHPARTIALNAMES: u32 = 0x0000_0002;
+pub const SRCHFS_MATCHDIRS: u32 = 0x0000_0004;
+pub const SRCHFS_MATCHFILES: u32 = 0x0000_0008;
+pub const SRCHFS_SKIPLINKS: u32 = 0x0000_0010;
+pub const SRCHFS_SKIPINVISIBLE: u32 = 0x0000_0020;
+pub const SRCHFS_SKIPPACKAGES: u32 = 0x0000_0040;
+pub const SRCHFS_SKIPINAPPROPRIATE: u32 = 0x0000_0080;
+pub const SRCHFS_NOFOLLOW: u32 = 0x0000_0100;
+pub const SRCHFS_NOFOLLOW_ANY: u32 = 0x0000_0200;
+pub const SRCHFS_NEGATEPARAMS: u32 = 0x8000_0000;
+pub const SRCHFS_VALIDOPTIONSMASK: u32 = 0x8000_03FF;
+pub const FST_EOF: i64 = -1;
+
