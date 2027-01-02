@@ -1,4 +1,5 @@
-//! Stage M67 (`v12.2.0`) — Darwin `work_interval_ctl` (`#499`, `xnu/bsd/sys/work_interval.h`)
+//! Stage M67 (`v12.2.0`) & Wave 24 Track 6 (Phase 145) — Darwin `work_interval_ctl`
+//! (`#499`, `xnu-12377.121.6/bsd/sys/work_interval.h`)
 //! & `kqueue_workloop_ctl` (`#530`, `xnu/bsd/pthread/workqueue_syscalls.h`) Constants.
 
 pub const WORK_INTERVAL_OPERATION_CREATE: u32 = 0x0000_0001;
@@ -39,6 +40,17 @@ pub const WORK_INTERVAL_FLAG_FINISH_AT_DEADLINE: u32 = 0x0000_0040;
 pub const WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID: u32 = 0x0000_0080;
 pub const WORK_INTERVAL_FLAG_ENABLE_TELEMETRY_DATA: u32 = 0x0000_0100;
 
+/// Bitmask of all defined `WORK_INTERVAL_FLAG_*` bits (`0x0000_01FF`).
+pub const WORK_INTERVAL_FLAG_KNOWN_MASK: u32 = WORK_INTERVAL_FLAG_JOINABLE
+    | WORK_INTERVAL_FLAG_GROUP
+    | WORK_INTERVAL_FLAG_UNRESTRICTED
+    | WORK_INTERVAL_FLAG_ENABLE_AUTO_JOIN
+    | WORK_INTERVAL_FLAG_ENABLE_DEFERRED_FINISH
+    | WORK_INTERVAL_FLAG_IGNORED
+    | WORK_INTERVAL_FLAG_FINISH_AT_DEADLINE
+    | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID
+    | WORK_INTERVAL_FLAG_ENABLE_TELEMETRY_DATA;
+
 pub const WORK_INTERVAL_TYPE_MASK: u32 = 0xF000_0000;
 pub const WORK_INTERVAL_TYPE_DEFAULT: u32 = 0x0 << 28;
 pub const WORK_INTERVAL_TYPE_COREAUDIO: u32 = 0x1 << 28;
@@ -50,6 +62,45 @@ pub const WORK_INTERVAL_TYPE_COREMEDIA: u32 = 0x5 << 28;
 pub const WORK_INTERVAL_TYPE_ARKIT: u32 = 0x6 << 28;
 pub const WORK_INTERVAL_TYPE_FRAME_COMPOSITOR: u32 = 0x7 << 28;
 pub const WORK_INTERVAL_TYPE_LAST: u32 = 0xF << 28;
+
+/// Extracts the `WORK_INTERVAL_TYPE_*` field from a `work_interval_create()` flags word.
+#[inline]
+pub const fn work_interval_type_of(flags: u32) -> u32 {
+    flags & WORK_INTERVAL_TYPE_MASK
+}
+
+/// Returns `true` when `ty` is a valid defined `WORK_INTERVAL_TYPE_*` value
+/// (`xnu-12377.121.6/bsd/sys/work_interval.h`).
+#[inline]
+pub const fn is_valid_work_interval_type(ty: u32) -> bool {
+    matches!(
+        ty,
+        WORK_INTERVAL_TYPE_DEFAULT
+            | WORK_INTERVAL_TYPE_COREAUDIO
+            | WORK_INTERVAL_TYPE_COREANIMATION
+            | WORK_INTERVAL_TYPE_CA_CLIENT
+            | WORK_INTERVAL_TYPE_HID_DELIVERY
+            | WORK_INTERVAL_TYPE_COREMEDIA
+            | WORK_INTERVAL_TYPE_ARKIT
+            | WORK_INTERVAL_TYPE_FRAME_COMPOSITOR
+    )
+}
+
+/// Returns `true` if `flags`'s type is allowed to specify `WORK_INTERVAL_FLAG_UNRESTRICTED`
+/// (`COREAUDIO`, `CA_CLIENT`, or `DEFAULT` per `xnu-12377.121.6/bsd/sys/work_interval.h`).
+#[inline]
+pub const fn work_interval_allows_unrestricted(flags: u32) -> bool {
+    matches!(
+        work_interval_type_of(flags),
+        WORK_INTERVAL_TYPE_DEFAULT | WORK_INTERVAL_TYPE_COREAUDIO | WORK_INTERVAL_TYPE_CA_CLIENT
+    )
+}
+
+/// Returns `true` when `op` is a valid `WORK_INTERVAL_OPERATION_*` code (`1..=11`).
+#[inline]
+pub const fn is_valid_work_interval_operation(op: u32) -> bool {
+    op >= WORK_INTERVAL_OPERATION_CREATE && op <= WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID
+}
 
 pub const WORK_INTERVAL_NOTIFICATION_SIZE: usize = 40;
 pub const WORK_INTERVAL_CREATE_PARAMS_SIZE: usize = 16;

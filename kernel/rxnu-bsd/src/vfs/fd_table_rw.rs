@@ -132,7 +132,7 @@ impl FdTable {
             }
             VfsEntry::PosixShm(shm) => {
                 let off = file.offset();
-                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                 let n = shm.read_bytes_at(off, dst, use_hw)?;
                 file.advance_offset(n);
                 Ok(n)
@@ -272,7 +272,7 @@ impl FdTable {
             }
             VfsEntry::PosixShm(shm) => {
                 let off = file.offset();
-                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                 let n = shm.write_bytes_at(off, src, use_hw)?;
                 file.advance_offset(n);
                 Ok(n)

@@ -162,7 +162,7 @@ impl XnuSyscallRouter {
                     return Err(Errno::Einval);
                 }
                 let sr_pages_opt = if global_sr.bundle.is_none() {
-                    Some(proc.vfs.shared_region_vm.lock().export_physical_mappings())
+                    Some(proc.vfs.shared_region_vm.read().export_physical_mappings())
                 } else {
                     None
                 };
@@ -267,7 +267,7 @@ impl XnuSyscallRouter {
                     };
                     let need_install = proc.vfs.shared_region_state.read().mapped_start_address.is_none();
                     if need_install {
-                        let mut sr_vm = proc.vfs.shared_region_vm.lock();
+                        let mut sr_vm = proc.vfs.shared_region_vm.write();
                         let mut tmp_sr = crate::shared_region::SharedRegionState::default();
                         tmp_sr.install_bundle_into(&mut sr_vm, Arc::clone(&bundle))?;
                         drop(sr_vm);

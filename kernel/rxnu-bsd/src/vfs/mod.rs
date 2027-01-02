@@ -292,6 +292,56 @@ impl SyncedSharedRegionState {
     }
 }
 
+pub struct SyncedSharedRegionVm {
+    inner: IrqRwLock<TaskVmSpace>,
+    use_hw_pmap: AtomicBool,
+}
+
+pub struct SyncedSharedRegionVmWriteGuard<'a> {
+    guard: rxnu_hal::sync::IrqRwWriteGuard<'a, TaskVmSpace>,
+    use_hw_pmap: &'a AtomicBool,
+}
+
+impl core::ops::Deref for SyncedSharedRegionVmWriteGuard<'_> {
+    type Target = TaskVmSpace;
+    #[inline]
+    fn deref(&self) -> &Self::Target { &self.guard }
+}
+impl core::ops::DerefMut for SyncedSharedRegionVmWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.guard }
+}
+impl Drop for SyncedSharedRegionVmWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.use_hw_pmap.store(self.guard.uses_hardware_pmap(), Ordering::Release);
+    }
+}
+impl SyncedSharedRegionVm {
+    #[inline]
+    pub fn new(vm: TaskVmSpace) -> Self {
+        let use_hw = vm.uses_hardware_pmap();
+        Self { inner: IrqRwLock::new(vm), use_hw_pmap: AtomicBool::new(use_hw) }
+    }
+    #[inline]
+    pub fn uses_hardware_pmap(&self) -> bool { self.use_hw_pmap.load(Ordering::Acquire) }
+    #[inline]
+    pub fn set_use_hardware_pmap(&self, enabled: bool) {
+        if self.use_hw_pmap.load(Ordering::Acquire) == enabled { return; }
+        let mut g = self.inner.write();
+        g.set_use_hardware_pmap(enabled);
+        self.use_hw_pmap.store(enabled, Ordering::Release);
+    }
+    #[inline]
+    pub fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, TaskVmSpace> { self.inner.read() }
+    #[inline]
+    pub fn write(&self) -> SyncedSharedRegionVmWriteGuard<'_> {
+        SyncedSharedRegionVmWriteGuard { guard: self.inner.write(), use_hw_pmap: &self.use_hw_pmap }
+    }
+    #[inline]
+    pub fn lock(&self) -> SyncedSharedRegionVmWriteGuard<'_> { self.write() }
+}
+
 pub struct RamFs {
     files: IrqRwLock<BTreeMap<String, VfsEntry>>,
     console_capture: SyncedByteBuf,
@@ -363,7 +413,7 @@ pub struct RamFs {
     pub phase40: crate::phase40_hub::Phase40Hub,
     pub phase41: crate::phase41_hub::Phase41Hub,
     pub shared_region_state: SyncedSharedRegionState,
-    pub shared_region_vm: IrqSpinLock<TaskVmSpace>,
+    pub shared_region_vm: SyncedSharedRegionVm,
     pub default_pty: Arc<PtyPair>,
     pub console_pty: Arc<PtyPair>,
     pub vt0_pty: Arc<PtyPair>,
@@ -535,7 +585,7 @@ impl RamFs {
             phase40: crate::phase40_hub::Phase40Hub::new(),
             phase41: crate::phase41_hub::Phase41Hub::new(),
             shared_region_state: SyncedSharedRegionState::new(SharedRegionState::default()),
-            shared_region_vm: IrqSpinLock::new(TaskVmSpace::with_slot(false, 60)),
+            shared_region_vm: SyncedSharedRegionVm::new(TaskVmSpace::with_slot(false, 60)),
             default_pty: pty0,
             console_pty,
             vt0_pty,

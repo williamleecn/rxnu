@@ -9,8 +9,10 @@ use rxnu_bsd::macos_cli_clang_git::{
 use rxnu_bsd::vfs::{FdTable, RamFs, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, SEEK_END};
 use rxnu_hal::sync::snapshot_lock_stats;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+
+static LOCK_STATS_SERIAL: Mutex<()> = Mutex::new(());
 
 fn make_pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect()
@@ -18,6 +20,7 @@ fn make_pattern(len: usize) -> Vec<u8> {
 
 #[test]
 fn ramfs_page_source_8_thread_parallel_reads_zero_spin_and_zero_rw_write() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let vfs = RamFs::new(false);
     let data = make_pattern(16 * 1024);
     vfs.insert_file("/tmp/w22_mmap_fault.bin", data.clone())
@@ -76,6 +79,7 @@ fn ramfs_page_source_8_thread_parallel_reads_zero_spin_and_zero_rw_write() {
 
 #[test]
 fn concurrent_8_thread_pread_uses_shared_rw_read_zero_rw_write() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let vfs = RamFs::new(false);
     let data = make_pattern(8192);
     vfs.insert_file("/tmp/w22_pread.bin", data.clone())
@@ -125,6 +129,7 @@ fn concurrent_8_thread_pread_uses_shared_rw_read_zero_rw_write() {
 
 #[test]
 fn concurrent_8_thread_stat_readdir_read_file_bytes_zero_rw_write() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let vfs = RamFs::new(false);
     let data = make_pattern(4096);
     vfs.insert_file("/tmp/w22_stat_dir/item.bin", data.clone())
@@ -179,6 +184,7 @@ fn concurrent_8_thread_stat_readdir_read_file_bytes_zero_rw_write() {
 
 #[test]
 fn write_pwrite_read_lseek_o_append_and_cache_id_rotation() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let vfs = RamFs::new(false);
     let mut fds = FdTable::new_with_stdio(Arc::clone(&vfs));
     let fd = fds
@@ -218,6 +224,7 @@ fn write_pwrite_read_lseek_o_append_and_cache_id_rotation() {
 
 #[test]
 fn o_trunc_clears_buffer_and_rotates_cache_id() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let vfs = RamFs::new(false);
     vfs.insert_file("/tmp/w22_trunc.bin", make_pattern(2048))
         .expect("insert_file");
@@ -247,6 +254,7 @@ fn o_trunc_clears_buffer_and_rotates_cache_id() {
 
 #[test]
 fn shared_regular_file_shm_writeback_coherence_with_synced_file_buf() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let vfs = RamFs::new(false);
     let initial = vec![0xAAu8; 4096];
     vfs.insert_file("/tmp/w22_shared_shm.bin", initial.clone())

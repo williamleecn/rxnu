@@ -44,9 +44,18 @@ pub const OBJ_TYPE_NX_REAPER: u32 = 0x0011;
 pub const OBJ_TYPE_NX_REAP_LIST: u32 = 0x0012;
 pub const OBJ_TYPE_OMAP_SNAPSHOT: u32 = 0x0013;
 pub const OBJ_TYPE_EFI_JUMPSTART: u32 = 0x0014;
+pub const OBJ_TYPE_FUSION_MIDDLE_TREE: u32 = 0x0015;
+pub const OBJ_TYPE_NX_FUSION_WBC: u32 = 0x0016;
+pub const OBJ_TYPE_NX_FUSION_WBC_LIST: u32 = 0x0017;
+pub const OBJ_TYPE_ER_STATE: u32 = 0x0018;
+pub const OBJ_TYPE_GBITMAP: u32 = 0x0019;
+pub const OBJ_TYPE_GBITMAP_TREE: u32 = 0x001A;
+pub const OBJ_TYPE_GBITMAP_BLOCK: u32 = 0x001B;
+pub const OBJ_TYPE_ER_RECOVERY_BLOCK: u32 = 0x001C;
 pub const OBJ_TYPE_SNAP_META_EXT: u32 = 0x001D;
 pub const OBJ_TYPE_INTEGRITY_META: u32 = 0x001E;
 pub const OBJ_TYPE_FEXT_TREE: u32 = 0x001F;
+pub const OBJ_TYPE_RESERVED_20: u32 = 0x0020;
 
 // Combined Storage + Type Constants (Apple Spec + Legacy Compat)
 pub const OBJECT_TYPE_NX_SUPERBLOCK: u32 = OBJ_EPHEMERAL | OBJ_TYPE_NX_SUPERBLOCK; // 0x8000_0001
@@ -405,3 +414,69 @@ pub const DEFAULT_BLOCK_CACHE_CAPACITY: usize = 512;
 /// Minimum partition size (in 4 KiB blocks) required to format a full native Apple APFS container
 /// (checkpoint desc/data rings + internal pool + bitmaps + metadata + user data).
 pub const MIN_NATIVE_APFS_BLOCKS: u64 = 256;
+
+// Wave 24 Track 3 (Phase 142): Extended Object Types, EFI Jumpstart, Fusion, Reaper & Integrity
+// Combined Storage + Type Constants (Wave 24 additions; low 16 bits match OBJ_TYPE_*)
+pub const OBJECT_TYPE_NX_REAP_LIST: u32 = OBJ_PHYSICAL | OBJ_TYPE_NX_REAP_LIST;
+pub const OBJECT_TYPE_OMAP_SNAPSHOT: u32 = OBJ_PHYSICAL | OBJ_TYPE_OMAP_SNAPSHOT;
+pub const OBJECT_TYPE_EFI_JUMPSTART: u32 = OBJ_PHYSICAL | OBJ_TYPE_EFI_JUMPSTART;
+pub const OBJECT_TYPE_FUSION_MIDDLE_TREE: u32 = OBJ_PHYSICAL | OBJ_TYPE_FUSION_MIDDLE_TREE;
+pub const OBJECT_TYPE_NX_FUSION_WBC: u32 = OBJ_EPHEMERAL | OBJ_TYPE_NX_FUSION_WBC;
+pub const OBJECT_TYPE_NX_FUSION_WBC_LIST: u32 = OBJ_PHYSICAL | OBJ_TYPE_NX_FUSION_WBC_LIST;
+pub const OBJECT_TYPE_ER_STATE: u32 = OBJ_EPHEMERAL | OBJ_TYPE_ER_STATE;
+pub const OBJECT_TYPE_GBITMAP: u32 = OBJ_PHYSICAL | OBJ_TYPE_GBITMAP;
+pub const OBJECT_TYPE_GBITMAP_TREE: u32 = OBJ_PHYSICAL | OBJ_TYPE_GBITMAP_TREE;
+pub const OBJECT_TYPE_GBITMAP_BLOCK: u32 = OBJ_PHYSICAL | OBJ_TYPE_GBITMAP_BLOCK;
+pub const OBJECT_TYPE_ER_RECOVERY_BLOCK: u32 = OBJ_PHYSICAL | OBJ_TYPE_ER_RECOVERY_BLOCK;
+pub const OBJECT_TYPE_SNAP_META_EXT: u32 = OBJ_PHYSICAL | OBJ_TYPE_SNAP_META_EXT;
+pub const OBJECT_TYPE_INTEGRITY_META: u32 = OBJ_PHYSICAL | OBJ_TYPE_INTEGRITY_META;
+pub const OBJECT_TYPE_FEXT_TREE: u32 = OBJ_PHYSICAL | OBJ_TYPE_FEXT_TREE;
+pub const OBJECT_TYPE_RESERVED_20: u32 = OBJ_TYPE_RESERVED_20;
+
+// EFI Jumpstart
+pub const NX_EFI_JUMPSTART_MAGIC: u32 = 0x5244_534A; // 'JSDR' LE
+pub const NX_EFI_JUMPSTART_VERSION: u32 = 1;
+
+// Snapshot & OMAP Snapshot Flags
+pub const OMAP_SNAPSHOT_DELETED: u32 = 0x0000_0001;
+pub const OMAP_SNAPSHOT_REVERTED: u32 = 0x0000_0002;
+pub const SNAP_META_MERGED: u32 = SNAP_META_MERGE_IN_PROGRESS;
+
+// Extent Reference & File Extent Bitfields (preserving existing APFS_KIND_NEW=1, UPDATE=2, DEAD=3)
+pub const APFS_KIND_ANY: u64 = 0;
+pub const APFS_KIND_UPDATE_REFCNT: u64 = 4;
+pub const PEXT_KIND_MASK: u64 = 0xF000_0000_0000_0000;
+pub const PEXT_KIND_SHIFT: u32 = 60;
+pub const J_FILE_EXTENT_LEN_MASK: u64 = FILE_EXTENT_LEN_MASK;
+pub const J_FILE_EXTENT_CRYPTO_FLAG: u64 = 0x0100_0000_0000_0000;
+pub const J_FILE_EXTENT_FLAGS_SHIFT: u32 = 56;
+
+/// Unpacks `(length_bytes, flags)` from a `j_file_extent_val_t.len_and_flags` field.
+#[inline]
+pub const fn apfs_unpack_file_extent_len_flags(len_and_flags: u64) -> (u64, u8) {
+    (
+        len_and_flags & J_FILE_EXTENT_LEN_MASK,
+        (len_and_flags >> J_FILE_EXTENT_FLAGS_SHIFT) as u8,
+    )
+}
+
+/// Unpacks `(length_blocks, kind)` from a `j_phys_ext_val_t.len_and_kind` field.
+#[inline]
+pub const fn apfs_unpack_pext_len_kind(len_and_kind: u64) -> (u64, u8) {
+    (
+        len_and_kind & PEXT_LEN_MASK,
+        ((len_and_kind & PEXT_KIND_MASK) >> PEXT_KIND_SHIFT) as u8,
+    )
+}
+
+// Reaper & Sealed Volume Integrity Meta
+pub const NR_BHM_FLAG: u32 = 0x0000_0001;
+pub const NR_CONTINUE: u32 = 0x0000_0002;
+pub const NRL_INDEX_INVALID: u32 = 0xFFFF_FFFF;
+pub const INTEGRITY_META_VERSION_1: u32 = 1;
+pub const INTEGRITY_META_VERSION_2: u32 = 2;
+pub const APFS_SEAL_BROKEN: u32 = 0x0000_0001;
+
+// Spaceman Cib/Cab Counts
+pub const CI_COUNT_MASK: u32 = 0x000F_FFFF;
+pub const CI_COUNT_RESERVED_MASK: u32 = 0xFFF0_0000;

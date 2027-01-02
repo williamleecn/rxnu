@@ -53,7 +53,7 @@ impl FdTable {
                     if let Some(shm) =
                         crate::macos_cli_clang_git::lookup_shared_regular_file_shm(buf)
                     {
-                        let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                        let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                         shm.zero_existing_tail_from(new_len, use_hw);
                     }
                 }
@@ -78,7 +78,7 @@ impl FdTable {
                 Ok(())
             }
             VfsEntry::PosixShm(shm) => {
-                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                 shm.resize(new_len, use_hw)
             }
             _ => Err(Errno::Einval),

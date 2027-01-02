@@ -642,7 +642,7 @@ impl BsdProcess {
     ) -> Arc<Self> {
         let slot = vfs.alloc_proc_slot();
         if use_hardware_pmap {
-            vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
+            vfs.shared_region_vm.set_use_hardware_pmap(true);
         }
         let task = MachTaskContext::new_with_slot(pid, uid, use_hardware_pmap, slot);
         Self::from_task(pid, ppid, uid, slot, vfs, task)
@@ -659,7 +659,7 @@ impl BsdProcess {
         uid: u32,
         vfs: Arc<RamFs>,
     ) -> BsdResult<Arc<Self>> {
-        vfs.shared_region_vm.lock().set_use_hardware_pmap(true);
+        vfs.shared_region_vm.set_use_hardware_pmap(true);
         let task = MachTaskContext::new_isolated_cr3(pid, uid).map_err(Errno::from_kern_return)?;
         Ok(Self::from_task(pid, ppid, uid, 0, vfs, task))
     }

@@ -174,3 +174,89 @@ pub const DECMPFS_RSRC_TABLE_CACHE_MAX_ENTRIES: usize = 2048;
 pub const DECMPFS_SCRATCH_POOL_CAPACITY: usize = 4;
 pub const DECMPFS_MAX_UNCOMPRESSED: usize = 256 * 1024 * 1024;
 pub const MAX_CLUSTER_READAHEAD_BLOCKS: u32 = 16;
+
+/// Wave 24 Track 3 (Phase 142): TN1150 Journal & Hot Files On-Disk Specification Parity.
+/// `JournalInfoBlock.flags` bitmasks (`hfs_format.h`).
+pub const K_JI_JOURNAL_IN_FS_MASK: u32 = 0x0000_0001;
+pub const K_JI_JOURNAL_ON_OTHER_DEVICE_MASK: u32 = 0x0000_0002;
+pub const K_JI_JOURNAL_NEED_INIT_MASK: u32 = 0x0000_0004;
+
+/// `journal_header` magic (`'JNLx'`), endianness sentinel, size, and default journal buffer size.
+pub const HFS_JOURNAL_HEADER_MAGIC: u32 = 0x4A4E_4C78;
+pub const HFS_JOURNAL_ENDIAN_MAGIC: u32 = 0x1234_5678;
+pub const HFS_JOURNAL_HEADER_SIZE: usize = 44;
+pub const HFS_JOURNAL_DEFAULT_SIZE: u64 = 8 * 1024 * 1024;
+
+/// Hot Files B-Tree (`HotFilesInfo`) magic (`'HFC '`) and version.
+pub const HFS_HOTFILE_MAGIC: u32 = 0x4846_4320;
+pub const HFS_HOTFILE_VERSION: u32 = 1;
+
+/// Parses an on-disk TN1150 `journal_header` (`44` bytes), auto-detecting little- vs. big-endian
+/// byte order via `endian == HFS_JOURNAL_ENDIAN_MAGIC`.
+///
+/// On-disk layout:
+/// - `+0x00`: `magic: u32` (`HFS_JOURNAL_HEADER_MAGIC` = `'JNLx'`)
+/// - `+0x04`: `endian: u32` (`HFS_JOURNAL_ENDIAN_MAGIC` = `0x1234_5678`)
+/// - `+0x08`: `start: u64`
+/// - `+0x10`: `end: u64`
+/// - `+0x18`: `size: u64`
+/// - `+0x20`: `blhdr_size: u32`
+/// - `+0x24`: `checksum: u32`
+/// - `+0x28`: `jhdr_size: u32`
+///
+/// Returns `Some((is_little_endian, start, end, size, jhdr_size))` if valid; returns `None` on
+/// truncated input, invalid magic/endian values, or out-of-bounds ring indices
+/// (`size == 0 || start >= size || end > size`).
+pub fn parse_hfs_journal_header(buf: &[u8]) -> Option<(bool, u64, u64, u64, u32)> {
+    if buf.len() < HFS_JOURNAL_HEADER_SIZE {
+        return None;
+    }
+    let endian_le = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let endian_be = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let is_le = if endian_le == HFS_JOURNAL_ENDIAN_MAGIC {
+        true
+    } else if endian_be == HFS_JOURNAL_ENDIAN_MAGIC {
+        false
+    } else {
+        return None;
+    };
+
+    let read_u32 = |off: usize| -> u32 {
+        let b = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
+        if is_le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let read_u64 = |off: usize| -> u64 {
+        let b = [
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ];
+        if is_le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        }
+    };
+
+    let magic = read_u32(0);
+    if magic != HFS_JOURNAL_HEADER_MAGIC {
+        return None;
+    }
+    let start = read_u64(8);
+    let end = read_u64(16);
+    let size = read_u64(24);
+    let jhdr_size = read_u32(40);
+    if size == 0 || start >= size || end > size {
+        return None;
+    }
+    Some((is_le, start, end, size, jhdr_size))
+}

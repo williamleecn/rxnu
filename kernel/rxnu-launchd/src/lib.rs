@@ -12,7 +12,10 @@ pub mod xpc_wire;
 
 pub use consts::*;
 pub use plist::{parse_launchd_plist_xml, LaunchDaemonSpec, PlistError};
-pub use xpc_wire::{decode_xpc_dictionary, encode_xpc_dictionary, XpcDict, XpcValue};
+pub use xpc_wire::{
+    decode_xpc_dictionary, encode_xpc_dictionary, validate_xpc_v5_frame, xpc_type_name, XpcDict,
+    XpcValue,
+};
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -84,6 +87,29 @@ impl RxLaunchdSupervisor {
     #[inline]
     pub fn is_jobs_empty(&self) -> bool {
         self.active_jobs.load(Ordering::Acquire) == 0
+    }
+
+    /// Returns the number of registered services in the underlying `BootstrapSpace`
+    /// using lock-free/shared read access.
+    #[inline]
+    pub fn service_count(&self) -> usize {
+        self.bootstrap.len()
+    }
+
+    /// Returns `true` if `name` is registered in the underlying `BootstrapSpace`
+    /// using shared `IrqRwLock::read()` access.
+    #[inline]
+    pub fn has_registered_service(&self, name: &str) -> bool {
+        self.bootstrap.contains_service(name)
+    }
+
+    /// Returns the current `DaemonRunState` for `label` using shared `IrqRwLock::read()`
+    /// access (with a lock-free `active_jobs` fast path when empty).
+    pub fn job_state_for_label(&self, label: &str) -> Option<DaemonRunState> {
+        if self.active_jobs.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.jobs.read().get(label).map(|j| j.state)
     }
 
     pub fn list_jobs(&self) -> Vec<ManagedJobStatus> {

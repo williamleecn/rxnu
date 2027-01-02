@@ -19,7 +19,7 @@ impl FdTable {
                     }
                     let total = (logical_len - offset).min(dst.len());
                     let shm_sz = shm.size_bytes() as usize;
-                    let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                    let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                     let shm_part = shm_sz.saturating_sub(offset).min(total);
                     if shm_part > 0 {
                         let _ = shm.read_bytes_at(offset, &mut dst[..shm_part], use_hw)?;
@@ -68,7 +68,7 @@ impl FdTable {
                 crate::vfs::dev_phase34::read_phase_char_dev(&self.vfs, e, offset, dst)
             }
             VfsEntry::PosixShm(shm) => {
-                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                 shm.read_bytes_at(offset, dst, use_hw)
             }
             VfsEntry::Directory(_) => Err(Errno::Eisdir),
@@ -129,7 +129,7 @@ impl FdTable {
                 };
                 drop(g);
                 if let Some(shm) = crate::macos_cli_clang_git::lookup_shared_regular_file_shm(buf) {
-                    let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                    let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                     shm.write_existing_bytes_at(offset, src, use_hw);
                 }
                 rotate_regular_file_cache_id(cache_id);
@@ -157,7 +157,7 @@ impl FdTable {
             VfsEntry::SdhciMmcDev => self.vfs.phase23.sdhci_mmc.write_at(offset, src),
             VfsEntry::PciEduDev => self.vfs.phase24.pci_edu.write_at(offset, src),
             VfsEntry::PosixShm(shm) => {
-                let use_hw = self.vfs.shared_region_vm.lock().uses_hardware_pmap();
+                let use_hw = self.vfs.shared_region_vm.uses_hardware_pmap();
                 shm.write_bytes_at(offset, src, use_hw)
             }
             _ => Err(Errno::Espipe),

@@ -425,10 +425,17 @@ pub const fn ioreturn_name(code: i32) -> &'static str {
     }
 }
 
+
+#[path = "consts_mach_defs.rs"]
+mod consts_mach_defs;
+pub use consts_mach_defs::*;
+
 /// Returns the Darwin MIG subsystem name for a given `msgh_id`.
 pub const fn mig_subsystem_name(msgh_id: i32) -> &'static str {
     match msgh_id {
+        64..=127 => "notify",
         200..=299 => "mach_host",
+        2400..=2499 => "exc",
         400..=499 => "host_priv",
         1000..=1099 => "clock",
         2800..=2899 => "iokit",

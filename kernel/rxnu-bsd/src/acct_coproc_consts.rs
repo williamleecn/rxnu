@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Stage M106 (`v20.1.0`) — BSD `#51 acct(path)` Process Exit Accounting (`struct acct`,
-//! `comp_t` Base-8 Floating Point, `AHZ = 64`), Darwin `#67 oslog_coproc_reg` / `#68 oslog_coproc`
-//! Co-Processor Unified Firehose Bridge, & `sysctl kern.acct_coproc_summary` (`[1, 187]`)
-//! ABI Constants, `comp_t` Codec, and Wire Structures.
+//! Stage M106 (`v20.1.0`) & Wave 24 Track 7 (Phase 146) — BSD `#51 acct(path)` Process Exit
+//! Accounting (`bsd/sys/acct.h`: `struct acct`, `comp_t` Base-8 Floating Point, `AHZ = 64`),
+//! `#55 reboot(int howto)` flags (`bsd/sys/reboot.h` verbatim from `xnu-12377.121.6`),
+//! Darwin `#67 oslog_coproc_reg` / `#68 oslog_coproc` Co-Processor Unified Firehose Bridge,
+//! & `sysctl kern.acct_coproc_summary` (`[1, 187]`) ABI Constants, `comp_t` Codec, and Wire Structures.
 
 /// Darwin BSD syscall `#51 acct(const char *path)`.
 pub const SYS_ACCT: u32 = 51;
+
+/// Darwin BSD syscall `#55 reboot(int howto)`.
+pub const SYS_REBOOT: u32 = 55;
 
 /// Darwin BSD syscall `#67 oslog_coproc_reg(const uuid_t uuid)`.
 pub const SYS_OSLOG_COPROC_REG: u32 = 67;
@@ -49,6 +53,71 @@ pub const ACCT_PATH_MAX_LEN: usize = 1024;
 
 /// 16-bit validation magic (`"AC"` -> `0x4143`) embedded at `[38..40]` of `AcctRecordWire`.
 pub const ACCT_WIRE_MAGIC: u16 = 0x4143;
+
+// ---- Darwin 25 `bsd/sys/reboot.h` (`#55 reboot(int howto)`) flags ----
+
+/// `RB_AUTOBOOT`: flags for system auto-booting itself (`0`).
+pub const RB_AUTOBOOT: i32 = 0;
+
+/// `RB_ASKNAME`: ask for file name to reboot from (`0x01`).
+pub const RB_ASKNAME: i32 = 0x01;
+
+/// `RB_SINGLE`: reboot to single user only (`0x02`).
+pub const RB_SINGLE: i32 = 0x02;
+
+/// `RB_NOSYNC`: don't sync before reboot (`0x04`).
+pub const RB_NOSYNC: i32 = 0x04;
+
+/// `RB_HALT`: don't reboot, just halt (`0x08`).
+pub const RB_HALT: i32 = 0x08;
+
+/// `RB_INITNAME`: name given for `/etc/init` (`0x10`).
+pub const RB_INITNAME: i32 = 0x10;
+
+/// `RB_DFLTROOT`: use compiled-in rootdev (`0x20`).
+pub const RB_DFLTROOT: i32 = 0x20;
+
+/// `RB_ALTBOOT`: use `/boot.old` vs `/boot` (`0x40`).
+pub const RB_ALTBOOT: i32 = 0x40;
+
+/// `RB_UNIPROC`: don't start slaves (`0x80`).
+pub const RB_UNIPROC: i32 = 0x80;
+
+/// `RB_SAFEBOOT`: booting safe (`0x100`).
+pub const RB_SAFEBOOT: i32 = 0x100;
+
+/// `RB_UPSDELAY`: delays restart by 5 minutes (`0x200`).
+pub const RB_UPSDELAY: i32 = 0x200;
+
+/// `RB_QUICK`: quick and ungraceful reboot with file system caches flushed (`0x400`).
+pub const RB_QUICK: i32 = 0x400;
+
+/// `RB_PANIC`: panic the kernel (`0x800`).
+pub const RB_PANIC: i32 = 0x800;
+
+/// `RB_PANIC_ZPRINT`: add zprint info to panic string (`0x1000`).
+pub const RB_PANIC_ZPRINT: i32 = 0x1000;
+
+/// `RB_PANIC_FORCERESET`: do force-reset panic (`0x2000`).
+pub const RB_PANIC_FORCERESET: i32 = 0x2000;
+
+/// Returns `true` if `howto` requests halting the system (`RB_HALT`).
+#[inline]
+pub const fn reboot_howto_halts(howto: i32) -> bool {
+    (howto & RB_HALT) != 0
+}
+
+/// Returns `true` if `howto` skips filesystem sync prior to reboot/halt (`RB_NOSYNC`).
+#[inline]
+pub const fn reboot_howto_skips_sync(howto: i32) -> bool {
+    (howto & RB_NOSYNC) != 0
+}
+
+/// Returns `true` if `howto` requests a kernel panic (`RB_PANIC`).
+#[inline]
+pub const fn reboot_howto_is_panic(howto: i32) -> bool {
+    (howto & RB_PANIC) != 0
+}
 
 /// Fixed byte length of a co-processor firmware `uuid_t` (`16` bytes).
 pub const COPROC_UUID_LEN: usize = 16;

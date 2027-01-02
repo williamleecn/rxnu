@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Stage M112 (`v21.2.0`) — Darwin Generic VFS `#165 quotactl` (`QCMD` / `dqblk` UID/GID Quota
-//! Governance), `#196 getdirentries` / `#222 getdirentriesattr`, `#226 delete` & `#205 undelete`
-//! Whiteout Recovery, & `sysctl kern.vfs_quota_summary` (`[1, 193]`) ABI Constants & Wire Codecs.
+//! Stage M112 (`v21.2.0`) & Wave 24 Track 7 (Phase 146) — Darwin Generic VFS `#165 quotactl`
+//! (`bsd/sys/quota.h`: `QCMD` / `dqblk` UID/GID Quota Governance), `bsd/sys/ioccom.h` ioctl
+//! encoding helpers, `bsd/sys/poll.h` poll event masks, `bsd/sys/file_internal.h` `DTYPE_*`
+//! descriptor types, `#196 getdirentries` / `#222 getdirentriesattr`, `#226 delete` &
+//! `#205 undelete` Whiteout Recovery, & `sysctl kern.vfs_quota_summary` (`[1, 193]`).
 
 /// Darwin BSD syscall `#165 quotactl(const char *path, int cmd, int uid, caddr_t arg)`.
 pub const SYS_QUOTACTL: u32 = 165;
@@ -28,6 +30,14 @@ pub const SYS_DELETE_NUM: u32 = SYS_DELETE;
 pub const KERN_VFS_QUOTA_SUMMARY_OID: i32 = 193;
 pub const CTL_KERN_VFS_QUOTA_SUMMARY: i32 = KERN_VFS_QUOTA_SUMMARY_OID;
 
+// ---- Darwin 25 `bsd/sys/quota.h` constants ----
+
+/// Default inode quota grace time (`7 * 24 * 60 * 60` seconds = 1 week).
+pub const MAX_IQ_TIME: u32 = 7 * 24 * 60 * 60;
+
+/// Default disk byte quota grace time (`7 * 24 * 60 * 60` seconds = 1 week).
+pub const MAX_DQ_TIME: u32 = 7 * 24 * 60 * 60;
+
 /// Darwin quota subject type (`xnu/bsd/sys/quota.h`): per-UID user quota (`0`).
 pub const USRQUOTA: i32 = 0;
 
@@ -36,6 +46,12 @@ pub const GRPQUOTA: i32 = 1;
 
 /// Total supported Darwin quota classes (`USRQUOTA` and `GRPQUOTA`).
 pub const MAXQUOTAS: usize = 2;
+
+/// Mask extracting the quota subcommand (type) from a `quotactl` `cmd` integer (`0x00ff`).
+pub const SUBCMDMASK: i32 = 0x00ff;
+
+/// Bit shift separating the major `Q_*` command from the quota subcommand (`8`).
+pub const SUBCMDSHIFT: u32 = 8;
 
 /// `quotactl` major command (`xnu/bsd/sys/quota.h`): enable quotas (`0x0100`).
 pub const Q_QUOTAON: i32 = 0x0100;
@@ -58,17 +74,217 @@ pub const Q_SYNC: i32 = 0x0600;
 /// `quotactl` major command (`xnu/bsd/sys/quota.h`): query active quota enablement status (`0x0700`).
 pub const Q_QUOTASTAT: i32 = 0x0700;
 
+/// Quota hash file format version (`QF_VERSION = 1`).
+pub const QF_VERSION: u32 = 1;
+
+/// Quota hash file header tag string (`QF_STRING_TAG`).
+pub const QF_STRING_TAG: &str = "QUOTA HASH FILE";
+
+/// `quotafile.qf_qflags`: `Q_QUOTAON` in progress (`0x01`).
+pub const QTF_OPENING: u8 = 0x01;
+
+/// `quotafile.qf_qflags`: `Q_QUOTAOFF` in progress (`0x02`).
+pub const QTF_CLOSING: u8 = 0x02;
+
+/// `quotafile.qf_qflags`: waiting for quota state transition (`0x04`).
+pub const QTF_WANTED: u8 = 0x04;
+
+/// `dquot.dq_lflags`: this quota locked (no modifications, `0x01`).
+pub const DQ_LLOCK: u16 = 0x01;
+
+/// `dquot.dq_lflags`: wakeup on unlock (`0x02`).
+pub const DQ_LWANT: u16 = 0x02;
+
+/// `dquot.dq_flags`: this quota modified since read (`0x01`).
+pub const DQ_MOD: u16 = 0x01;
+
+/// `dquot.dq_flags`: no limits here, just usage (`0x02`).
+pub const DQ_FAKE: u16 = 0x02;
+
+/// `dquot.dq_flags`: has been warned about block limit (`0x04`).
+pub const DQ_BLKS: u16 = 0x04;
+
+/// `dquot.dq_flags`: has been warned about inode limit (`0x08`).
+pub const DQ_INODS: u16 = 0x08;
+
 /// Encodes a Darwin `QCMD(cmd, type)` composite `#165 quotactl` command integer.
 #[inline]
 pub const fn qcmd(cmd: i32, qtype: i32) -> i32 {
-    (cmd & !0xFF) | (qtype & 0xFF)
+    (cmd & !SUBCMDMASK) | (qtype & SUBCMDMASK)
 }
 
 /// Splits a composite Darwin `QCMD(cmd, type)` integer into `(cmd, qtype)`.
 #[inline]
 pub const fn split_qcmd(full_cmd: i32) -> (i32, i32) {
-    (full_cmd & !0xFF, full_cmd & 0xFF)
+    (full_cmd & !SUBCMDMASK, full_cmd & SUBCMDMASK)
 }
+
+/// Alias for [`split_qcmd`]: splits a composite Darwin `QCMD` into `(cmd, qtype)`.
+#[inline]
+pub const fn qcmd_split(full_cmd: i32) -> (i32, i32) {
+    split_qcmd(full_cmd)
+}
+
+// ---- Darwin 25 `bsd/sys/ioccom.h` ioctl encoding constants & helpers ----
+
+/// Parameter length mask in bits `[16..29]` (13 bits, `0x1fff`).
+pub const IOCPARM_MASK: u64 = 0x1fff;
+
+/// Maximum ioctl argument size (`IOCPARM_MASK + 1 = 8192` bytes, `xnu/bsd/sys/ioccom.h`).
+pub const IOCPARM_MAX: usize = (IOCPARM_MASK + 1) as usize;
+
+/// No parameters (`_IO`).
+pub const IOC_VOID: u64 = 0x2000_0000;
+
+/// Copy parameters out (`_IOR`).
+pub const IOC_OUT: u64 = 0x4000_0000;
+
+/// Copy parameters in (`_IOW`).
+pub const IOC_IN: u64 = 0x8000_0000;
+
+/// Copy parameters in and out (`_IOWR`).
+pub const IOC_INOUT: u64 = IOC_IN | IOC_OUT;
+
+/// Direction bit mask (`IOC_VOID | IOC_OUT | IOC_IN`).
+pub const IOC_DIRMASK: u64 = 0xe000_0000;
+
+/// Encodes a Darwin `_IOC(inout, group, num, size)` ioctl request number.
+#[inline]
+pub const fn darwin_ioc(inout: u64, group: u8, num: u8, size: usize) -> u64 {
+    inout | (((size as u64) & IOCPARM_MASK) << 16) | ((group as u64) << 8) | (num as u64)
+}
+
+/// Encodes a Darwin `_IO(group, num)` ioctl request number (no parameter).
+#[inline]
+pub const fn darwin_io(group: u8, num: u8) -> u64 {
+    darwin_ioc(IOC_VOID, group, num, 0)
+}
+
+/// Encodes a Darwin `_IOR(group, num, size)` ioctl request number (read from kernel).
+#[inline]
+pub const fn darwin_ior(group: u8, num: u8, size: usize) -> u64 {
+    darwin_ioc(IOC_OUT, group, num, size)
+}
+
+/// Encodes a Darwin `_IOW(group, num, size)` ioctl request number (write to kernel).
+#[inline]
+pub const fn darwin_iow(group: u8, num: u8, size: usize) -> u64 {
+    darwin_ioc(IOC_IN, group, num, size)
+}
+
+/// Encodes a Darwin `_IOWR(group, num, size)` ioctl request number (bidirectional).
+#[inline]
+pub const fn darwin_iowr(group: u8, num: u8, size: usize) -> u64 {
+    darwin_ioc(IOC_INOUT, group, num, size)
+}
+
+/// Extracts the parameter byte length from a Darwin ioctl request (`IOCPARM_LEN`).
+#[inline]
+pub const fn darwin_iocparm_len(cmd: u64) -> usize {
+    ((cmd >> 16) & IOCPARM_MASK) as usize
+}
+
+/// Extracts the ioctl group byte from a Darwin ioctl request (`IOCGROUP`).
+#[inline]
+pub const fn darwin_iocgroup(cmd: u64) -> u8 {
+    ((cmd >> 8) & 0xff) as u8
+}
+
+/// Masks out the parameter length bits of a Darwin ioctl request (`IOCBASECMD`).
+#[inline]
+pub const fn darwin_iocbasecmd(cmd: u64) -> u64 {
+    cmd & !(IOCPARM_MASK << 16)
+}
+
+// ---- Darwin 25 `bsd/sys/poll.h` event masks ----
+
+/// Any readable data available (`0x0001`).
+pub const POLLIN: i16 = 0x0001;
+
+/// OOB/Urgent readable data (`0x0002`).
+pub const POLLPRI: i16 = 0x0002;
+
+/// File descriptor is writeable (`0x0004`).
+pub const POLLOUT: i16 = 0x0004;
+
+/// Non-OOB/URG data available (`0x0040`).
+pub const POLLRDNORM: i16 = 0x0040;
+
+/// No write type differentiation (`POLLOUT`).
+pub const POLLWRNORM: i16 = POLLOUT;
+
+/// OOB/Urgent readable data (`0x0080`).
+pub const POLLRDBAND: i16 = 0x0080;
+
+/// OOB/Urgent data can be written (`0x0100`).
+pub const POLLWRBAND: i16 = 0x0100;
+
+/// File may have been extended (`0x0200`).
+pub const POLLEXTEND: i16 = 0x0200;
+
+/// File attributes may have changed (`0x0400`).
+pub const POLLATTRIB: i16 = 0x0400;
+
+/// (Un)link/rename may have happened (`0x0800`).
+pub const POLLNLINK: i16 = 0x0800;
+
+/// File's contents may have changed (`0x1000`).
+pub const POLLWRITE: i16 = 0x1000;
+
+/// Some poll error occurred (`0x0008`).
+pub const POLLERR: i16 = 0x0008;
+
+/// File descriptor was "hung up" (`0x0010`).
+pub const POLLHUP: i16 = 0x0010;
+
+/// Requested events invalid (`0x0020`).
+pub const POLLNVAL: i16 = 0x0020;
+
+/// Standard POSIX/Darwin poll event mask (`POLLSTANDARD`).
+pub const POLLSTANDARD: i16 = POLLIN
+    | POLLPRI
+    | POLLOUT
+    | POLLRDNORM
+    | POLLRDBAND
+    | POLLWRBAND
+    | POLLERR
+    | POLLHUP
+    | POLLNVAL;
+
+// ---- Darwin 25 `bsd/sys/file_internal.h` descriptor `file_type_t` values ----
+
+/// Descriptor type: vnode / file (`DTYPE_VNODE = 1`).
+pub const DTYPE_VNODE: u32 = 1;
+
+/// Descriptor type: socket (`DTYPE_SOCKET = 2`).
+pub const DTYPE_SOCKET: u32 = 2;
+
+/// Descriptor type: POSIX shared memory (`DTYPE_PSXSHM = 3`).
+pub const DTYPE_PSXSHM: u32 = 3;
+
+/// Descriptor type: POSIX semaphore (`DTYPE_PSXSEM = 4`).
+pub const DTYPE_PSXSEM: u32 = 4;
+
+/// Descriptor type: kqueue (`DTYPE_KQUEUE = 5`).
+pub const DTYPE_KQUEUE: u32 = 5;
+
+/// Descriptor type: pipe (`DTYPE_PIPE = 6`).
+pub const DTYPE_PIPE: u32 = 6;
+
+/// Descriptor type: fsevents (`DTYPE_FSEVENTS = 7`).
+pub const DTYPE_FSEVENTS: u32 = 7;
+
+/// Descriptor type: AppleTalk, obsolete (`DTYPE_ATALK = 8`).
+pub const DTYPE_ATALK: u32 = 8;
+
+/// Descriptor type: networking policy (`DTYPE_NETPOLICY = 9`).
+pub const DTYPE_NETPOLICY: u32 = 9;
+
+/// Descriptor type: Skywalk channel (`DTYPE_CHANNEL = 10`).
+pub const DTYPE_CHANNEL: u32 = 10;
+
+/// Descriptor type: Skywalk nexus (`DTYPE_NEXUS = 11`).
+pub const DTYPE_NEXUS: u32 = 11;
 
 /// Canonical wire byte length of a 64-byte Darwin 64-bit `dqblk` (`DqBlk64Wire`) payload.
 pub const DQBLK64_WIRE_LEN: usize = 64;
