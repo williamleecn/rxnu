@@ -12,13 +12,15 @@ pub(crate) fn sleep_until_deadline_or_signal(deadline_ns: u64, proc: &BsdProcess
         if proc.vfs.poll_console_serial_rx() > 0 {
             exit_reap::note_cross_proc_signal_posted();
         }
-        if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid)
-            || sigsuspend_temp_mask_for_thread(proc.pid, cur_tid).is_some_and(|eff| {
-                let sigs = proc.signals.lock();
-                (sigs.pending_mask & !eff) != 0
-                    || crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
-                        .has_thread_pending_signal(proc.pid, cur_tid, eff)
-            })
+        if (proc.may_have_deliverable_signal_lockfree()
+            && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid))
+            || (proc.may_have_deliverable_signal_lockfree()
+                && sigsuspend_temp_mask_for_thread(proc.pid, cur_tid).is_some_and(|eff| {
+                    let sigs = proc.signals.lock();
+                    (sigs.pending_mask & !eff) != 0
+                        || crate::macos_cli_go_py::GLOBAL_MACOS_CLI_GO_PY_PARITY
+                            .has_thread_pending_signal(proc.pid, cur_tid, eff)
+                }))
         {
             return true;
         }
@@ -32,7 +34,7 @@ pub(crate) fn deliver_sync_self_signal_on_ok0(
     cur_tid: u64,
     frame: &SyscallFrame,
 ) -> Option<SyscallAction> {
-    if !proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+    if !proc.may_have_deliverable_signal_lockfree() || !proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
         return None;
     }
     match proc.signals.lock().take_next_disposition_for_thread(proc.pid, cur_tid) {

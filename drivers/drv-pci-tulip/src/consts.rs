@@ -241,3 +241,7 @@ pub const RDES0_FL_MASK: u32 = 0x3FFF_0000;
 pub const RDES1_RER: u32 = 1 << 25;
 pub const RDES1_RCH: u32 = 1 << 24;
 pub const RDES1_RBS1_MASK: u32 = 0x0000_07FF;
+
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

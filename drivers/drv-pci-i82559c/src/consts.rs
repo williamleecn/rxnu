@@ -253,3 +253,7 @@ pub const IOREG_I82559C_CLASS: &str = "AppleIntel8255xEthernet";
 pub const IOREG_I82559C_DRIVER_NAME: &str = "drv-pci-i82559c";
 pub const IOREG_I82559C_BUNDLE_ID: &str = "com.rxnu.driver.AppleIntel8255xEthernet";
 pub const IOREG_I82559C_TRANSPORT: &str = "PCIe-Bus5-MMIO-DMA-Intel82559C";
+
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

@@ -25,7 +25,7 @@ pub(crate) fn handle_nanosleep_or_semwait_syscall(
     } else {
         10_000_000
     };
-    if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+    if proc.may_have_deliverable_signal_lockfree() && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
         return deliver_pending_signal_or_eintr(&proc, frame);
     }
     let deadline = monotonic_ns().saturating_add(wait_ns);
@@ -297,7 +297,7 @@ pub(crate) fn try_park_post_syscall_retry(
         && !msg_dontwait
         && proc.fds.read().is_blocking_stream_fd(frame.arg0_rdi as i32)
     {
-        if proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
+        if proc.may_have_deliverable_signal_lockfree() && proc.signals.lock().has_deliverable_for_thread(proc.pid, cur_tid) {
             if let Some(sched) = GLOBAL_PREEMPT_SCHED.lock().as_mut() {
                 let cur = sched.active_idx();
                 sched.tasks[cur].io_wait_deadline_ns = None;

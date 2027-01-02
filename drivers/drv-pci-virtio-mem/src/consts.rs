@@ -210,3 +210,6 @@ pub const IOREG_VIRTIO_MEM_CLASS: &str = "AppleVirtIOMemController";
 pub const IOREG_VIRTIO_MEM_DRIVER_NAME: &str = "drv-pci-virtio-mem";
 pub const IOREG_VIRTIO_MEM_BUNDLE_ID: &str = "com.rxnu.driver.AppleVirtIOMemController";
 pub const IOREG_VIRTIO_MEM_TRANSPORT: &str = "PCIe-Bus3-VirtIO1.2-BAR4-SubBlock-MemoryHotplug";
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

@@ -10,6 +10,8 @@ extern crate alloc;
 
 pub mod iographics_bridge;
 pub mod iographics_consts;
+pub mod consts_spec_w29;
+pub use consts_spec_w29::*;
 pub mod scanout_mirror;
 pub mod vt100_console;
 pub use iographics_bridge::{

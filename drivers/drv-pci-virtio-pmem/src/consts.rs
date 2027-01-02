@@ -201,3 +201,6 @@ pub const IOREG_VIRTIO_PMEM_TRANSPORT: &str = "PCIe-Bus4-VirtIO1.2-BAR4-ByteAddr
 #[path = "consts_p65.rs"]
 mod consts_p65;
 pub use self::consts_p65::*;
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

@@ -9,6 +9,9 @@
 #[path = "consts_p64.rs"]
 mod consts_p64;
 pub use self::consts_p64::*;
+#[path = "consts_spec_w29.rs"]
+pub mod consts_spec_w29;
+pub use self::consts_spec_w29::*;
 
 /// Apple Inc. PCI Vendor ID (`106b:003f`).
 pub const OHCI_PCI_VENDOR_ID: u16 = 0x106B;

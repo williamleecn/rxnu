@@ -346,7 +346,7 @@ pub(crate) fn handle_psynch_trap(num: u32, frame: &SyscallFrame) -> SyscallActio
                     let _ = proc.psynch.mutex_drop(npmtx, mgen, ugen);
                 }
             }
-            if proc.signals.lock().has_thread_targeted_deliverable(proc.pid, tid) {
+            if crate::macos_cli_go_py::has_any_thread_pending_signal_globally() && proc.signals.lock().has_thread_targeted_deliverable(proc.pid, tid) {
                 if woke_mtx_waiter {
                     if let Some(sched) = g.as_ref() {
                         sched.notify_idle_aps_if_ready();

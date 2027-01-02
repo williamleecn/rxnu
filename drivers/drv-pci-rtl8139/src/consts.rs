@@ -329,3 +329,7 @@ impl Rtl8139Telemetry {
         }
     }
 }
+
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

@@ -14,6 +14,9 @@ use rxnu_boot_proto::{
 pub const XNU_BOOT_LINE_LENGTH: usize = 1024;
 pub const K_BOOT_ARGS_VERSION2: u16 = 2;
 
+pub mod consts_boot_args;
+pub use consts_boot_args::*;
+
 /// Mirrors `Boot_VideoV1` in `xnu/pexpert/pexpert/i386/boot.h`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

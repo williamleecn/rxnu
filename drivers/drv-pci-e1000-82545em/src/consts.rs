@@ -266,3 +266,7 @@ pub const IOREG_EM82545_CLASS: &str = "AppleIntel8254XEthernet";
 pub const IOREG_EM82545_DRIVER_NAME: &str = "drv-pci-e1000-82545em";
 pub const IOREG_EM82545_BUNDLE_ID: &str = "com.rxnu.driver.AppleIntel8254XEthernet";
 pub const IOREG_EM82545_TRANSPORT: &str = "PCIe-Bus7-MMIO-DMA-Intel82545EM";
+
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

@@ -40,7 +40,8 @@ impl SchedulerInner {
                     } else if is_sigwait {
                         wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, raw_rax, t.ctx.rdi)
                     } else {
-                        t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
+                        t.proc.may_have_deliverable_signal_lockfree()
+                            && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
                     };
                     let (mach_rcv_ready, next_mk_dl) = if !sig_ready && is_mach_rcv {
                         let rp = rxnu_mach::PortName(t.ctx.r8 as u32);
@@ -104,7 +105,7 @@ impl SchedulerInner {
                     }
                 }
                 SchedProcState::BlockedPsynch { is_cv: true, uaddr, deadline_ns } => {
-                    if any_sig_globally
+                    if crate::macos_cli_go_py::has_any_thread_pending_signal_globally()
                         && t.proc.signals.lock().has_thread_targeted_deliverable(t.proc.pid, t.tid)
                     {
                         crate::psynch::global_psynch_detach_thread(t.tid, Some(uaddr), false);
@@ -139,7 +140,7 @@ impl SchedulerInner {
                 }
                 SchedProcState::BlockedUlock { deadline_ns, no_errno, interruptible, .. } => {
                     if interruptible
-                        && any_sig_globally
+                        && t.proc.may_have_deliverable_signal_lockfree()
                         && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid)
                     {
                         ulock_turnstile::detach_turnstile_thread(t.tid, false);
@@ -291,8 +292,10 @@ impl SchedulerInner {
                     (matches!(t.state, SchedProcState::SleepingUntilNs(_))
                         && wait_sig::task_has_sigsuspend_wake(&t.proc, t.tid, t.ctx.rax & 0xFFFF_FFFF, t.ctx.rdi))
                         || (matches!(t.state, SchedProcState::BlockedUlock { interruptible: true, .. })
+                            && t.proc.may_have_deliverable_signal_lockfree()
                             && t.proc.signals.lock().has_deliverable_for_thread(t.proc.pid, t.tid))
                         || (matches!(t.state, SchedProcState::BlockedPsynch { is_cv: true, .. })
+                            && crate::macos_cli_go_py::has_any_thread_pending_signal_globally()
                             && t.proc.signals.lock().has_thread_targeted_deliverable(t.proc.pid, t.tid))
                 }) {
                     note_sched_async_wake();

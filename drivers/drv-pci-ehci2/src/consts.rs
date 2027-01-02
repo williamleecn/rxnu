@@ -181,3 +181,6 @@ pub const IOREG_EHCI2_TRANSPORT: &str = "PCIe-MMIO-DMA-EHCI2";
 #[path = "consts_wire_p64.rs"]
 mod consts_wire_p64;
 pub use consts_wire_p64::*;
+#[path = "consts_spec_w29.rs"]
+pub mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

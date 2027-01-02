@@ -594,3 +594,7 @@ pub use self::consts_time_debug::*;
 #[path = "consts_kern_sched_vm.rs"]
 mod consts_kern_sched_vm;
 pub use self::consts_kern_sched_vm::*;
+
+#[path = "consts_exc_resource_perf.rs"]
+mod consts_exc_resource_perf;
+pub use self::consts_exc_resource_perf::*;

@@ -191,3 +191,6 @@ pub const IOREG_CXL_TYPE3_CLASS: &str = "AppleIntelCxlType3Controller";
 pub const IOREG_CXL_TYPE3_DRIVER_NAME: &str = "drv-pci-cxl-type3";
 pub const IOREG_CXL_TYPE3_BUNDLE_ID: &str = "com.rxnu.driver.AppleIntelCxlType3Controller";
 pub const IOREG_CXL_TYPE3_TRANSPORT: &str = "PCIe-Bus2-CXL2.0-Type3-BAR2-Mailbox-HDM-DOE";
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;

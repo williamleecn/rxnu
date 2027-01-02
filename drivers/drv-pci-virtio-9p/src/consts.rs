@@ -206,3 +206,6 @@ pub const IOREG_VIRTIO_9P_CLASS: &str = "AppleVirtIO9PTransport";
 pub const IOREG_VIRTIO_9P_DRIVER_NAME: &str = "drv-pci-virtio-9p";
 pub const IOREG_VIRTIO_9P_BUNDLE_ID: &str = "com.rxnu.driver.AppleVirtIO9PTransport";
 pub const IOREG_VIRTIO_9P_TRANSPORT: &str = "PCIe-Bus8-VirtIO1.2-BAR4-9P2000.L-IPC";
+#[path = "consts_spec_w29.rs"]
+mod consts_spec_w29;
+pub use self::consts_spec_w29::*;
