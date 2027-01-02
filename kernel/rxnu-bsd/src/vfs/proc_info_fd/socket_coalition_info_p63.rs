@@ -106,7 +106,7 @@ impl RamFs {
             if let Some(entry) = entry_opt {
                 let maybe_uuid = match entry {
                     VfsEntry::RegularFile { buf, .. } => {
-                        let g = buf.lock();
+                        let g = buf.read();
                         let cap = g.len().min(65_536);
                         self.uuid_policy.extract_macho_lc_uuid(&g[..cap])
                     }

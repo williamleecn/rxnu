@@ -195,3 +195,46 @@ pub struct SigsuspendInspectionRecord {
     pub saved_mask: u32,
     pub effective_temp_mask: u32,
 }
+
+// Darwin 25 `bsd/sys/time.h` interval timers (`getitimer` / `setitimer`)
+pub const ITIMER_REAL: i32 = 0;
+pub const ITIMER_VIRTUAL: i32 = 1;
+pub const ITIMER_PROF: i32 = 2;
+
+// Darwin 25 `bsd/sys/time.h` (`xnu-12377.121.6`) `struct timezone.tz_dsttime` values
+pub const DST_NONE: i32 = 0;
+pub const DST_USA: i32 = 1;
+pub const DST_AUST: i32 = 2;
+pub const DST_WET: i32 = 3;
+pub const DST_MET: i32 = 4;
+pub const DST_EET: i32 = 5;
+pub const DST_CAN: i32 = 6;
+
+// Darwin 25 `clockid_t` identifiers (macOS `<time.h>`)
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC_RAW: i32 = 4;
+pub const CLOCK_MONOTONIC_RAW_APPROX: i32 = 5;
+pub const CLOCK_MONOTONIC: i32 = 6;
+pub const CLOCK_UPTIME_RAW: i32 = 8;
+pub const CLOCK_UPTIME_RAW_APPROX: i32 = 9;
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 12;
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+
+/// Scale factor used by `TIMEVAL_TO_TIMESPEC` / `TIMESPEC_TO_TIMEVAL` (`bsd/sys/time.h`).
+pub const TIMEVAL_TO_TIMESPEC_NSEC_SCALE: i64 = 1_000;
+
+/// Returns `true` if `clk` is a valid Darwin 25 `clockid_t` identifier.
+#[inline]
+pub const fn is_valid_darwin_clock_id(clk: i32) -> bool {
+    matches!(
+        clk,
+        CLOCK_REALTIME
+            | CLOCK_MONOTONIC_RAW
+            | CLOCK_MONOTONIC_RAW_APPROX
+            | CLOCK_MONOTONIC
+            | CLOCK_UPTIME_RAW
+            | CLOCK_UPTIME_RAW_APPROX
+            | CLOCK_PROCESS_CPUTIME_ID
+            | CLOCK_THREAD_CPUTIME_ID
+    )
+}

@@ -4,17 +4,32 @@
 
 use super::*;
 
+pub struct SyncedFileBuf(IrqRwLock<Vec<u8>>);
+
+impl SyncedFileBuf {
+    #[inline]
+    pub const fn new(v: Vec<u8>) -> Self { Self(IrqRwLock::new(v)) }
+    #[inline]
+    pub fn arc(v: Vec<u8>) -> Arc<Self> { Arc::new(Self::new(v)) }
+    #[inline]
+    pub fn read(&self) -> rxnu_hal::sync::IrqRwReadGuard<'_, Vec<u8>> { self.0.read() }
+    #[inline]
+    pub fn write(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, Vec<u8>> { self.0.write() }
+    #[inline]
+    pub fn lock(&self) -> rxnu_hal::sync::IrqRwWriteGuard<'_, Vec<u8>> { self.0.write() }
+}
+
 pub struct RamFsPageSource {
     pub(super) cache_id: Arc<AtomicU64>,
-    pub(super) buf: Arc<IrqSpinLock<Vec<u8>>>,
+    pub(super) buf: Arc<SyncedFileBuf>,
 }
 
 impl FilePageSource for RamFsPageSource {
     fn cache_id(&self) -> u64 { self.cache_id.load(Ordering::Acquire) }
-    fn file_len(&self) -> u64 { self.buf.lock().len() as u64 }
+    fn file_len(&self) -> u64 { self.buf.read().len() as u64 }
 
     fn read_at(&self, file_offset: u64, dst: &mut [u8]) -> Result<usize, KernReturn> {
-        let g = self.buf.lock();
+        let g = self.buf.read();
         let off = file_offset as usize;
         if off >= g.len() || dst.is_empty() { return Ok(0); }
         let take = (g.len() - off).min(dst.len());
@@ -224,7 +239,7 @@ impl FilePageSource for NativeApfsPageSource {
 
 #[derive(Clone)]
 pub enum VfsEntry {
-    RegularFile { path: String, buf: Arc<IrqSpinLock<Vec<u8>>>, cache_id: Arc<AtomicU64>, mode: u16 },
+    RegularFile { path: String, buf: Arc<SyncedFileBuf>, cache_id: Arc<AtomicU64>, mode: u16 },
     StreamingApfsFile { path: String, source: Arc<dyn FilePageSource>, mode: u16 },
     Symlink { path: String, target: String },
     Directory(String),

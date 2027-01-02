@@ -21,6 +21,18 @@ use alloc::vec::Vec;
 /// Exact 4-byte signature `"\323\0\0"` (`[0xD3, 0x00, 0x00, 0x00]`, LE `0x0000_00D3`).
 pub const OS_SERIALIZE_BINARY_SIGNATURE: [u8; 4] = [0xD3, 0x00, 0x00, 0x00];
 
+/// Darwin 25 `kOSSerializeBinarySignature` (`"\323\0\0"`) as little-endian `u32`.
+pub const K_OS_SERIALIZE_BINARY_SIGNATURE: u32 = 0x0000_00D3;
+
+/// Darwin 25 `kOSSerializeIndexedBinarySignature` (`0x0000_00D4`) from `OSSerializeBinary.h`.
+pub const K_OS_SERIALIZE_INDEXED_BINARY_SIGNATURE: u32 = 0x0000_00D4;
+
+/// Returns `true` if `bytes` begins with the 4-byte `OSSerializeBinary` (`0x0000_00D3`) header.
+#[inline]
+pub fn is_binary_osserialize_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == OS_SERIALIZE_BINARY_SIGNATURE
+}
+
 pub const K_OS_SERIALIZE_DICTIONARY: u32 = 0x0100_0000;
 pub const K_OS_SERIALIZE_ARRAY: u32 = 0x0200_0000;
 pub const K_OS_SERIALIZE_SET: u32 = 0x0300_0000;
@@ -34,6 +46,8 @@ pub const K_OS_SERIALIZE_OBJECT: u32 = 0x0C00_0000;
 pub const K_OS_SERIALIZE_TYPE_MASK: u32 = 0x7F00_0000;
 pub const K_OS_SERIALIZE_DATA_MASK: u32 = 0x00FF_FFFF;
 pub const K_OS_SERIALIZE_END_COLLECTION: u32 = 0x8000_0000;
+/// Alias for bit 31 (`0x8000_0000`) matching the high flag bit in `OSSerializeBinary` tags.
+pub const K_OS_SERIALIZE_INDEXED: u32 = 0x8000_0000;
 
 /// Strongly-typed property value replacing XNU's `OSObject` hierarchy inside RXNU.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +108,25 @@ impl OsValue {
             OsValue::Number { value, .. } => Some(*value),
             _ => None,
         }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            OsValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn dict_get_str(&self, key: &str) -> Option<&str> {
+        self.dict_get(key)?.as_str()
+    }
+
+    pub fn dict_get_u64(&self, key: &str) -> Option<u64> {
+        self.dict_get(key)?.as_u64()
+    }
+
+    pub fn dict_get_bool(&self, key: &str) -> Option<bool> {
+        self.dict_get(key)?.as_bool()
     }
 }
 

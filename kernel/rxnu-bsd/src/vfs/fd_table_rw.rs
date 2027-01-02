@@ -13,7 +13,7 @@ impl FdTable {
         Self::record_entry_holder_pid(&file.entry, self.owner_pid);
         match &file.entry {
             VfsEntry::RegularFile { path, buf, .. } => {
-                let g = buf.lock();
+                let g = buf.read();
                 let off = file.offset();
                 let avail = self.vfs.ubc.cached_read(path, &g, off, dst);
                 file.advance_offset(avail);
@@ -161,7 +161,7 @@ impl FdTable {
                 {
                     return Err(Errno::Eperm);
                 }
-                let mut g = buf.lock();
+                let mut g = buf.write();
                 let prev_len = g.len();
                 let start_off = if (file.flags() & O_APPEND) != 0 {
                     prev_len

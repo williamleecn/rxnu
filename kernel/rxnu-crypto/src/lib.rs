@@ -22,6 +22,7 @@ pub use chacha20_poly1305::{
     chacha20_block, chacha20_poly1305_decrypt_in_place, chacha20_poly1305_encrypt_in_place,
     chacha20_xor, poly1305_mac,
 };
+pub use consts::*;
 use consts::{SHA256_IV, SHA256_K, SHA384_IV, SHA512_IV, SHA512_K};
 pub use curve25519::{ed25519_public_key, ed25519_sign, ed25519_verify, x25519, x25519_basepoint};
 
@@ -496,3 +497,87 @@ pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
     outer.update(&inner_digest);
     outer.finalize()
 }
+
+// ============================================================================
+// 4. Constant-Time Slice Equality & Darwin 25 CodeSign Digest / CDHash Helpers
+// ============================================================================
+
+/// Branchless constant-time byte-slice equality comparison.
+///
+/// Returns `false` immediately if slice lengths differ. When lengths match,
+/// every byte pair is XOR-accumulated without early exit.
+pub fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < a.len() {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// Computes a Darwin 25 CodeSign digest for `data` into `out` using the
+/// requested `CS_HASHTYPE_*` algorithm.
+///
+/// Supports `CS_HASHTYPE_SHA256` (32 bytes), `CS_HASHTYPE_SHA256_TRUNCATED`
+/// (first 20 bytes of SHA-256), `CS_HASHTYPE_SHA384` (48 bytes), and
+/// `CS_HASHTYPE_SHA512` (64 bytes). Returns `Some(written_len)` on success,
+/// or `None` if `hashtype` is unsupported or `out` is too small.
+pub fn compute_cs_digest(hashtype: u8, data: &[u8], out: &mut [u8]) -> Option<usize> {
+    match hashtype {
+        CS_HASHTYPE_SHA256 => {
+            if out.len() < CS_SHA256_LEN {
+                return None;
+            }
+            let d = sha256(data);
+            out[..CS_SHA256_LEN].copy_from_slice(&d);
+            Some(CS_SHA256_LEN)
+        }
+        CS_HASHTYPE_SHA256_TRUNCATED => {
+            if out.len() < CS_SHA256_TRUNCATED_LEN {
+                return None;
+            }
+            let d = sha256(data);
+            out[..CS_SHA256_TRUNCATED_LEN].copy_from_slice(&d[..CS_SHA256_TRUNCATED_LEN]);
+            Some(CS_SHA256_TRUNCATED_LEN)
+        }
+        CS_HASHTYPE_SHA384 => {
+            if out.len() < SHA384_DIGEST_LEN {
+                return None;
+            }
+            let d = sha384(data);
+            out[..SHA384_DIGEST_LEN].copy_from_slice(&d);
+            Some(SHA384_DIGEST_LEN)
+        }
+        CS_HASHTYPE_SHA512 => {
+            if out.len() < SHA512_DIGEST_LEN {
+                return None;
+            }
+            let d = sha512(data);
+            out[..SHA512_DIGEST_LEN].copy_from_slice(&d);
+            Some(SHA512_DIGEST_LEN)
+        }
+        _ => None,
+    }
+}
+
+/// Computes the 20-byte Darwin 25 `CDHash` for a `CodeDirectory` blob by
+/// hashing it with `hashtype` and truncating to `CS_CDHASH_LEN` (20 bytes),
+/// matching XNU `cs_blob_create_validated` semantics.
+///
+/// Returns `None` for unsupported hash types (including `CS_HASHTYPE_NO_HASH`
+/// and `CS_HASHTYPE_SHA1`).
+pub fn compute_cs_cdhash(hashtype: u8, code_directory_blob: &[u8]) -> Option<[u8; CS_CDHASH_LEN]> {
+    let mut full = [0u8; SHA512_DIGEST_LEN];
+    let len = compute_cs_digest(hashtype, code_directory_blob, &mut full)?;
+    if len < CS_CDHASH_LEN {
+        return None;
+    }
+    let mut cdhash = [0u8; CS_CDHASH_LEN];
+    cdhash.copy_from_slice(&full[..CS_CDHASH_LEN]);
+    Some(cdhash)
+}
+

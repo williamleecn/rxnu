@@ -293,7 +293,7 @@ impl RamFs {
             }
             let (rfp, rst) = match g.get(new_norm) {
                 Some(VfsEntry::RegularFile { buf, mode, .. }) => {
-                    (Some((*mode, buf.lock().clone())), None)
+                    (Some((*mode, buf.read().clone())), None)
                 }
                 Some(VfsEntry::Symlink { target, .. }) => (None, Some(target.clone())),
                 _ => (None, None),

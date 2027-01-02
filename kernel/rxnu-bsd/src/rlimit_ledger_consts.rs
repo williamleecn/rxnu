@@ -105,3 +105,146 @@ pub const MIN_REPORTED_AVAILABLE_RAM_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Number of 64-byte cache-line-aligned `IrqRwLock` shards backing `RlimitLedgerSubsystem`.
 pub const RLIMIT_LEDGER_SHARDS: usize = 16;
+
+// Darwin 25 `bsd/sys/wait.h` (`xnu-12377.121.6`) `idtype_t`, option bits & sentinels
+pub const P_ALL: i32 = 0;
+pub const P_PID: i32 = 1;
+pub const P_PGID: i32 = 2;
+
+pub const WNOHANG: i32 = 0x0000_0001;
+pub const WUNTRACED: i32 = 0x0000_0002;
+pub const WEXITED: i32 = 0x0000_0004;
+pub const WSTOPPED: i32 = 0x0000_0008;
+pub const WCONTINUED: i32 = 0x0000_0010;
+pub const WNOWAIT: i32 = 0x0000_0020;
+
+pub const WAIT_ANY: i32 = -1;
+pub const WAIT_MYPGRP: i32 = 0;
+
+/// Core-dump flag bit (`0200` octal = `0x80`) in wait status word (`bsd/sys/wait.h`).
+pub const WCOREFLAG: i32 = 0o200;
+/// `_WSTOPPED` (`0177` octal = `0x7F`) sentinel for stopped/continued status words.
+pub const W_STOPPED_DARWIN: i32 = 0o177;
+/// Darwin `SIGCONT` (`0x13` = 19) checked by `WIFCONTINUED` / `WIFSTOPPED`.
+const W_SIGCONT_DARWIN: i32 = 0x13;
+
+/// `_WSTATUS(x)` (`x & 0177`) (`bsd/sys/wait.h`).
+#[inline]
+pub const fn w_status(x: i32) -> i32 {
+    x & 0o177
+}
+
+/// `WIFEXITED(x)` (`_WSTATUS(x) == 0`).
+#[inline]
+pub const fn wifexited(x: i32) -> bool {
+    w_status(x) == 0
+}
+
+/// `WEXITSTATUS(x)` (`(x >> 8) & 0xff`, `__DARWIN_UNIX03`).
+#[inline]
+pub const fn wexitstatus(x: i32) -> i32 {
+    (x >> 8) & 0x0000_00ff
+}
+
+/// `WIFSIGNALED(x)` (`_WSTATUS(x) != _WSTOPPED && _WSTATUS(x) != 0`).
+#[inline]
+pub const fn wifsignaled(x: i32) -> bool {
+    let st = w_status(x);
+    st != W_STOPPED_DARWIN && st != 0
+}
+
+/// `WTERMSIG(x)` (`_WSTATUS(x)`).
+#[inline]
+pub const fn wtermsig(x: i32) -> i32 {
+    w_status(x)
+}
+
+/// `WCOREDUMP(x)` (`(x & WCOREFLAG) != 0`).
+#[inline]
+pub const fn wcoredump(x: i32) -> bool {
+    (x & WCOREFLAG) != 0
+}
+
+/// `WSTOPSIG(x)` (`x >> 8`).
+#[inline]
+pub const fn wstopsig(x: i32) -> i32 {
+    x >> 8
+}
+
+/// `WIFCONTINUED(x)` (`_WSTATUS(x) == _WSTOPPED && WSTOPSIG(x) == 0x13`).
+#[inline]
+pub const fn wifcontinued(x: i32) -> bool {
+    w_status(x) == W_STOPPED_DARWIN && wstopsig(x) == W_SIGCONT_DARWIN
+}
+
+/// `WIFSTOPPED(x)` (`_WSTATUS(x) == _WSTOPPED && WSTOPSIG(x) != 0x13`).
+#[inline]
+pub const fn wifstopped(x: i32) -> bool {
+    w_status(x) == W_STOPPED_DARWIN && wstopsig(x) != W_SIGCONT_DARWIN
+}
+
+/// `W_EXITCODE(ret, sig)` (`((ret) << 8) | (sig)`).
+#[inline]
+pub const fn w_exitcode(ret: i32, sig: i32) -> i32 {
+    (ret << 8) | sig
+}
+
+/// `W_STOPCODE(sig)` (`((sig) << 8) | _WSTOPPED`).
+#[inline]
+pub const fn w_stopcode(sig: i32) -> i32 {
+    (sig << 8) | W_STOPPED_DARWIN
+}
+
+// Darwin 25 `bsd/sys/resource.h` & `resource_private.h` `PRIO_*` selectors
+pub const PRIO_PROCESS: i32 = 0;
+pub const PRIO_PGRP: i32 = 1;
+pub const PRIO_USER: i32 = 2;
+pub const PRIO_DARWIN_THREAD: i32 = 3;
+pub const PRIO_DARWIN_PROCESS: i32 = 4;
+pub const PRIO_DARWIN_GPU: i32 = 5;
+pub const PRIO_DARWIN_ROLE: i32 = 6;
+pub const PRIO_DARWIN_GAME_MODE: i32 = 7;
+pub const PRIO_DARWIN_CARPLAY_MODE: i32 = 8;
+pub const PRIO_DARWIN_RUNAWAY_MITIGATION: i32 = 9;
+pub const PRIO_DARWIN_BG: i32 = 0x1000;
+pub const PRIO_DARWIN_NONUI: i32 = 0x1001;
+
+// Darwin 25 `getrusage` `who` selectors (`bsd/sys/resource.h`)
+pub const RUSAGE_SELF: i32 = 0;
+pub const RUSAGE_CHILDREN: i32 = -1;
+
+// Darwin 25 `rlim_t` compatibility sentinels & CPU monitor flag (`bsd/sys/resource.h`)
+pub const RLIM_SAVED_MAX: u64 = RLIM_INFINITY;
+pub const RLIM_SAVED_CUR: u64 = RLIM_INFINITY;
+pub const CPUMON_MAKE_FATAL: u32 = 0x1000;
+
+// Darwin 25 `IOPOL_TYPE_*` (`bsd/sys/resource.h` & `bsd/sys/resource_private.h`)
+pub const IOPOL_TYPE_DISK: i32 = 0;
+pub const IOPOL_TYPE_VFS_ATIME_UPDATES: i32 = 2;
+pub const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: i32 = 3;
+pub const IOPOL_TYPE_VFS_STATFS_NO_DATA_VOLUME: i32 = 4;
+pub const IOPOL_TYPE_VFS_TRIGGER_RESOLVE: i32 = 5;
+pub const IOPOL_TYPE_VFS_IGNORE_CONTENT_PROTECTION: i32 = 6;
+pub const IOPOL_TYPE_VFS_IGNORE_PERMISSIONS: i32 = 7;
+pub const IOPOL_TYPE_VFS_SKIP_MTIME_UPDATE: i32 = 8;
+pub const IOPOL_TYPE_VFS_ALLOW_LOW_SPACE_WRITES: i32 = 9;
+pub const IOPOL_TYPE_VFS_DISALLOW_RW_FOR_O_EVTONLY: i32 = 10;
+pub const IOPOL_TYPE_VFS_ALTLINK: i32 = 11;
+pub const IOPOL_TYPE_VFS_NOCACHE_WRITE_FS_BLKSIZE: i32 = 12;
+pub const IOPOL_TYPE_VFS_SUPPORT_LONG_PATHS: i32 = 13;
+pub const IOPOL_TYPE_VFS_ENTITLED_RESERVE_ACCESS: i32 = 14;
+
+// Darwin 25 `IOPOL_SCOPE_*` (`bsd/sys/resource.h`)
+pub const IOPOL_SCOPE_PROCESS: i32 = 0;
+pub const IOPOL_SCOPE_THREAD: i32 = 1;
+pub const IOPOL_SCOPE_DARWIN_BG: i32 = 2;
+
+// Darwin 25 `IOPOL_*` priority levels (`bsd/sys/resource.h`)
+pub const IOPOL_DEFAULT: i32 = 0;
+pub const IOPOL_IMPORTANT: i32 = 1;
+pub const IOPOL_PASSIVE: i32 = 2;
+pub const IOPOL_THROTTLE: i32 = 3;
+pub const IOPOL_UTILITY: i32 = 4;
+pub const IOPOL_STANDARD: i32 = 5;
+pub const IOPOL_APPLICATION: i32 = IOPOL_STANDARD;
+pub const IOPOL_NORMAL: i32 = IOPOL_IMPORTANT;

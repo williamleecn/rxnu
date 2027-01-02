@@ -46,7 +46,7 @@ impl RamFs {
             g.insert(new_norm.clone(), updated);
             let (new_file_payload, new_symlink_target) = match g.get(&new_norm) {
                 Some(VfsEntry::RegularFile { buf, mode, .. }) => {
-                    (Some((*mode, buf.lock().clone())), None)
+                    (Some((*mode, buf.read().clone())), None)
                 }
                 Some(VfsEntry::Symlink { target, .. }) => (None, Some(target.clone())),
                 _ => (None, None),
@@ -144,7 +144,7 @@ impl RamFs {
                 } else {
                     let (dtype, sz) = match entry {
                         VfsEntry::Directory(_) => (4, 0),
-                        VfsEntry::RegularFile { buf, .. } => (8, buf.lock().len() as u64),
+                        VfsEntry::RegularFile { buf, .. } => (8, buf.read().len() as u64),
                         VfsEntry::StreamingApfsFile { source, .. } => (8, source.file_len()),
                         VfsEntry::Symlink { target, .. } => (10, target.len() as u64),
                         _ => (2, 0),
@@ -203,7 +203,7 @@ impl RamFs {
             VfsEntry::RegularFile { buf, mode, .. } => VfsStatInfo {
                 mode: *mode,
                 ino,
-                size: buf.lock().len() as u64,
+                size: buf.read().len() as u64,
                 mtime_sec,
                 mtime_nsec,
             },
@@ -288,7 +288,7 @@ impl RamFs {
         if let Some(e) = self.files.read().get(&norm).cloned() {
             if crate::sched::boot_audit::is_enabled() {
                 let sz = match &e {
-                    VfsEntry::RegularFile { buf, .. } => buf.lock().len() as u64,
+                    VfsEntry::RegularFile { buf, .. } => buf.read().len() as u64,
                     VfsEntry::StreamingApfsFile { source, .. } => source.file_len(),
                     _ => 0,
                 };
@@ -330,7 +330,7 @@ impl RamFs {
     pub fn open_file_page_source(&self, path: &str) -> BsdResult<Arc<dyn FilePageSource>> {
         match self.lookup_ex(path, true)? {
             VfsEntry::RegularFile { path: p, buf, cache_id, .. } => {
-                let len = buf.lock().len() as u64;
+                let len = buf.read().len() as u64;
                 if crate::sched::boot_audit::is_enabled() {
                     crate::sched::boot_audit::record_file_access(
                         &p,
@@ -358,7 +358,7 @@ impl RamFs {
 
     pub fn read_file_bytes(&self, path: &str) -> BsdResult<Arc<Vec<u8>>> {
         match self.lookup_ex(path, true)? {
-            VfsEntry::RegularFile { buf, .. } => Ok(Arc::new(buf.lock().clone())),
+            VfsEntry::RegularFile { buf, .. } => Ok(Arc::new(buf.read().clone())),
             VfsEntry::StreamingApfsFile { source, .. } => {
                 let len = source.file_len() as usize;
                 let mut out = vec![0u8; len];

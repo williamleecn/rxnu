@@ -156,7 +156,7 @@ impl RamFs {
             match entry {
                 VfsEntry::RegularFile { buf, .. } => {
                     file_count += 1;
-                    total_bytes += buf.lock().len() as u64;
+                    total_bytes += buf.read().len() as u64;
                 }
                 VfsEntry::StreamingApfsFile { source, .. } => {
                     file_count += 1;

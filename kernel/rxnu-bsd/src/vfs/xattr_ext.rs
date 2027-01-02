@@ -286,14 +286,14 @@ impl RamFs {
         path: &str,
         mode: u16,
         cache_id: &AtomicU64,
-        buf: &IrqSpinLock<Vec<u8>>,
+        buf: &super::types::SyncedFileBuf,
     ) {
         fd_table::rotate_regular_file_cache_id(cache_id);
         self.ubc.invalidate_file(path);
         let need_fat = self.match_fat32_mount(path).is_some();
         let need_apfs = self.has_apfs_rw_target(path);
         if need_fat || need_apfs {
-            let snap = buf.lock().clone();
+            let snap = buf.read().clone();
             if need_fat {
                 let _ = self.persist_fat32_file_if_mounted(path, &snap);
             }

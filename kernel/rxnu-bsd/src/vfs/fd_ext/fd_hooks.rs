@@ -166,7 +166,7 @@ impl FdTable {
                 }
             }
             VfsEntry::RegularFile { path, buf, mode, .. } => {
-                let sz = buf.lock().len() as u64;
+                let sz = buf.read().len() as u64;
                 let (mtime_sec, mtime_nsec) = self.vfs.effective_mtime_ns(path, default_mtime, 0);
                 VfsStatInfo {
                     mode: *mode,

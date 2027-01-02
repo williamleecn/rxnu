@@ -27,14 +27,14 @@ impl RamFs {
         } else {
             0o100000 | (mode & 0o7777)
         };
-        let buf_arc = Arc::new(IrqSpinLock::new(contents));
+        let buf_arc = crate::vfs::types::SyncedFileBuf::arc(contents);
         let (existed, prev_len) = {
             let mut g = self.files.write();
             let mut existed = false;
             let mut prev_len = 0usize;
             if let Some(VfsEntry::RegularFile { cache_id, buf, .. }) = g.get(&norm) {
                 existed = true;
-                prev_len = buf.lock().len();
+                prev_len = buf.read().len();
                 invalidate_global_page_cache_file(cache_id.load(Ordering::Acquire));
             }
             Self::ensure_parent_dirs_pub(&mut g, &norm);
@@ -53,7 +53,7 @@ impl RamFs {
         let need_fat = self.match_fat32_mount(&norm).is_some();
         let need_apfs = self.has_apfs_rw_target(&norm);
         let snapshot = if need_fat || need_apfs {
-            Some(buf_arc.lock().clone())
+            Some(buf_arc.read().clone())
         } else {
             None
         };
@@ -124,7 +124,7 @@ impl RamFs {
         let mut g = self.files.write();
         let entry = VfsEntry::RegularFile {
             path: String::from(resolved_path),
-            buf: Arc::new(IrqSpinLock::new(bytes)),
+            buf: crate::vfs::types::SyncedFileBuf::arc(bytes),
             cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
             mode,
         };
@@ -249,7 +249,7 @@ impl RamFs {
                 *mode = (*mode & 0o170000) | (new_perm & 0o7777);
                 let updated_mode = *mode;
                 let snap = if self.has_apfs_rw_target(&folded) {
-                    Some(buf.lock().clone())
+                    Some(buf.read().clone())
                 } else {
                     None
                 };

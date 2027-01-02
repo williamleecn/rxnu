@@ -359,7 +359,7 @@ fn try_read_local_vfs_image_bytes(vfs: &Arc<RamFs>, image_url: &str) -> Option<V
     let entry = vfs.lookup_ex(&vfs_path, true).ok()?;
     match entry {
         VfsEntry::RegularFile { buf, .. } => {
-            let g = buf.lock();
+            let g = buf.read();
             if g.is_empty() || g.len() > udif_dmg::UDIF_MAX_FLAT_IMAGE_BYTES {
                 return None;
             }

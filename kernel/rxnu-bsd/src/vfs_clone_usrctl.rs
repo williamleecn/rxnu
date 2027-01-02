@@ -282,7 +282,7 @@ impl VfsCloneUsrctlSubsystem {
                 Ok(0)
             }
             VfsEntry::RegularFile { buf, mode, .. } => {
-                let data = buf.lock().clone();
+                let data = buf.read().clone();
                 let byte_len = data.len() as u64;
                 proc.vfs.insert_file_with_mode(dst_norm, mode, data)?;
                 self.propagate_cloned_metadata(proc, &target_src, dst_norm, false);

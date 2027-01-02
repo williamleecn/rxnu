@@ -117,7 +117,7 @@ fn walk_capture_snapshot_tree(
         };
         match vfs.lookup_ex(&child_abs, false) {
             Ok(VfsEntry::RegularFile { buf, mode, .. }) => {
-                files.insert(child_rel, (mode, Arc::new(buf.lock().clone())));
+                files.insert(child_rel, (mode, Arc::new(buf.read().clone())));
             }
             Ok(VfsEntry::Directory(_)) if depth < VFS_SNAP_MAX_DEPTH => {
                 dirs.insert(child_rel.clone());

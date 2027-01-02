@@ -13,6 +13,7 @@ use super::fsevents_consts::{
     FSE_CONTENT_MODIFIED, FSE_DELETE, NOTE_DELETE, NOTE_LINK, NOTE_WRITE,
 };
 use super::*;
+pub use super::types::SyncedFileBuf;
 
 #[inline]
 fn is_immutable_system_tree_path(full_path: &str) -> bool {
@@ -332,7 +333,7 @@ impl RamFs {
         path: &str,
         mode: u16,
         cache_id: &AtomicU64,
-        buf: &IrqSpinLock<Vec<u8>>,
+        buf: &super::types::SyncedFileBuf,
     ) {
         self.commit_shared_mmap_writeback(path, mode, cache_id, buf);
         self.touch_mtime_now(path);

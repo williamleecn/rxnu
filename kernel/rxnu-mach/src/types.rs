@@ -366,3 +366,267 @@ pub const fn is_valid_darwin25_cpu_type(cputype: i32) -> bool {
             | CPU_TYPE_POWERPC64
     )
 }
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/task_info.h` (`xnu-12377.121.6`) flavors & LP64 counts
+// ============================================================================
+
+pub const TASK_INFO_MAX: u32 = 1024;
+
+pub const TASK_ABSOLUTETIME_INFO: u32 = 1;
+pub const TASK_EVENTS_INFO: u32 = 2;
+pub const TASK_THREAD_TIMES_INFO: u32 = 3;
+pub const TASK_BASIC_INFO_32: u32 = 4;
+pub const TASK_BASIC_INFO_64: u32 = 5;
+pub const TASK_BASIC2_INFO_32: u32 = 6;
+pub const TASK_KERNELMEMORY_INFO: u32 = 7;
+pub const TASK_BASIC_INFO: u32 = TASK_BASIC_INFO_64;
+pub const TASK_SCHED_TIMESHARE_INFO: u32 = 10;
+pub const TASK_SCHED_RR_INFO: u32 = 11;
+pub const TASK_SCHED_FIFO_INFO: u32 = 12;
+pub const TASK_SECURITY_TOKEN: u32 = 13;
+pub const TASK_SCHED_INFO: u32 = 14;
+pub const TASK_AUDIT_TOKEN: u32 = 15;
+pub const TASK_AFFINITY_TAG_INFO: u32 = 16;
+pub const TASK_DYLD_INFO: u32 = 17;
+pub const TASK_BASIC_INFO_64_2: u32 = 18;
+pub const TASK_EXTMOD_INFO: u32 = 19;
+pub const MACH_TASK_BASIC_INFO: u32 = 20;
+pub const TASK_POWER_INFO: u32 = 21;
+pub const TASK_VM_INFO: u32 = 22;
+pub const TASK_VM_INFO_PURGEABLE: u32 = 23;
+pub const TASK_TRACE_MEMORY_INFO: u32 = 24;
+pub const TASK_WAIT_STATE_INFO: u32 = 25;
+pub const TASK_POWER_INFO_V2: u32 = 26;
+pub const TASK_VM_INFO_PURGEABLE_ACCOUNT: u32 = 27;
+pub const TASK_FLAGS_INFO: u32 = 28;
+pub const TASK_DEBUG_INFO_INTERNAL: u32 = 29;
+pub const TASK_SUSPEND_STATS_INFO: u32 = 30;
+pub const TASK_SUSPEND_SOURCES_INFO: u32 = 31;
+pub const TASK_SECURITY_CONFIG_INFO: u32 = 32;
+pub const TASK_IPC_SPACE_POLICY_INFO: u32 = 33;
+
+pub const TASK_BASIC_INFO_32_COUNT: u32 = 8;
+pub const TASK_BASIC_INFO_64_COUNT: u32 = 10;
+pub const TASK_BASIC_INFO_COUNT: u32 = 10;
+pub const TASK_EVENTS_INFO_COUNT: u32 = 8;
+pub const TASK_THREAD_TIMES_INFO_COUNT: u32 = 4;
+pub const TASK_ABSOLUTETIME_INFO_COUNT: u32 = 8;
+pub const TASK_KERNELMEMORY_INFO_COUNT: u32 = 8;
+pub const TASK_SECURITY_TOKEN_COUNT: u32 = 2;
+pub const TASK_AUDIT_TOKEN_COUNT: u32 = 8;
+pub const TASK_AFFINITY_TAG_INFO_COUNT: u32 = 4;
+pub const TASK_DYLD_INFO_COUNT: u32 = 5;
+pub const TASK_EXTMOD_INFO_COUNT: u32 = 16;
+pub const MACH_TASK_BASIC_INFO_COUNT: u32 = 12;
+pub const TASK_POWER_INFO_COUNT: u32 = 12;
+pub const TASK_VM_INFO_COUNT: u32 = 93;
+pub const TASK_VM_INFO_REV7_COUNT: u32 = TASK_VM_INFO_COUNT;
+pub const TASK_VM_INFO_REV6_COUNT: u32 = TASK_VM_INFO_REV7_COUNT - 4;
+pub const TASK_VM_INFO_REV5_COUNT: u32 = TASK_VM_INFO_REV6_COUNT - 2;
+pub const TASK_VM_INFO_REV4_COUNT: u32 = TASK_VM_INFO_REV5_COUNT - 1;
+pub const TASK_VM_INFO_REV3_COUNT: u32 = TASK_VM_INFO_REV4_COUNT - 2;
+pub const TASK_VM_INFO_REV2_COUNT: u32 = TASK_VM_INFO_REV3_COUNT - 42;
+pub const TASK_VM_INFO_REV1_COUNT: u32 = TASK_VM_INFO_REV2_COUNT - 4;
+pub const TASK_VM_INFO_REV0_COUNT: u32 = TASK_VM_INFO_REV1_COUNT - 2;
+pub const TASK_TRACE_MEMORY_INFO_COUNT: u32 = 6;
+pub const TASK_WAIT_STATE_INFO_COUNT: u32 = 8;
+pub const TASK_POWER_INFO_V2_COUNT: u32 = 24;
+pub const TASK_FLAGS_INFO_COUNT: u32 = 1;
+pub const TASK_DEBUG_INFO_INTERNAL_COUNT: u32 = 3;
+pub const TASK_SUSPEND_SOURCES_MAX: u32 = 4;
+pub const TASK_SECURITY_CONFIG_INFO_COUNT: u32 = 1;
+pub const TASK_IPC_SPACE_POLICY_INFO_COUNT: u32 = 1;
+
+pub const TASK_DYLD_ALL_IMAGE_INFO_32: i32 = 0;
+pub const TASK_DYLD_ALL_IMAGE_INFO_64: i32 = 1;
+
+pub const TF_LP64: u32 = 0x0000_0001;
+pub const TF_64B_DATA: u32 = 0x0000_0002;
+
+pub const TASK_EXC_GUARD_NONE: u32 = 0x00;
+pub const TASK_EXC_GUARD_VM_DELIVER: u32 = 0x01;
+pub const TASK_EXC_GUARD_VM_ONCE: u32 = 0x02;
+pub const TASK_EXC_GUARD_VM_CORPSE: u32 = 0x04;
+pub const TASK_EXC_GUARD_VM_FATAL: u32 = 0x08;
+pub const TASK_EXC_GUARD_VM_ALL: u32 = 0x0F;
+pub const TASK_EXC_GUARD_MP_DELIVER: u32 = 0x10;
+pub const TASK_EXC_GUARD_MP_ONCE: u32 = 0x20;
+pub const TASK_EXC_GUARD_MP_CORPSE: u32 = 0x40;
+pub const TASK_EXC_GUARD_MP_FATAL: u32 = 0x80;
+pub const TASK_EXC_GUARD_MP_ALL: u32 = 0xF0;
+pub const TASK_EXC_GUARD_ALL: u32 = 0xFF;
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/thread_info.h` (`xnu-12377.121.6`)
+// ============================================================================
+
+pub const THREAD_INFO_MAX: u32 = 32;
+
+pub const THREAD_BASIC_INFO: u32 = 3;
+pub const THREAD_IDENTIFIER_INFO: u32 = 4;
+pub const THREAD_EXTENDED_INFO: u32 = 5;
+pub const THREAD_DEBUG_INFO_INTERNAL: u32 = 6;
+pub const THREAD_SCHED_TIMESHARE_INFO: u32 = 10;
+pub const THREAD_SCHED_RR_INFO: u32 = 11;
+pub const THREAD_SCHED_FIFO_INFO: u32 = 12;
+
+pub const THREAD_BASIC_INFO_COUNT: u32 = 10;
+pub const THREAD_IDENTIFIER_INFO_COUNT: u32 = 6;
+pub const THREAD_EXTENDED_INFO_COUNT: u32 = 28;
+pub const THREAD_DEBUG_INFO_INTERNAL_COUNT: u32 = 2;
+
+pub const TH_USAGE_SCALE: i32 = 1000;
+
+pub const TH_STATE_RUNNING: i32 = 1;
+pub const TH_STATE_STOPPED: i32 = 2;
+pub const TH_STATE_WAITING: i32 = 3;
+pub const TH_STATE_UNINTERRUPTIBLE: i32 = 4;
+pub const TH_STATE_HALTED: i32 = 5;
+
+pub const TH_FLAGS_SWAPPED: i32 = 0x1;
+pub const TH_FLAGS_IDLE: i32 = 0x2;
+pub const TH_FLAGS_GLOBAL_FORCED_IDLE: i32 = 0x4;
+
+pub const MAXTHREADNAMESIZE: usize = 64;
+pub const IO_NUM_PRIORITIES: usize = 4;
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/host_info.h` (`xnu-12377.121.6`)
+// ============================================================================
+
+pub const HOST_INFO_MAX: u32 = 1024;
+pub const KERNEL_VERSION_MAX: usize = 512;
+pub const KERNEL_BOOT_INFO_MAX: usize = 4096;
+
+pub const HOST_BASIC_INFO: i32 = 1;
+pub const HOST_SCHED_INFO: i32 = 3;
+pub const HOST_RESOURCE_SIZES: i32 = 4;
+pub const HOST_PRIORITY_INFO: i32 = 5;
+pub const HOST_SEMAPHORE_TRAPS: i32 = 7;
+pub const HOST_MACH_MSG_TRAP: i32 = 8;
+pub const HOST_VM_PURGABLE: i32 = 9;
+pub const HOST_DEBUG_INFO_INTERNAL: i32 = 10;
+pub const HOST_CAN_HAS_DEBUGGER: i32 = 11;
+pub const HOST_PREFERRED_USER_ARCH: i32 = 12;
+
+pub const HOST_LOAD_INFO: i32 = 1;
+pub const HOST_VM_INFO: i32 = 2;
+pub const HOST_CPU_LOAD_INFO: i32 = 3;
+pub const HOST_VM_INFO64: i32 = 4;
+pub const HOST_EXTMOD_INFO64: i32 = 5;
+pub const HOST_EXPIRED_TASK_INFO: i32 = 6;
+pub const HOST_VM_COMPRESSOR_Q_LENS: i32 = 7;
+
+pub const HOST_CAN_HAS_DEBUGGER_COUNT: u32 = 1;
+pub const HOST_BASIC_INFO_COUNT: u32 = 12;
+pub const HOST_SCHED_INFO_COUNT: u32 = 2;
+pub const HOST_RESOURCE_SIZES_COUNT: u32 = 5;
+pub const HOST_PRIORITY_INFO_COUNT: u32 = 8;
+pub const HOST_LOAD_INFO_COUNT: u32 = 6;
+pub const HOST_VM_PURGABLE_COUNT: u32 = 68;
+pub const HOST_VM_INFO_COUNT: u32 = 15;
+pub const HOST_VM_INFO_LATEST_COUNT: u32 = HOST_VM_INFO_COUNT;
+pub const HOST_VM_INFO_REV2_COUNT: u32 = HOST_VM_INFO_LATEST_COUNT;
+pub const HOST_VM_INFO_REV1_COUNT: u32 = HOST_VM_INFO_REV2_COUNT - 1;
+pub const HOST_VM_INFO_REV0_COUNT: u32 = HOST_VM_INFO_REV1_COUNT - 2;
+pub const HOST_VM_INFO64_COUNT: u32 = 62;
+pub const HOST_VM_INFO64_LATEST_COUNT: u32 = HOST_VM_INFO64_COUNT;
+pub const HOST_EXTMOD_INFO64_COUNT: u32 = 12;
+pub const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
+pub const HOST_PREFERRED_USER_ARCH_COUNT: u32 = 2;
+pub const HOST_DEBUG_INFO_INTERNAL_COUNT: u32 = 2;
+
+// ============================================================================
+// Darwin 25 `osfmk/mach/task_policy.h` (`xnu-12377.121.6`)
+// ============================================================================
+
+pub const TASK_CATEGORY_POLICY: u32 = 1;
+pub const TASK_SUPPRESSION_POLICY: u32 = 3;
+pub const TASK_POLICY_STATE: u32 = 4;
+pub const TASK_BASE_QOS_POLICY: u32 = 8;
+pub const TASK_OVERRIDE_QOS_POLICY: u32 = 9;
+pub const TASK_BASE_LATENCY_QOS_POLICY: u32 = 10;
+pub const TASK_BASE_THROUGHPUT_QOS_POLICY: u32 = 11;
+
+pub const TASK_RENICED: i32 = -1;
+pub const TASK_UNSPECIFIED: i32 = 0;
+pub const TASK_FOREGROUND_APPLICATION: i32 = 1;
+pub const TASK_BACKGROUND_APPLICATION: i32 = 2;
+pub const TASK_CONTROL_APPLICATION: i32 = 3;
+pub const TASK_GRAPHICS_SERVER: i32 = 4;
+pub const TASK_THROTTLE_APPLICATION: i32 = 5;
+pub const TASK_NONUI_APPLICATION: i32 = 6;
+pub const TASK_DEFAULT_APPLICATION: i32 = 7;
+pub const TASK_DARWINBG_APPLICATION: i32 = 8;
+pub const TASK_USER_INIT_APPLICATION: i32 = 9;
+
+pub const TASK_CATEGORY_POLICY_COUNT: u32 = 1;
+pub const TASK_QOS_POLICY_COUNT: u32 = 2;
+
+pub const LATENCY_QOS_TIER_UNSPECIFIED: i32 = 0x0;
+pub const LATENCY_QOS_TIER_0: i32 = (0xFF << 16) | 1;
+pub const LATENCY_QOS_TIER_1: i32 = (0xFF << 16) | 2;
+pub const LATENCY_QOS_TIER_2: i32 = (0xFF << 16) | 3;
+pub const LATENCY_QOS_TIER_3: i32 = (0xFF << 16) | 4;
+pub const LATENCY_QOS_TIER_4: i32 = (0xFF << 16) | 5;
+pub const LATENCY_QOS_TIER_5: i32 = (0xFF << 16) | 6;
+pub const LATENCY_QOS_LAUNCH_DEFAULT_TIER: i32 = LATENCY_QOS_TIER_3;
+
+pub const THROUGHPUT_QOS_TIER_UNSPECIFIED: i32 = 0x0;
+pub const THROUGHPUT_QOS_TIER_0: i32 = (0xFE << 16) | 1;
+pub const THROUGHPUT_QOS_TIER_1: i32 = (0xFE << 16) | 2;
+pub const THROUGHPUT_QOS_TIER_2: i32 = (0xFE << 16) | 3;
+pub const THROUGHPUT_QOS_TIER_3: i32 = (0xFE << 16) | 4;
+pub const THROUGHPUT_QOS_TIER_4: i32 = (0xFE << 16) | 5;
+pub const THROUGHPUT_QOS_TIER_5: i32 = (0xFE << 16) | 6;
+pub const THROUGHPUT_QOS_LAUNCH_DEFAULT_TIER: i32 = THROUGHPUT_QOS_TIER_3;
+
+/// Returns `true` for defined Darwin 25 `task_flavor_t` values in `osfmk/mach/task_info.h`.
+#[inline]
+pub const fn is_valid_darwin_task_info_flavor(flavor: u32) -> bool {
+    matches!(
+        flavor,
+        TASK_ABSOLUTETIME_INFO
+            | TASK_EVENTS_INFO
+            | TASK_THREAD_TIMES_INFO
+            | TASK_BASIC_INFO_32
+            | TASK_BASIC_INFO_64
+            | TASK_BASIC2_INFO_32
+            | TASK_KERNELMEMORY_INFO
+            | TASK_SECURITY_TOKEN
+            | TASK_AUDIT_TOKEN
+            | TASK_AFFINITY_TAG_INFO
+            | TASK_DYLD_INFO
+            | TASK_BASIC_INFO_64_2
+            | TASK_EXTMOD_INFO
+            | MACH_TASK_BASIC_INFO
+            | TASK_POWER_INFO
+            | TASK_VM_INFO
+            | TASK_VM_INFO_PURGEABLE
+            | TASK_TRACE_MEMORY_INFO
+            | TASK_WAIT_STATE_INFO
+            | TASK_POWER_INFO_V2
+            | TASK_VM_INFO_PURGEABLE_ACCOUNT
+            | TASK_FLAGS_INFO
+            | TASK_DEBUG_INFO_INTERNAL
+            | TASK_SUSPEND_STATS_INFO
+            | TASK_SUSPEND_SOURCES_INFO
+            | TASK_SECURITY_CONFIG_INFO
+            | TASK_IPC_SPACE_POLICY_INFO
+    )
+}
+
+/// Returns `true` for Darwin 25 `TH_STATE_*` thread run states (`1..=5`).
+#[inline]
+pub const fn is_valid_darwin_thread_state(state: i32) -> bool {
+    matches!(
+        state,
+        TH_STATE_RUNNING
+            | TH_STATE_STOPPED
+            | TH_STATE_WAITING
+            | TH_STATE_UNINTERRUPTIBLE
+            | TH_STATE_HALTED
+    )
+}
+

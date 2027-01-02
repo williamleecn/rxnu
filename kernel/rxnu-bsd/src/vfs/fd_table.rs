@@ -166,7 +166,7 @@ impl FdTable {
     ) -> Option<(
         i32,
         String,
-        Arc<IrqSpinLock<Vec<u8>>>,
+        Arc<super::types::SyncedFileBuf>,
         Arc<core::sync::atomic::AtomicU64>,
         u16,
     )> {
@@ -361,7 +361,7 @@ impl FdTable {
         } = entry
         {
             if (flags & O_TRUNC) != 0 && (flags & 0x3) != O_RDONLY {
-                buf.lock().clear();
+                buf.write().clear();
                 rotate_regular_file_cache_id(cache_id);
                 self.vfs.ubc.invalidate_file(path);
                 self.vfs.touch_mtime_now(path);
@@ -376,7 +376,7 @@ impl FdTable {
                     );
                 }
             } else if (flags & O_APPEND) != 0 {
-                init_offset = buf.lock().len();
+                init_offset = buf.read().len();
             }
         }
 
@@ -388,7 +388,7 @@ impl FdTable {
             let (vol_hint, sz) = match &entry {
                 VfsEntry::RegularFile { buf, .. } => (
                     crate::sched::boot_audit::VOL_BIT_OVL,
-                    buf.lock().len() as u64,
+                    buf.read().len() as u64,
                 ),
                 VfsEntry::StreamingApfsFile { source, .. } => (0, source.file_len()),
                 VfsEntry::Directory(_) => {

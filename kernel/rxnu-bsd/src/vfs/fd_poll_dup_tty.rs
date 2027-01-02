@@ -26,7 +26,7 @@ impl FdTable {
                 (0, wr)
             }
             VfsEntry::HidDevice(h) => (h.readable_bytes(), false),
-            VfsEntry::RegularFile { buf, .. } => (buf.lock().len().saturating_sub(off), true),
+            VfsEntry::RegularFile { buf, .. } => (buf.read().len().saturating_sub(off), true),
             VfsEntry::StreamingApfsFile { source, .. } => {
                 ((source.file_len() as usize).saturating_sub(off), true)
             }

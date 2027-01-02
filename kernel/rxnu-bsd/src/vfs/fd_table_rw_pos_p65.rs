@@ -13,7 +13,7 @@ impl FdTable {
         match &entry.file.entry {
             VfsEntry::RegularFile { path, buf, .. } => {
                 if let Some(shm) = crate::macos_cli_clang_git::lookup_shared_regular_file_shm(buf) {
-                    let logical_len = buf.lock().len();
+                    let logical_len = buf.read().len();
                     if offset >= logical_len || dst.is_empty() {
                         return Ok(0);
                     }
@@ -25,7 +25,7 @@ impl FdTable {
                         let _ = shm.read_bytes_at(offset, &mut dst[..shm_part], use_hw)?;
                     }
                     if shm_part < total {
-                        let g = buf.lock();
+                        let g = buf.read();
                         let tail_off = offset + shm_part;
                         let avail = g.len().saturating_sub(tail_off);
                         let tail_len = (total - shm_part).min(avail);
@@ -37,7 +37,7 @@ impl FdTable {
                     }
                     return Ok(total);
                 }
-                let g = buf.lock();
+                let g = buf.read();
                 Ok(self.vfs.ubc.cached_read(path, &g, offset, dst))
             }
             VfsEntry::StreamingApfsFile { path, source, .. } => {
@@ -104,7 +104,7 @@ impl FdTable {
                     end,
                     src.len(),
                 )?;
-                let mut g = buf.lock();
+                let mut g = buf.write();
                 let extended = end > g.len();
                 if extended {
                     if end > g.capacity() && end > 64 * 1024 * 1024 {
@@ -167,7 +167,7 @@ impl FdTable {
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> BsdResult<u64> {
         let file = Arc::clone(&self.table.get(&fd).ok_or(Errno::Ebadf)?.file);
         let len: i64 = match &file.entry {
-            VfsEntry::RegularFile { buf, .. } => buf.lock().len() as i64,
+            VfsEntry::RegularFile { buf, .. } => buf.read().len() as i64,
             VfsEntry::StreamingApfsFile { source, .. } => source.file_len() as i64,
             VfsEntry::DiskDevice(disk) => disk.total_bytes() as i64,
             VfsEntry::PosixShm(shm) => shm.size_bytes() as i64,
@@ -226,7 +226,7 @@ impl FdTable {
     pub fn get_regular_file_bytes(&self, fd: i32) -> BsdResult<Arc<Vec<u8>>> {
         let entry = self.table.get(&fd).ok_or(Errno::Ebadf)?;
         match &entry.file.entry {
-            VfsEntry::RegularFile { buf, .. } => Ok(Arc::new(buf.lock().clone())),
+            VfsEntry::RegularFile { buf, .. } => Ok(Arc::new(buf.read().clone())),
             VfsEntry::StreamingApfsFile { source, .. } => {
                 let len = source.file_len() as usize;
                 let mut out = vec![0u8; len];

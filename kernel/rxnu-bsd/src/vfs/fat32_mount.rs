@@ -70,7 +70,7 @@ impl RamFs {
                         full_vfs_path.clone(),
                         VfsEntry::RegularFile {
                             path: full_vfs_path,
-                            buf: Arc::new(IrqSpinLock::new(bytes)),
+                            buf: super::types::SyncedFileBuf::arc(bytes),
                             cache_id: Arc::new(AtomicU64::new(alloc_file_page_cache_id())),
                             mode: 0o100755,
                         },

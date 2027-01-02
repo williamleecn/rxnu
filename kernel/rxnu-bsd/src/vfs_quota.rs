@@ -349,7 +349,7 @@ impl VfsQuotaSubsystem {
     pub fn whiteout_delete_raw(&self, vfs: &RamFs, norm_path: &str) -> BsdResult<usize> {
         let canonical = normalize_vfs_path(norm_path)?;
         let (mode, bytes) = match vfs.lookup_ex(&canonical, false)? {
-            VfsEntry::RegularFile { buf, mode, .. } => (mode, buf.lock().clone()),
+            VfsEntry::RegularFile { buf, mode, .. } => (mode, buf.read().clone()),
             _ => return Err(Errno::Einval),
         };
         let stashed_len = bytes.len();

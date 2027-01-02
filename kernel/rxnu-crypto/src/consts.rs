@@ -61,3 +61,82 @@ pub(crate) const ED25519_L: [u64; 5] = [
     0x0000_0000_0000_0000,
 ];
 
+// ============================================================================
+// Darwin 25 osfmk/kern/cs_blobs.h CodeSign Hash Types & Capability Versions
+// (Verified against xnu-12377.121.6/osfmk/kern/cs_blobs.h)
+// ============================================================================
+
+/// No hash type specified (sentinel).
+pub const CS_HASHTYPE_NO_HASH: u8 = 0;
+/// SHA-1 hash type (`cs_blobs.h: CS_HASHTYPE_SHA1`).
+pub const CS_HASHTYPE_SHA1: u8 = 1;
+/// SHA-256 hash type (`cs_blobs.h: CS_HASHTYPE_SHA256`).
+pub const CS_HASHTYPE_SHA256: u8 = 2;
+/// Truncated SHA-256 hash type (first 20 bytes; `cs_blobs.h: CS_HASHTYPE_SHA256_TRUNCATED`).
+pub const CS_HASHTYPE_SHA256_TRUNCATED: u8 = 3;
+/// SHA-384 hash type (`cs_blobs.h: CS_HASHTYPE_SHA384`).
+pub const CS_HASHTYPE_SHA384: u8 = 4;
+/// SHA-512 hash type (RXNU extended constant).
+pub const CS_HASHTYPE_SHA512: u8 = 5;
+
+/// SHA-1 digest length in bytes (`cs_blobs.h: CS_SHA1_LEN`).
+pub const CS_SHA1_LEN: usize = 20;
+/// SHA-256 digest length in bytes (`cs_blobs.h: CS_SHA256_LEN`).
+pub const CS_SHA256_LEN: usize = 32;
+/// Truncated SHA-256 digest length in bytes (`cs_blobs.h: CS_SHA256_TRUNCATED_LEN`).
+pub const CS_SHA256_TRUNCATED_LEN: usize = 20;
+/// CodeDirectory hash (CDHash) length in bytes; larger hashes are truncated (`cs_blobs.h: CS_CDHASH_LEN`).
+pub const CS_CDHASH_LEN: usize = 20;
+/// Maximum supported CodeSign hash size in bytes (`cs_blobs.h: CS_HASH_MAX_SIZE`).
+pub const CS_HASH_MAX_SIZE: usize = 48;
+
+/// CodeDirectory version supporting scatter vectors (`cs_blobs.h: CS_SUPPORTSSCATTER`).
+pub const CS_SUPPORTSSCATTER: u32 = 0x20100;
+/// CodeDirectory version supporting team ID (`cs_blobs.h: CS_SUPPORTSTEAMID`).
+pub const CS_SUPPORTSTEAMID: u32 = 0x20200;
+/// CodeDirectory version supporting 64-bit code limit (`cs_blobs.h: CS_SUPPORTSCODELIMIT64`).
+pub const CS_SUPPORTSCODELIMIT64: u32 = 0x20300;
+/// CodeDirectory version supporting executable segments (`cs_blobs.h: CS_SUPPORTSEXECSEG`).
+pub const CS_SUPPORTSEXECSEG: u32 = 0x20400;
+/// CodeDirectory version supporting hardened runtime (`cs_blobs.h: CS_SUPPORTSRUNTIME`).
+pub const CS_SUPPORTSRUNTIME: u32 = 0x20500;
+/// CodeDirectory version supporting linkage signatures (`cs_blobs.h: CS_SUPPORTSLINKAGE`).
+pub const CS_SUPPORTSLINKAGE: u32 = 0x20600;
+
+// ============================================================================
+// FIPS 180-4 / RFC 8439 / RFC 8032 / IEEE P1619 Canonical Sizes
+// ============================================================================
+
+pub const SHA256_DIGEST_LEN: usize = 32;
+pub const SHA256_BLOCK_LEN: usize = 64;
+pub const SHA384_DIGEST_LEN: usize = 48;
+pub const SHA384_BLOCK_LEN: usize = 128;
+pub const SHA512_DIGEST_LEN: usize = 64;
+pub const SHA512_BLOCK_LEN: usize = 128;
+
+pub const AES_BLOCK_LEN: usize = 16;
+pub const AES128_XTS_KEY_LEN: usize = 32;
+pub const AES256_XTS_KEY_LEN: usize = 64;
+
+pub const CHACHA20_KEY_LEN: usize = 32;
+pub const CHACHA20_NONCE_LEN: usize = 12;
+pub const POLY1305_TAG_LEN: usize = 16;
+
+pub const X25519_KEY_LEN: usize = 32;
+pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
+pub const ED25519_SIGNATURE_LEN: usize = 64;
+
+/// Returns the digest output length in bytes for a Darwin `CS_HASHTYPE_*` code,
+/// or `None` if the hash type is unknown or `CS_HASHTYPE_NO_HASH`.
+pub const fn cs_hashtype_digest_len(hashtype: u8) -> Option<usize> {
+    match hashtype {
+        CS_HASHTYPE_SHA1 => Some(CS_SHA1_LEN),
+        CS_HASHTYPE_SHA256 => Some(CS_SHA256_LEN),
+        CS_HASHTYPE_SHA256_TRUNCATED => Some(CS_SHA256_TRUNCATED_LEN),
+        CS_HASHTYPE_SHA384 => Some(SHA384_DIGEST_LEN),
+        CS_HASHTYPE_SHA512 => Some(SHA512_DIGEST_LEN),
+        _ => None,
+    }
+}
+
+

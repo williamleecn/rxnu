@@ -310,3 +310,70 @@ pub fn boot_handoff_edid_128() -> Option<[u8; 128]> {
     }
     Some(out)
 }
+
+/// XNU `BOOT_LINE_LENGTH` (`pexpert/pexpert/i386/boot.h`).
+pub const BOOT_LINE_LENGTH: usize = 1024;
+/// XNU `kBootArgsRevision` (`boot_args.Revision`).
+pub const K_BOOT_ARGS_REVISION: u16 = 0;
+pub const K_BOOT_ARGS_REVISION0: u16 = K_BOOT_ARGS_REVISION;
+pub const K_BOOT_ARGS_REVISION1: u16 = 1;
+pub const K_BOOT_ARGS_REVISION2_0: u16 = 0;
+/// XNU `kBootArgsVersion` / `kBootArgsVersion1` / `kBootArgsVersion2`.
+pub const K_BOOT_ARGS_VERSION: u16 = 2;
+pub const K_BOOT_ARGS_VERSION1: u16 = 1;
+pub const K_BOOT_ARGS_VERSION2: u16 = 2;
+/// XNU `kBootArgsEfiMode32` / `kBootArgsEfiMode64`.
+pub const K_BOOT_ARGS_EFI_MODE32: u8 = 32;
+pub const K_BOOT_ARGS_EFI_MODE64: u8 = 64;
+
+/// XNU `kBootArgsFlag*` bitfields for `boot_args.flags` (`pexpert/pexpert/i386/boot.h`).
+pub const K_BOOT_ARGS_FLAG_REBOOT_ON_PANIC: u16 = 1 << 0;
+pub const K_BOOT_ARGS_FLAG_HI_DPI: u16 = 1 << 1;
+pub const K_BOOT_ARGS_FLAG_BLACK: u16 = 1 << 2;
+pub const K_BOOT_ARGS_FLAG_CSR_ACTIVE_CONFIG: u16 = 1 << 3;
+pub const K_BOOT_ARGS_FLAG_CSR_CONFIG_MODE: u16 = 1 << 4;
+pub const K_BOOT_ARGS_FLAG_CSR_BOOT: u16 = 1 << 5;
+pub const K_BOOT_ARGS_FLAG_BLACK_BG: u16 = 1 << 6;
+pub const K_BOOT_ARGS_FLAG_LOGIN_UI: u16 = 1 << 7;
+pub const K_BOOT_ARGS_FLAG_INSTALL_UI: u16 = 1 << 8;
+pub const K_BOOT_ARGS_FLAG_RECOVERY_BOOT: u16 = 1 << 10;
+
+/// XNU `Boot_Video.v_display` mode constants.
+pub const GRAPHICS_MODE: u32 = 1;
+pub const FB_TEXT_MODE: u32 = 2;
+
+/// Complete XNU `kEfi*MemoryType` enum values (`0..=14`) from `pexpert/pexpert/i386/boot.h`.
+pub const K_EFI_RESERVED_MEMORY_TYPE: u32 = 0;
+pub const K_EFI_LOADER_CODE: u32 = 1;
+pub const K_EFI_LOADER_DATA: u32 = 2;
+pub const K_EFI_BOOT_SERVICES_CODE: u32 = 3;
+pub const K_EFI_BOOT_SERVICES_DATA: u32 = 4;
+pub const K_EFI_RUNTIME_SERVICES_CODE: u32 = 5;
+pub const K_EFI_RUNTIME_SERVICES_DATA: u32 = 6;
+pub const K_EFI_CONVENTIONAL_MEMORY: u32 = 7;
+pub const K_EFI_UNUSABLE_MEMORY: u32 = 8;
+pub const K_EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
+pub const K_EFI_ACPI_MEMORY_NVS: u32 = 10;
+pub const K_EFI_MEMORY_MAPPED_IO: u32 = 11;
+pub const K_EFI_MEMORY_MAPPED_IO_PORT_SPACE: u32 = 12;
+pub const K_EFI_PAL_CODE: u32 = 13;
+/// UEFI 2.x `EfiPersistentMemory` (`14`); XNU `boot.h` defines `kEfiMaxMemoryType = 14`.
+pub const K_EFI_PERSISTENT_MEMORY: u32 = 14;
+pub const K_EFI_MAX_MEMORY_TYPE: u32 = 14;
+
+/// UEFI memory descriptor `EFI_MEMORY_RUNTIME` attribute bit.
+pub const EFI_MEMORY_RUNTIME: u64 = 0x8000_0000_0000_0000;
+
+/// Returns `true` if `ty` represents memory usable as general-purpose RAM after `ExitBootServices`.
+#[inline]
+pub const fn is_efi_conventional_usable_memory_type(ty: u32) -> bool {
+    matches!(
+        ty,
+        K_EFI_LOADER_CODE
+            | K_EFI_LOADER_DATA
+            | K_EFI_BOOT_SERVICES_CODE
+            | K_EFI_BOOT_SERVICES_DATA
+            | K_EFI_CONVENTIONAL_MEMORY
+    )
+}
+

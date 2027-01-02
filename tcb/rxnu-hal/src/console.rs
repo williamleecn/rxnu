@@ -2,7 +2,7 @@
 //! ACPI S5 poweroff, and QEMU `isa-debug-exit`.
 
 #[cfg(not(feature = "rkext-guest"))]
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqRwLock;
 use core::fmt::{self, Write};
 use rxnu_boot_proto::FramebufferInfo;
 
@@ -20,6 +20,7 @@ struct Serial16550 {
     rx_head: usize,
     rx_tail: usize,
     rx_len: usize,
+    initialized: bool,
 }
 
 #[cfg(not(feature = "rkext-guest"))]
@@ -30,6 +31,7 @@ impl Serial16550 {
             rx_head: 0,
             rx_tail: 0,
             rx_len: 0,
+            initialized: false,
         }
     }
 
@@ -44,6 +46,18 @@ impl Serial16550 {
             outb(0x3F8 + 2, 0xC7);
             outb(0x3F8 + 4, 0x0B);
         }
+        self.initialized = true;
+    }
+
+    #[inline]
+    fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    #[inline]
+    fn rx_ring_non_empty(&self) -> bool {
+        self.rx_len > 0
     }
 
     fn push_rx_byte(&mut self, mut b: u8) {
@@ -83,6 +97,7 @@ impl Serial16550 {
         let _ = b;
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     fn has_rx_byte(&mut self) -> bool {
         self.drain_hw_fifo();
         self.rx_len > 0
@@ -114,26 +129,42 @@ impl Write for Serial16550 {
 }
 
 #[cfg(not(feature = "rkext-guest"))]
-static CONSOLE_LOCK: IrqSpinLock<Serial16550> = IrqSpinLock::new(Serial16550::new());
+static CONSOLE_LOCK: IrqRwLock<Serial16550> = IrqRwLock::new(Serial16550::new());
 
 pub(crate) fn init_serial() {
     #[cfg(not(feature = "rkext-guest"))]
-    CONSOLE_LOCK.lock().init();
+    CONSOLE_LOCK.write().init();
+}
+
+/// Returns whether the early COM1 (`0x3F8`) console has been initialized, using a shared read lock.
+pub fn console_is_initialized() -> bool {
+    #[cfg(not(feature = "rkext-guest"))]
+    {
+        CONSOLE_LOCK.read().is_initialized()
+    }
+    #[cfg(feature = "rkext-guest")]
+    {
+        false
+    }
 }
 
 /// Drains QEMU / hardware 16-byte 16550 UART FIFO into the 4 KiB software ring buffer without blocking.
 pub fn poll_serial_rx_fifo() {
     #[cfg(not(feature = "rkext-guest"))]
-    if let Some(mut g) = CONSOLE_LOCK.try_lock() {
+    if let Some(mut g) = CONSOLE_LOCK.try_write() {
         g.drain_hw_fifo();
     }
 }
 
 /// Non-destructively checks whether COM1 (`0x3F8`) has a received input byte ready.
 pub fn has_serial_rx_byte() -> bool {
-    #[cfg(not(feature = "rkext-guest"))]
+    #[cfg(all(target_arch = "x86_64", target_os = "none", not(feature = "rkext-guest")))]
     {
-        CONSOLE_LOCK.lock().has_rx_byte()
+        CONSOLE_LOCK.write().has_rx_byte()
+    }
+    #[cfg(all(not(all(target_arch = "x86_64", target_os = "none")), not(feature = "rkext-guest")))]
+    {
+        CONSOLE_LOCK.read().rx_ring_non_empty()
     }
     #[cfg(feature = "rkext-guest")]
     {
@@ -145,7 +176,7 @@ pub fn has_serial_rx_byte() -> bool {
 pub fn try_read_serial_byte() -> Option<u8> {
     #[cfg(not(feature = "rkext-guest"))]
     {
-        CONSOLE_LOCK.lock().try_read_byte()
+        CONSOLE_LOCK.write().try_read_byte()
     }
     #[cfg(feature = "rkext-guest")]
     {
@@ -157,7 +188,7 @@ pub fn try_read_serial_byte() -> Option<u8> {
 pub fn write_serial_bytes(bytes: &[u8]) {
     #[cfg(not(feature = "rkext-guest"))]
     {
-        let mut guard = CONSOLE_LOCK.lock();
+        let mut guard = CONSOLE_LOCK.write();
         for &b in bytes {
             if b == b'\n' {
                 guard.write_byte(b'\r');
@@ -242,7 +273,7 @@ impl Write for StackLogBuf {
 pub fn _print(args: fmt::Arguments<'_>) {
     #[cfg(not(feature = "rkext-guest"))]
     {
-        let mut guard = CONSOLE_LOCK.lock();
+        let mut guard = CONSOLE_LOCK.write();
         let _ = guard.write_fmt(args);
     }
     #[cfg(feature = "rkext-guest")]

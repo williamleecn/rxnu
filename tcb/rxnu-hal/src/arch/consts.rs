@@ -79,3 +79,87 @@ pub const USER_RFLAGS_SAFE_MASK: u64 = 0x0024_0DD5;
 pub const DEFAULT_X87_FCW: u16 = 0x037F;
 pub const DEFAULT_SSE_MXCSR: u32 = 0x1F80;
 pub const SAFE_SSE_MXCSR_MASK: u32 = 0x0000_FFFF;
+
+// ---- Darwin 25 `osfmk/i386/proc_reg.h` Control Register CR0 Bits ----
+pub const CR0_PE: u64 = 1 << 0;
+pub const CR0_MP: u64 = 1 << 1;
+pub const CR0_EM: u64 = 1 << 2;
+pub const CR0_TS: u64 = 1 << 3;
+pub const CR0_ET: u64 = 1 << 4;
+pub const CR0_NE: u64 = 1 << 5;
+pub const CR0_WP: u64 = 1 << 16;
+pub const CR0_AM: u64 = 1 << 18;
+pub const CR0_NW: u64 = 1 << 29;
+pub const CR0_CD: u64 = 1 << 30;
+pub const CR0_PG: u64 = 1 << 31;
+
+// ---- Darwin 25 `osfmk/i386/proc_reg.h` Control Register CR4 Bits ----
+pub const CR4_VME: u64 = 1 << 0;
+pub const CR4_PVI: u64 = 1 << 1;
+pub const CR4_TSD: u64 = 1 << 2;
+pub const CR4_DE: u64 = 1 << 3;
+pub const CR4_PSE: u64 = 1 << 4;
+pub const CR4_PAE: u64 = 1 << 5;
+pub const CR4_MCE: u64 = 1 << 6;
+pub const CR4_PGE: u64 = 1 << 7;
+pub const CR4_PCE: u64 = 1 << 8;
+pub const CR4_OSFXSR: u64 = 1 << 9;
+pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
+pub const CR4_UMIP: u64 = 1 << 11;
+pub const CR4_LA57: u64 = 1 << 12;
+pub const CR4_VMXE: u64 = 1 << 13;
+pub const CR4_SMXE: u64 = 1 << 14;
+pub const CR4_FSGSBASE: u64 = 1 << 16;
+pub const CR4_PCIDE: u64 = 1 << 17;
+pub const CR4_OSXSAVE: u64 = 1 << 18;
+pub const CR4_SMEP: u64 = 1 << 20;
+pub const CR4_SMAP: u64 = 1 << 21;
+pub const CR4_PKE: u64 = 1 << 22;
+
+// ---- Darwin 25 `osfmk/i386/proc_reg.h` Architectural MSR Addresses ----
+pub const MSR_IA32_APIC_BASE: u32 = 0x1B;
+pub const MSR_IA32_PAT: u32 = 0x277;
+pub const MSR_IA32_TSC_DEADLINE: u32 = 0x6E0;
+pub const MSR_IA32_EFER: u32 = 0xC000_0080;
+pub const MSR_IA32_STAR: u32 = 0xC000_0081;
+pub const MSR_IA32_LSTAR: u32 = 0xC000_0082;
+pub const MSR_IA32_CSTAR: u32 = 0xC000_0083;
+pub const MSR_IA32_FMASK: u32 = 0xC000_0084;
+pub const MSR_IA32_FS_BASE: u32 = 0xC000_0100;
+pub const MSR_IA32_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const MSR_IA32_TSC_AUX: u32 = 0xC000_0103;
+
+// ---- `MSR_IA32_EFER` Bits ----
+pub const EFER_SCE: u64 = 1 << 0;
+pub const EFER_LME: u64 = 1 << 8;
+pub const EFER_LMA: u64 = 1 << 10;
+pub const EFER_NXE: u64 = 1 << 11;
+
+// ---- Darwin 25 `osfmk/i386/eflags.h` RFLAGS Bits ----
+pub const RFLAGS_CF: u64 = 0x0000_0001;
+pub const RFLAGS_PF: u64 = 0x0000_0004;
+pub const RFLAGS_AF: u64 = 0x0000_0010;
+pub const RFLAGS_ZF: u64 = 0x0000_0040;
+pub const RFLAGS_SF: u64 = 0x0000_0080;
+pub const RFLAGS_TF: u64 = 0x0000_0100;
+pub const RFLAGS_IF: u64 = 0x0000_0200;
+pub const RFLAGS_DF: u64 = 0x0000_0400;
+pub const RFLAGS_OF: u64 = 0x0000_0800;
+pub const RFLAGS_IOPL_MASK: u64 = 0x0000_3000;
+pub const RFLAGS_NT: u64 = 0x0000_4000;
+pub const RFLAGS_RF: u64 = 0x0001_0000;
+pub const RFLAGS_VM: u64 = 0x0002_0000;
+pub const RFLAGS_AC: u64 = 0x0004_0000;
+pub const RFLAGS_VIF: u64 = 0x0008_0000;
+pub const RFLAGS_VIP: u64 = 0x0010_0000;
+pub const RFLAGS_ID: u64 = 0x0020_0000;
+
+// ---- Darwin 25 `osfmk/i386/proc_reg.h` XCR0 (XFEM) Bits ----
+pub const XCR0_X87: u64 = 1 << 0;
+pub const XCR0_SSE: u64 = 1 << 1;
+pub const XCR0_AVX: u64 = 1 << 2;
+pub const XCR0_OPMASK: u64 = 1 << 5;
+pub const XCR0_ZMM_HI256: u64 = 1 << 6;
+pub const XCR0_HI16_ZMM: u64 = 1 << 7;
+

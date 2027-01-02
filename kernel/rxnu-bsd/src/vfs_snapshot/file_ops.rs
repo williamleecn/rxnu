@@ -87,7 +87,7 @@ impl VfsSnapshotSubsystem {
         }
 
         let (src_bytes, src_mode) = match vfs.lookup_ex(&src_resolved, false)? {
-            VfsEntry::RegularFile { buf, mode, .. } => (buf.lock().clone(), mode),
+            VfsEntry::RegularFile { buf, mode, .. } => (buf.read().clone(), mode),
             _ => return Err(Errno::Einval),
         };
 

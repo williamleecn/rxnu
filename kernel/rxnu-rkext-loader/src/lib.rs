@@ -26,6 +26,124 @@ const ELFDATA2LSB: u8 = 1;
 const ET_REL: u16 = 1;
 const EM_X86_64: u16 = 62;
 
+// ---------------------------------------------------------------------------
+// Darwin 25 `EXTERNAL_HEADERS/mach-o/loader.h` constants (xnu-12377.121.6)
+// ---------------------------------------------------------------------------
+
+pub const MH_MAGIC_64: u32 = 0xfeed_facf;
+pub const MH_CIGAM_64: u32 = 0xcffa_edfe;
+
+pub const MH_OBJECT: u32 = 0x1;
+pub const MH_EXECUTE: u32 = 0x2;
+pub const MH_DYLIB: u32 = 0x6;
+pub const MH_DYLINKER: u32 = 0x7;
+pub const MH_BUNDLE: u32 = 0x8;
+pub const MH_KEXT_BUNDLE: u32 = 0xB;
+pub const MH_FILESET: u32 = 0xC;
+
+pub const MH_NOUNDEFS: u32 = 0x0000_0001;
+pub const MH_INCRLINK: u32 = 0x0000_0002;
+pub const MH_DYLDLINK: u32 = 0x0000_0004;
+pub const MH_BINDATLOAD: u32 = 0x0000_0008;
+pub const MH_TWOLEVEL: u32 = 0x0000_0080;
+pub const MH_FORCE_FLAT: u32 = 0x0000_0100;
+pub const MH_PIE: u32 = 0x0020_0000;
+pub const MH_HAS_TLV_DESCRIPTORS: u32 = 0x0080_0000;
+pub const MH_NO_HEAP_EXECUTION: u32 = 0x0100_0000;
+pub const MH_APP_EXTENSION_SAFE: u32 = 0x0200_0000;
+
+pub const LC_REQ_DYLD: u32 = 0x8000_0000;
+pub const LC_SYMTAB: u32 = 0x2;
+pub const LC_DYSYMTAB: u32 = 0xB;
+pub const LC_SEGMENT_64: u32 = 0x19;
+pub const LC_UUID: u32 = 0x1B;
+pub const LC_CODE_SIGNATURE: u32 = 0x1D;
+pub const LC_SEGMENT_SPLIT_INFO: u32 = 0x1E;
+pub const LC_FUNCTION_STARTS: u32 = 0x26;
+pub const LC_BUILD_VERSION: u32 = 0x32;
+pub const LC_DYLD_EXPORTS_TRIE: u32 = 0x33 | LC_REQ_DYLD;
+pub const LC_DYLD_CHAINED_FIXUPS: u32 = 0x34 | LC_REQ_DYLD;
+pub const LC_FILESET_ENTRY: u32 = 0x35 | LC_REQ_DYLD;
+
+// ---------------------------------------------------------------------------
+// Darwin 25 `EXTERNAL_HEADERS/mach-o/nlist.h` masks (xnu-12377.121.6)
+// ---------------------------------------------------------------------------
+
+pub const N_STAB: u8 = 0xe0;
+pub const N_PEXT: u8 = 0x10;
+pub const N_TYPE: u8 = 0x0e;
+pub const N_EXT: u8 = 0x01;
+
+pub const N_UNDF: u8 = 0x0;
+pub const N_ABS: u8 = 0x2;
+pub const N_SECT: u8 = 0xe;
+pub const N_PBUD: u8 = 0xc;
+pub const N_INDR: u8 = 0xa;
+
+// ---------------------------------------------------------------------------
+// Darwin 25 `EXTERNAL_HEADERS/mach-o/x86_64/reloc.h` types (xnu-12377.121.6)
+// ---------------------------------------------------------------------------
+
+pub const X86_64_RELOC_UNSIGNED: u32 = 0;
+pub const X86_64_RELOC_SIGNED: u32 = 1;
+pub const X86_64_RELOC_BRANCH: u32 = 2;
+pub const X86_64_RELOC_GOT_LOAD: u32 = 3;
+pub const X86_64_RELOC_GOT: u32 = 4;
+pub const X86_64_RELOC_SUBTRACTOR: u32 = 5;
+pub const X86_64_RELOC_SIGNED_1: u32 = 6;
+pub const X86_64_RELOC_SIGNED_2: u32 = 7;
+pub const X86_64_RELOC_SIGNED_4: u32 = 8;
+pub const X86_64_RELOC_TLV: u32 = 9;
+
+// ---------------------------------------------------------------------------
+// Darwin 25 `osfmk/mach/kmod.h` & `libkern/OSKextLib{,Private}.h` constants
+// ---------------------------------------------------------------------------
+
+pub const KMOD_MAX_NAME: usize = 64;
+pub const KMOD_INFO_VERSION: u32 = 1;
+
+/// Invalid load tag sentinel (`0`) for RXNU Wave 22 compatibility.
+#[allow(non_upper_case_globals)]
+pub const KOSKextLoadTagInvalid: u32 = 0;
+
+/// Exact Darwin 25 `kOSKextInvalidLoadTag` (`(OSKextLoadTag)(-1)`) from `OSKextLib.h`.
+#[allow(non_upper_case_globals)]
+pub const kOSKextInvalidLoadTag: u32 = u32::MAX;
+
+#[allow(non_upper_case_globals)]
+pub const kCFBundleIdentifierKey: &str = "CFBundleIdentifier";
+#[allow(non_upper_case_globals)]
+pub const kCFBundleVersionKey: &str = "CFBundleVersion";
+#[allow(non_upper_case_globals)]
+pub const kOSBundleUUIDKey: &str = "OSBundleUUID";
+#[allow(non_upper_case_globals)]
+pub const kOSBundleLoadTagKey: &str = "OSBundleLoadTag";
+#[allow(non_upper_case_globals)]
+pub const kOSBundleLoadAddressKey: &str = "OSBundleLoadAddress";
+#[allow(non_upper_case_globals)]
+pub const kOSBundleLoadSizeKey: &str = "OSBundleLoadSize";
+#[allow(non_upper_case_globals)]
+pub const kOSBundleWiredSizeKey: &str = "OSBundleWiredSize";
+#[allow(non_upper_case_globals)]
+pub const kOSBundleDependenciesKey: &str = "OSBundleDependencies";
+
+#[allow(non_upper_case_globals)]
+pub const kOSKextBundleIDKey: &str = kCFBundleIdentifierKey;
+#[allow(non_upper_case_globals)]
+pub const kOSKextVersionKey: &str = kCFBundleVersionKey;
+#[allow(non_upper_case_globals)]
+pub const kOSKextLoadTagKey: &str = kOSBundleLoadTagKey;
+#[allow(non_upper_case_globals)]
+pub const kOSKextLoadAddressKey: &str = kOSBundleLoadAddressKey;
+#[allow(non_upper_case_globals)]
+pub const kOSKextLoadSizeKey: &str = kOSBundleLoadSizeKey;
+#[allow(non_upper_case_globals)]
+pub const kOSKextWiredSizeKey: &str = kOSBundleWiredSizeKey;
+#[allow(non_upper_case_globals)]
+pub const kOSKextUUIDKey: &str = kOSBundleUUIDKey;
+#[allow(non_upper_case_globals)]
+pub const kOSKextDependenciesKey: &str = kOSBundleDependenciesKey;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RkextLoadError {
     TruncatedElf,

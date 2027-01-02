@@ -183,7 +183,7 @@ struct SharedRegularFileMmap {
     map_len: usize,
     file_off: u64,
     path: String,
-    buf: Arc<rxnu_hal::sync::IrqSpinLock<Vec<u8>>>,
+    buf: Arc<crate::vfs::dir_link_nlink::SyncedFileBuf>,
     cache_id: Arc<core::sync::atomic::AtomicU64>,
     mode: u16,
 }
@@ -222,7 +222,7 @@ pub fn register_shared_file_mmap(
     map_len: usize,
     file_off: u64,
     path: String,
-    buf: Arc<rxnu_hal::sync::IrqSpinLock<Vec<u8>>>,
+    buf: Arc<crate::vfs::dir_link_nlink::SyncedFileBuf>,
     cache_id: Arc<core::sync::atomic::AtomicU64>,
     mode: u16,
 ) {
@@ -260,7 +260,7 @@ fn flush_single_shared_region(
     if ov_end <= ov_start {
         return;
     }
-    let cur_file_len = reg.buf.lock().len() as u64;
+    let cur_file_len = reg.buf.read().len() as u64;
     let rel_off = ov_start - r_start;
     let dst_file_off = reg.file_off.saturating_add(rel_off);
     if dst_file_off >= cur_file_len {
@@ -283,7 +283,7 @@ fn flush_single_shared_region(
             break;
         };
         {
-            let mut fg = reg.buf.lock();
+            let mut fg = reg.buf.write();
             let d_start = (dst_file_off as usize).saturating_add(done);
             let d_end = d_start.saturating_add(vm_chunk.len()).min(fg.len());
             if d_end > d_start && fg[d_start..d_end] != vm_chunk[..(d_end - d_start)] {
@@ -413,7 +413,7 @@ pub fn drop_shared_file_mmaps_for_pid(pid: u32) {
 }
 
 struct SharedRegularFileShmEntry {
-    weak_buf: Weak<rxnu_hal::sync::IrqSpinLock<Vec<u8>>>,
+    weak_buf: Weak<crate::vfs::dir_link_nlink::SyncedFileBuf>,
     shm: Arc<PosixShmObject>,
 }
 
@@ -432,7 +432,7 @@ static SHARED_REGULAR_FILE_SHM_SHARDS: [SharedRegularFileShmShard; SHARED_MMAP_S
 /// Looks up an active zero-copy `PosixShmObject` backing a `RegularFile` `buf`, verifying
 /// `Weak::ptr_eq` to prevent ABA reuse after an unlinked file's `Arc` is dropped.
 pub fn lookup_shared_regular_file_shm(
-    buf: &Arc<rxnu_hal::sync::IrqSpinLock<Vec<u8>>>,
+    buf: &Arc<crate::vfs::dir_link_nlink::SyncedFileBuf>,
 ) -> Option<Arc<PosixShmObject>> {
     let key = Arc::as_ptr(buf) as usize;
     let probe = Arc::downgrade(buf);
@@ -452,7 +452,7 @@ pub fn lookup_shared_regular_file_shm(
 /// physical frames. Never holds any `IrqSpinLock` while allocating physical frames.
 pub fn get_or_create_shared_regular_file_shm(
     path: &str,
-    buf: &Arc<rxnu_hal::sync::IrqSpinLock<Vec<u8>>>,
+    buf: &Arc<crate::vfs::dir_link_nlink::SyncedFileBuf>,
     mode: u16,
     min_bytes: usize,
     use_hw: bool,
@@ -471,13 +471,13 @@ pub fn get_or_create_shared_regular_file_shm(
     };
     if let Some(shm) = existing {
         let cur_shm_sz = shm.size_bytes() as usize;
-        let buf_len = buf.lock().len();
+        let buf_len = buf.read().len();
         if buf_len > cur_shm_sz && buf_len <= MAX_POSIX_SHM_BYTES {
             let mut off = cur_shm_sz;
             let mut chunk = vec![0u8; SHARED_MMAP_CHUNK_BYTES];
             while off < buf_len {
                 let take = {
-                    let fg = buf.lock();
+                    let fg = buf.read();
                     if off >= fg.len() {
                         0
                     } else {
@@ -496,7 +496,7 @@ pub fn get_or_create_shared_regular_file_shm(
         return Ok(shm);
     }
 
-    let buf_len = buf.lock().len();
+    let buf_len = buf.read().len();
     if buf_len > MAX_POSIX_SHM_BYTES {
         return Err(Errno::Efbig);
     }
@@ -509,7 +509,7 @@ pub fn get_or_create_shared_regular_file_shm(
             let mut chunk = vec![0u8; SHARED_MMAP_CHUNK_BYTES];
             while off < buf_len {
                 let take = {
-                    let fg = buf.lock();
+                    let fg = buf.read();
                     if off >= fg.len() {
                         0
                     } else {
@@ -565,14 +565,14 @@ pub fn get_or_create_shared_regular_file_shm(
 /// Syncs bytes from an active `SharedRegularFileShm` back into `buf` (up to `buf.len()`) so
 /// `MAP_PRIVATE` mappings observe the latest `MAP_SHARED` writes.
 pub fn sync_shared_regular_file_shm_to_buf(
-    buf: &Arc<rxnu_hal::sync::IrqSpinLock<Vec<u8>>>,
+    buf: &Arc<crate::vfs::dir_link_nlink::SyncedFileBuf>,
     cache_id: &AtomicU64,
     use_hw: bool,
 ) {
     let Some(shm) = lookup_shared_regular_file_shm(buf) else {
         return;
     };
-    let logical_len = buf.lock().len();
+    let logical_len = buf.read().len();
     let copy_len = logical_len.min(shm.size_bytes() as usize);
     if copy_len == 0 {
         return;
@@ -589,7 +589,7 @@ pub fn sync_shared_regular_file_shm_to_buf(
             break;
         }
         {
-            let mut fg = buf.lock();
+            let mut fg = buf.write();
             let d_end = off.saturating_add(n).min(fg.len());
             if d_end > off && fg[off..d_end] != tmp[..(d_end - off)] {
                 fg[off..d_end].copy_from_slice(&tmp[..(d_end - off)]);

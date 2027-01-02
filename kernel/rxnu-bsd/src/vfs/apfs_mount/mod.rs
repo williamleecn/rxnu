@@ -305,7 +305,7 @@ impl RamFs {
                 },
             );
             let snap = if self.has_apfs_rw_target(&dst_norm) {
-                Some(buf.lock().clone())
+                Some(buf.read().clone())
             } else {
                 None
             };
