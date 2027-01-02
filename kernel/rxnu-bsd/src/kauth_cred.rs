@@ -153,7 +153,7 @@ impl KauthCredCache {
     }
 
     pub fn cleanup_for_pid(&self, pid: u32) {
-        if pid > 1 {
+        if pid > 1 && self.by_pid.read().contains_key(&pid) {
             self.by_pid.write().remove(&pid);
         }
     }

@@ -27,6 +27,7 @@ pub mod udif_adc_blkx_chunk_spec;
 pub mod lzvn_lzfse_bvx_stream_spec;
 pub mod deflate_zlib_udzo_stream_spec;
 pub mod gzip_udbz_bwt_mtf_stream_spec;
+pub mod xz_lzma2_pbzx_range_decoder_spec;
 
 use alloc::sync::Arc;
 use alloc::vec;

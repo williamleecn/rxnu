@@ -122,17 +122,28 @@ impl SkywalkSubsystem {
 
     pub fn cleanup_for_pid(&self, pid: u32) {
         let mut removed_channels: Vec<Arc<SkywalkChannelEntry>> = Vec::new();
-        for shard in &self.channel_shards {
-            let mut g = shard.channels.write();
-            let to_drop: Vec<u64> = g.values().filter(|c| c.owner_pid == pid).map(|c| c.chan_handle).collect();
-            for cid in to_drop {
-                if let Some(ch) = g.remove(&cid) {
-                    removed_channels.push(ch);
+        if self.active_channels_count.load(Ordering::Acquire) > 0 {
+            for shard in &self.channel_shards {
+                if !shard.channels.read().values().any(|c| c.owner_pid == pid) {
+                    continue;
+                }
+                let mut g = shard.channels.write();
+                let to_drop: Vec<u64> = g.values().filter(|c| c.owner_pid == pid).map(|c| c.chan_handle).collect();
+                for cid in to_drop {
+                    if let Some(ch) = g.remove(&cid) {
+                        removed_channels.push(ch);
+                    }
                 }
             }
         }
         let dropped_ch_count = removed_channels.len() as u64;
-        let changed = {
+        let need_meta_write = dropped_ch_count > 0 || {
+            let mr = self.meta.read();
+            mr.controllers.values().any(|c| c.owner_pid == pid)
+                || mr.nexuses.values().any(|n| n.owner_pid == pid)
+                || mr.providers.values().any(|p| p.owner_pid == pid)
+        };
+        let changed = if need_meta_write {
             let mut m = self.meta.write();
             let before = (m.controllers.len(), m.providers.len(), m.nexuses.len());
             for ch in &removed_channels {
@@ -148,6 +159,8 @@ impl SkywalkSubsystem {
             self.providers_count.store(providers.len() as u64, Ordering::Relaxed);
             self.nexuses_count.store(nexuses.len() as u64, Ordering::Relaxed);
             dropped_ch_count > 0 || before != (m.controllers.len(), m.providers.len(), m.nexuses.len())
+        } else {
+            false
         };
         if dropped_ch_count > 0 {
             self.active_channels_count.fetch_sub(dropped_ch_count, Ordering::Relaxed);

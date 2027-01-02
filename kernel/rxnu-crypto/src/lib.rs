@@ -24,6 +24,7 @@ pub mod esp_chachapoly_md5;
 pub mod nist_drbg_hmac_ctr_kbkdf;
 pub mod nist_fips203_mlkem768;
 pub mod nist_fips204_mldsa65;
+pub mod nist_p521_ecdsa_rfc5649_kwp;
 pub mod p256_ecdsa_verify;
 pub mod p384_ecdsa_verify;
 pub mod pbkdf2_hkdf_cmac;

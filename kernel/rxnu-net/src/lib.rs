@@ -40,6 +40,7 @@ pub mod pf;
 pub mod pf_consts;
 pub mod pfkeyv2_nat464_ntstat_darwin25;
 pub mod radix_bloom_flowadv_pktlog_darwin25;
+pub mod skywalk_pbufpool_netsrc_rawcb_darwin25;
 pub mod skywalk_rule_pktq_llc_mcast_darwin25;
 pub mod tcp_fsm_icmp_dlil_darwin25;
 pub mod wire_proto;

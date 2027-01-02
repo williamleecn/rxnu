@@ -16,6 +16,7 @@ pub mod socket_machservice_activation_spec;
 pub mod launch_constraints_lwcr_eval_spec;
 pub mod xpc_domain_endpoint_acl_spec;
 pub mod vproc_pressured_exit_throttle_spec;
+pub mod xpc_event_stream_matching_spec;
 pub mod plist;
 pub mod xpc_wire;
 

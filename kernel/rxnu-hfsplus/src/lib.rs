@@ -19,6 +19,7 @@ mod cache;
 pub mod consts;
 pub mod deflate_lzvn;
 pub mod extents_overflow_spec;
+pub mod badblocks_startup_extent_spill_spec;
 pub mod finder_info_posix_perm_spec;
 pub mod hardlink_private_dir_spec;
 pub mod hotfiles_journal_spec;

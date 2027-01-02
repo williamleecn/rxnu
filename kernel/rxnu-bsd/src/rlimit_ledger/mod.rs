@@ -229,7 +229,10 @@ impl RlimitLedgerSubsystem {
     }
 
     pub fn cleanup_on_exit(&self, pid: u32) {
-        self.shard_for(pid).write().remove(&pid);
+        let shard = self.shard_for(pid);
+        if shard.read().contains_key(&pid) {
+            shard.write().remove(&pid);
+        }
     }
 
     pub fn get_rlimit_pair(&self, pid: u32, raw_resource: u32) -> BsdResult<RlimitPair> {

@@ -254,17 +254,24 @@ impl CoalitionPersonaSubsystem {
     }
 
     pub fn record_process_exit(&self, pid: u32) {
-        let cid = self
-            .pid_coalition_shard(pid)
-            .write()
-            .remove(&pid)
-            .unwrap_or(COALITION_ID_KERNEL);
-        if let Some(c) = self.coalition_shard(cid).write().get_mut(&cid) {
-            c.active_pids.remove(&pid);
-            c.tasks_exited += 1;
-            c.cpu_time_ns = c.cpu_time_ns.saturating_add(500_000);
+        let cid = if self.pid_coalition_shard(pid).read().contains_key(&pid) {
+            self.pid_coalition_shard(pid)
+                .write()
+                .remove(&pid)
+                .unwrap_or(COALITION_ID_KERNEL)
+        } else {
+            COALITION_ID_KERNEL
+        };
+        if self.coalition_shard(cid).read().contains_key(&cid) {
+            if let Some(c) = self.coalition_shard(cid).write().get_mut(&cid) {
+                c.active_pids.remove(&pid);
+                c.tasks_exited += 1;
+                c.cpu_time_ns = c.cpu_time_ns.saturating_add(500_000);
+            }
         }
-        self.pid_persona_shard(pid).write().remove(&pid);
+        if self.pid_persona_shard(pid).read().contains_key(&pid) {
+            self.pid_persona_shard(pid).write().remove(&pid);
+        }
     }
 
     fn read_cid_param(proc: &BsdProcess, cid_arg: u64) -> BsdResult<u64> {

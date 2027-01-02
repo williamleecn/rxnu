@@ -26,6 +26,7 @@ pub mod vm;
 pub mod vm_compressor_wkdm_lz4_darwin25;
 pub mod pmap_cs_swap_pager_darwin25;
 pub mod kdp_hostnotify_compager_darwin25;
+pub mod stackshot_extmod_auditsess_uxh_darwin25;
 pub mod voucher;
 pub mod voucher_consts;
 pub mod voucher_taskident_traptelem_mementry_darwin25;

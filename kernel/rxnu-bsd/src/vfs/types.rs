@@ -503,8 +503,13 @@ pub(crate) fn alloc_proc_instance_id() -> usize {
 }
 
 pub(crate) fn purge_proc_instance_maps(key: usize) {
-    PROC_THREAD_MAP.write_for_key(key).remove(&key);
-    PROC_UDATA_MAP[udata_shard_idx(key)].0.write().remove(&key);
+    if PROC_THREAD_MAP.read_for_key(key).contains_key(&key) {
+        PROC_THREAD_MAP.write_for_key(key).remove(&key);
+    }
+    let udata_shard = &PROC_UDATA_MAP[udata_shard_idx(key)].0;
+    if udata_shard.read().contains_key(&key) {
+        udata_shard.write().remove(&key);
+    }
 }
 
 pub(crate) fn store_proc_exit_reason(vfs_addr: usize, pid: u32, entry: ProcExitReasonEntry) {

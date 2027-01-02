@@ -378,3 +378,4 @@ pub mod memmaint_uuidpol_txm_darwin25;
 pub mod ucred_priv_unpcb_uxexc_darwin25;
 pub mod sockfilter_mcache_sbuf_lockf_darwin25;
 pub mod devfs_fifofs_specfs_swapon_darwin25;
+pub mod nfs_gss_rvcache_routefs_union_darwin25;

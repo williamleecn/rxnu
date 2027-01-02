@@ -212,7 +212,11 @@ impl SfiPolicySubsystem {
         {
             return;
         }
-        if let Some(removed) = self.pid_shards[sfi_pid_shard(pid)].0.write().remove(&pid) {
+        let shard = &self.pid_shards[sfi_pid_shard(pid)].0;
+        if !shard.read().contains_key(&pid) {
+            return;
+        }
+        if let Some(removed) = shard.write().remove(&pid) {
             if let Some(flag) = removed.flag {
                 self.active_pid_flags.fetch_sub(1, Ordering::Release);
                 if flag == SFI_PROCESS_SET_MANAGED {

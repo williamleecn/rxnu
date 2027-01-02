@@ -463,6 +463,9 @@ impl PosixSemSubsystem {
 
     /// Closes all open `sem_t *` handles of `pid` on `execve()` or process termination (`FD_CLOEXEC`).
     pub fn close_all_for_pid(&self, pid: u32) {
+        if !self.proc_shard(pid).read().contains_key(&pid) {
+            return;
+        }
         let removed_opt = self.proc_shard(pid).write().remove(&pid);
         if let Some(tbl) = removed_opt {
             for (_, sem) in tbl.handles {

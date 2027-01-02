@@ -300,10 +300,16 @@ impl NecpSubsystem {
 
     pub fn cleanup_for_pid(&self, pid: u32) {
         for shard in &self.pid_fd_shards {
+            if !shard.handles.read().keys().any(|(p, _)| *p == pid) {
+                continue;
+            }
             shard.handles.write().retain(|(p, _), _| *p != pid);
         }
         let mut dropped_flows = 0u64;
         for shard in &self.client_shards {
+            if !shard.handles.read().values().any(|cfd| cfd.owner_pid == pid) {
+                continue;
+            }
             shard.handles.write().retain(|_, cfd| {
                 if cfd.owner_pid == pid {
                     dropped_flows += cfd.clients.values().map(|c| c.flows.len() as u64).sum::<u64>();
@@ -315,6 +321,9 @@ impl NecpSubsystem {
         }
         self.subtract_flows(dropped_flows);
         for shard in &self.session_shards {
+            if !shard.handles.read().values().any(|sfd| sfd.owner_pid == pid) {
+                continue;
+            }
             shard.handles.write().retain(|_, sfd| sfd.owner_pid != pid);
         }
     }

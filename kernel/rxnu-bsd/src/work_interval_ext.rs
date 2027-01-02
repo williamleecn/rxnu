@@ -156,37 +156,50 @@ impl WorkIntervalSubsystem {
     pub fn cleanup_for_pid(&self, pid: u32) {
         let mut removed_kuids = Vec::new();
         let mut removed_wi = 0u64;
-        for shard in &self.intervals {
-            shard.0.write().retain(|_, e| {
-                if e.creator_pid == pid {
-                    if e.port_kuid != 0 {
-                        removed_kuids.push(e.port_kuid);
-                    }
-                    removed_wi += 1;
-                    false
-                } else {
-                    true
+        if self.active_intervals.load(Ordering::Acquire) > 0 {
+            for shard in &self.intervals {
+                if !shard.0.read().values().any(|e| e.creator_pid == pid) {
+                    continue;
                 }
-            });
-        }
-        if removed_wi > 0 {
-            self.active_intervals.fetch_sub(removed_wi, Ordering::Relaxed);
-        }
-        for k in removed_kuids {
-            self.port_kuid_shard(k).write().remove(&k);
+                shard.0.write().retain(|_, e| {
+                    if e.creator_pid == pid {
+                        if e.port_kuid != 0 {
+                            removed_kuids.push(e.port_kuid);
+                        }
+                        removed_wi += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if removed_wi > 0 {
+                self.active_intervals.fetch_sub(removed_wi, Ordering::Relaxed);
+            }
+            for k in removed_kuids {
+                self.port_kuid_shard(k).write().remove(&k);
+            }
         }
         for shard in &self.port_map {
+            if !shard.0.read().keys().any(|&(p, _)| p == pid) {
+                continue;
+            }
             shard.0.write().retain(|&(p, _), _| p != pid);
         }
-        let mut removed_wl = 0u64;
-        for shard in &self.workloops {
-            let mut g = shard.0.write();
-            let before = g.len();
-            g.retain(|&(p, _), _| p != pid);
-            removed_wl += (before - g.len()) as u64;
-        }
-        if removed_wl > 0 {
-            self.active_workloops.fetch_sub(removed_wl, Ordering::Relaxed);
+        if self.active_workloops.load(Ordering::Acquire) > 0 {
+            let mut removed_wl = 0u64;
+            for shard in &self.workloops {
+                if !shard.0.read().keys().any(|&(p, _)| p == pid) {
+                    continue;
+                }
+                let mut g = shard.0.write();
+                let before = g.len();
+                g.retain(|&(p, _), _| p != pid);
+                removed_wl += (before - g.len()) as u64;
+            }
+            if removed_wl > 0 {
+                self.active_workloops.fetch_sub(removed_wl, Ordering::Relaxed);
+            }
         }
     }
 

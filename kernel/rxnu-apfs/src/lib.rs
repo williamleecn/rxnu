@@ -57,6 +57,7 @@ pub mod snap_visibility_ext_spec;
 mod native_volume_cache;
 mod native_volume_read;
 pub mod spaceman_bitmap_spec;
+pub mod spaceman_free_queue_datazone_spec;
 mod streaming_builder;
 pub mod xf_blob_ext_spec;
 pub mod xattr_sibling_spec;
