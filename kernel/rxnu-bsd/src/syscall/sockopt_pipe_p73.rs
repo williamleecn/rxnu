@@ -162,6 +162,10 @@ pub fn handle_sys_pipe_p73(proc: &BsdProcess) -> BsdResult<(i32, i32)> {
 pub const SO_LABEL_DARWIN: i32 = 0x1010;
 pub const SO_PEERLABEL_DARWIN: i32 = 0x1011;
 
+pub use crate::net_tracker_qos_consts::{
+    is_darwin_private_sockopt, is_valid_flush_tc, SO_TC_ALL, SO_TC_MAX, SO_TC_UNSPEC,
+};
+
 const SOCKET_LABEL_SHARDS: usize = 16;
 
 #[repr(align(64))]

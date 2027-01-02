@@ -94,7 +94,7 @@ impl VirtioGpuController {
         hot_y: u32,
     ) -> Result<u64, KernReturn> {
         let packed = pack_cursor_64x64_bgra(width, height, bgra_pixels);
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.cursor_img_frames.len() < VIRTIO_GPU_CURSOR_PAGES {
             return Err(KernReturn::NoSpace);
         }
@@ -181,7 +181,7 @@ impl VirtioGpuController {
 
     /// Hides the hardware cursor on Scanout `0` by submitting `UPDATE_CURSOR` with `resource_id = 0`.
     pub fn hide_cursor(&self) -> Result<u64, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.cursor_resource_id == 0 {
             return Ok(st.cursorq_commands);
         }
@@ -193,7 +193,7 @@ impl VirtioGpuController {
 
     /// Moves the active hardware cursor to `(x, y)` over `cursorq` (`queue #1`) in zero `controlq` round-trips!
     pub fn move_cursor(&self, x: u32, y: u32) -> Result<u64, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.cursor_resource_id == 0 {
             return Err(KernReturn::InvalidArgument);
         }
@@ -207,23 +207,23 @@ impl VirtioGpuController {
     }
 
     pub fn edid_blob(&self) -> Vec<u8> {
-        self.state.lock().raw_edid.clone()
+        self.state.read().raw_edid.clone()
     }
 
     pub fn parsed_edid(&self) -> ParsedVesaEdid {
-        self.state.lock().parsed_edid.clone()
+        self.state.read().parsed_edid.clone()
     }
 
     pub fn mode_switches(&self) -> u64 {
-        self.state.lock().mode_switches
+        self.state.read().mode_switches
     }
 
     pub fn edid_negotiated(&self) -> bool {
-        self.state.lock().edid_negotiated
+        self.state.read().edid_negotiated
     }
 
     pub fn unref_resource(&self, resource_id: u32) {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if st.registered_resources.remove(&resource_id).is_some() {
             if st.backbuffer_resource_id == resource_id {
                 st.backbuffer_resource_id = 0;
@@ -234,7 +234,7 @@ impl VirtioGpuController {
     }
 
     pub fn commit_display_mode(&self, width: u32, height: u32) -> Result<u64, KernReturn> {
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         if !st.parsed_edid.supports_mode(width, height) {
             return Err(KernReturn::InvalidArgument);
         }

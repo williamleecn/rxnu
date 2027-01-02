@@ -103,11 +103,35 @@ impl RamFs {
         Ok((reg_cnt, sym_cnt, dir_cnt))
     }
 
+    /// Mount a genuine Apple `NativeApfsVolume` directly into `SharedNativeApfsVol::Rw(IrqRwLock)`
+    /// via on-demand `NativeApfsPageSource` streaming (zero `IrqSpinLock`, zero full-file preload).
+    pub fn mount_native_apfs_streaming_volume_owned(
+        &self,
+        vol: NativeApfsVolume,
+        mount_as_root_overlay: bool,
+    ) -> BsdResult<(usize, usize, usize)> {
+        self.mount_native_apfs_streaming_shared(
+            super::apfs_root_mount::SharedNativeApfsVol::from_owned(vol),
+            mount_as_root_overlay,
+        )
+    }
+
     /// Mount a genuine Apple `NativeApfsVolume` (macOS / `hdiutil` / RXNU-formatted) via
     /// on-demand `NativeApfsPageSource` streaming (zero full-file RAM preload!).
     pub fn mount_native_apfs_streaming_volume(
         &self,
         vol: Arc<IrqSpinLock<NativeApfsVolume>>,
+        mount_as_root_overlay: bool,
+    ) -> BsdResult<(usize, usize, usize)> {
+        self.mount_native_apfs_streaming_shared(
+            super::apfs_root_mount::SharedNativeApfsVol::from_spin_arc(vol),
+            mount_as_root_overlay,
+        )
+    }
+
+    fn mount_native_apfs_streaming_shared(
+        &self,
+        vol: Arc<super::apfs_root_mount::SharedNativeApfsVol>,
         mount_as_root_overlay: bool,
     ) -> BsdResult<(usize, usize, usize)> {
         let (clean_vol, catalog, all_xattrs) = {
@@ -161,7 +185,7 @@ impl RamFs {
                 } => {
                     reg_cnt += 1;
                     let src: Arc<dyn FilePageSource> =
-                        NativeApfsPageSource::new(Arc::clone(&vol), oid, size_bytes);
+                        NativeApfsPageSource::new_shared(Arc::clone(&vol), oid, size_bytes);
                     let vp = format!("/Volumes/{}{}", clean_vol, path);
                     Self::ensure_parent_dirs_pub(&mut g, &vp);
                     g.insert(

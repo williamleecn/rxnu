@@ -368,6 +368,23 @@ pub(crate) fn handle_sys_setsockopt(
     }
     let sid = proc.fds.lock().get_socket_id(fd)?;
     if level == rxnu_net::SOL_SOCKET_DARWIN
+        && crate::net_tracker_qos_consts::is_darwin_private_sockopt(optname)
+    {
+        let raw_bytes = if optlen > 0 {
+            proc.task
+                .vm
+                .lock()
+                .read_user_bytes(optval_va, optlen.min(64))
+                .map_err(Errno::from_kern_return)?
+        } else {
+            Vec::new()
+        };
+        proc.vfs
+            .net_tracker_qos
+            .set_socket_private_opt(proc, sid, optname, &raw_bytes)?;
+        return Ok(0);
+    }
+    if level == rxnu_net::SOL_SOCKET_DARWIN
         && matches!(
             optname,
             crate::syscall::sockopt_pipe_p73::SO_LABEL_DARWIN

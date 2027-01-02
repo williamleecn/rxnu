@@ -82,7 +82,15 @@ pub const VTIME: usize = 17;
 pub const VSTATUS: usize = 18;
 pub const POSIX_VDISABLE: u8 = 0xFF;
 
-// Darwin `c_iflag`, `c_oflag`, `c_cflag`, `c_lflag` bitmasks
+// Darwin `c_iflag` — software input processing (`xnu/bsd/sys/termios.h`)
+pub const IGNBRK: u64 = 0x0000_0001;
+pub const BRKINT: u64 = 0x0000_0002;
+pub const IGNPAR: u64 = 0x0000_0004;
+pub const PARMRK: u64 = 0x0000_0008;
+pub const INPCK: u64 = 0x0000_0010;
+pub const ISTRIP: u64 = 0x0000_0020;
+pub const INLCR: u64 = 0x0000_0040;
+pub const IGNCR: u64 = 0x0000_0080;
 pub const ICRNL: u64 = 0x0000_0100;
 pub const IXON: u64 = 0x0000_0200;
 pub const IXOFF: u64 = 0x0000_0400;
@@ -90,22 +98,119 @@ pub const IXANY: u64 = 0x0000_0800;
 pub const IMAXBEL: u64 = 0x0000_2000;
 pub const IUTF8: u64 = 0x0000_4000;
 
+// Darwin `c_oflag` — software output processing (`xnu/bsd/sys/termios.h`)
 pub const OPOST: u64 = 0x0000_0001;
 pub const ONLCR: u64 = 0x0000_0002;
 pub const OXTABS: u64 = 0x0000_0004;
+pub const ONOEOT: u64 = 0x0000_0008;
+pub const OCRNL: u64 = 0x0000_0010;
+pub const ONOCR: u64 = 0x0000_0020;
+pub const ONLRET: u64 = 0x0000_0040;
+pub const OFILL: u64 = 0x0000_0080;
+pub const NLDLY: u64 = 0x0000_0300;
+pub const TABDLY: u64 = 0x0000_0C04;
+pub const CRDLY: u64 = 0x0000_3000;
+pub const FFDLY: u64 = 0x0000_4000;
+pub const BSDLY: u64 = 0x0000_8000;
+pub const VTDLY: u64 = 0x0001_0000;
+pub const OFDEL: u64 = 0x0002_0000;
+pub const NL0: u64 = 0x0000_0000;
+pub const NL1: u64 = 0x0000_0100;
+pub const NL2: u64 = 0x0000_0200;
+pub const NL3: u64 = 0x0000_0300;
+pub const TAB0: u64 = 0x0000_0000;
+pub const TAB1: u64 = 0x0000_0400;
+pub const TAB2: u64 = 0x0000_0800;
+pub const TAB3: u64 = 0x0000_0004;
+pub const CR0: u64 = 0x0000_0000;
+pub const CR1: u64 = 0x0000_1000;
+pub const CR2: u64 = 0x0000_2000;
+pub const CR3: u64 = 0x0000_3000;
+pub const FF0: u64 = 0x0000_0000;
+pub const FF1: u64 = 0x0000_4000;
+pub const BS0: u64 = 0x0000_0000;
+pub const BS1: u64 = 0x0000_8000;
+pub const VT0: u64 = 0x0000_0000;
+pub const VT1: u64 = 0x0001_0000;
 
+// Darwin `c_cflag` — hardware control of terminal (`xnu/bsd/sys/termios.h`)
+pub const CIGNORE: u64 = 0x0000_0001;
+pub const CSIZE: u64 = 0x0000_0300;
+pub const CS5: u64 = 0x0000_0000;
+pub const CS6: u64 = 0x0000_0100;
+pub const CS7: u64 = 0x0000_0200;
 pub const CS8: u64 = 0x0000_0300;
+pub const CSTOPB: u64 = 0x0000_0400;
 pub const CREAD: u64 = 0x0000_0800;
+pub const PARENB: u64 = 0x0000_1000;
+pub const PARODD: u64 = 0x0000_2000;
 pub const HUPCL: u64 = 0x0000_4000;
+pub const CLOCAL: u64 = 0x0000_8000;
+pub const CCTS_OFLOW: u64 = 0x0001_0000;
+pub const CRTS_IFLOW: u64 = 0x0002_0000;
+pub const CRTSCTS: u64 = CCTS_OFLOW | CRTS_IFLOW;
+pub const CDTR_IFLOW: u64 = 0x0004_0000;
+pub const CDSR_OFLOW: u64 = 0x0008_0000;
+pub const CCAR_OFLOW: u64 = 0x0010_0000;
+pub const MDMBUF: u64 = 0x0010_0000;
 
+// Darwin `c_lflag` — local flags (`xnu/bsd/sys/termios.h`)
 pub const ECHOKE: u64 = 0x0000_0001;
 pub const ECHOE: u64 = 0x0000_0002;
 pub const ECHOK: u64 = 0x0000_0004;
 pub const ECHO: u64 = 0x0000_0008;
 pub const ECHONL: u64 = 0x0000_0010;
+pub const ECHOPRT: u64 = 0x0000_0020;
 pub const ECHOCTL: u64 = 0x0000_0040;
 pub const ISIG: u64 = 0x0000_0080;
 pub const ICANON: u64 = 0x0000_0100;
+pub const ALTWERASE: u64 = 0x0000_0200;
 pub const IEXTEN: u64 = 0x0000_0400;
-
+pub const EXTPROC: u64 = 0x0000_0800;
+pub const TOSTOP: u64 = 0x0040_0000;
+pub const FLUSHO: u64 = 0x0080_0000;
+pub const NOKERNINFO: u64 = 0x0200_0000;
+pub const PENDIN: u64 = 0x2000_0000;
 pub const NOFLSH: u64 = 0x8000_0000;
+
+// Commands passed to `tcsetattr()` (`xnu/bsd/sys/termios.h`)
+pub const TCSANOW: i32 = 0;
+pub const TCSADRAIN: i32 = 1;
+pub const TCSAFLUSH: i32 = 2;
+pub const TCSASOFT: i32 = 0x10;
+
+// `tcflush()` & `tcflow()` selectors (`xnu/bsd/sys/termios.h`)
+pub const TCIFLUSH: i32 = 1;
+pub const TCOFLUSH: i32 = 2;
+pub const TCIOFLUSH: i32 = 3;
+pub const TCOOFF: i32 = 1;
+pub const TCOON: i32 = 2;
+pub const TCIOFF: i32 = 3;
+pub const TCION: i32 = 4;
+
+// Standard baud speeds (`xnu/bsd/sys/termios.h`)
+pub const B0: u64 = 0;
+pub const B50: u64 = 50;
+pub const B75: u64 = 75;
+pub const B110: u64 = 110;
+pub const B134: u64 = 134;
+pub const B150: u64 = 150;
+pub const B200: u64 = 200;
+pub const B300: u64 = 300;
+pub const B600: u64 = 600;
+pub const B1200: u64 = 1200;
+pub const B1800: u64 = 1800;
+pub const B2400: u64 = 2400;
+pub const B4800: u64 = 4800;
+pub const B9600: u64 = 9600;
+pub const B19200: u64 = 19200;
+pub const B38400: u64 = 38400;
+pub const B7200: u64 = 7200;
+pub const B14400: u64 = 14400;
+pub const B28800: u64 = 28800;
+pub const B57600: u64 = 57600;
+pub const B76800: u64 = 76800;
+pub const B115200: u64 = 115200;
+pub const B230400: u64 = 230400;
+pub const EXTA: u64 = 19200;
+pub const EXTB: u64 = 38400;

@@ -255,6 +255,43 @@ impl DarwinTermios {
             c_ospeed: u32::from_le_bytes(b[40..44].try_into().unwrap()) as u64,
         })
     }
+
+    /// Applies Darwin `c_iflag` software input transformations (`ISTRIP`, `IGNCR`, `ICRNL`, `INLCR`)
+    /// to a single byte. Returns `None` when `IGNCR` discards a carriage return.
+    ///
+    /// Order matches XNU/POSIX semantics:
+    /// 1. `ISTRIP` clears bit 7 before CR/NL matching.
+    /// 2. `IGNCR` discards `'\r'` (takes precedence over `ICRNL`).
+    /// 3. `ICRNL` maps `'\r'` -> `'\n'`.
+    /// 4. `INLCR` maps `'\n'` -> `'\r'` (single-pass; never re-maps an `ICRNL`-produced `'\n'`).
+    #[inline]
+    pub fn process_input_byte(&self, mut b: u8) -> Option<u8> {
+        if (self.c_iflag & ISTRIP) != 0 {
+            b &= 0x7F;
+        }
+        if b == b'\r' {
+            if (self.c_iflag & IGNCR) != 0 {
+                return None;
+            }
+            if (self.c_iflag & ICRNL) != 0 {
+                return Some(b'\n');
+            }
+        } else if b == b'\n' && (self.c_iflag & INLCR) != 0 {
+            return Some(b'\r');
+        }
+        Some(b)
+    }
+
+    /// Applies [`Self::process_input_byte`] across an entire input byte slice.
+    pub fn process_input_slice(&self, src: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::with_capacity(src.len());
+        for &b in src {
+            if let Some(nb) = self.process_input_byte(b) {
+                out.push(nb);
+            }
+        }
+        out
+    }
 }
 
 struct PipeInner {

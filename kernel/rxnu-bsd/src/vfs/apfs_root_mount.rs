@@ -145,6 +145,21 @@ pub enum SharedNativeApfsVol {
 }
 
 impl SharedNativeApfsVol {
+    #[inline]
+    pub fn from_owned(vol: NativeApfsVolume) -> Arc<Self> {
+        Arc::new(Self::Rw(IrqRwLock::new(vol)))
+    }
+
+    #[inline]
+    pub fn from_rw_arc(rw: IrqRwLock<NativeApfsVolume>) -> Arc<Self> {
+        Arc::new(Self::Rw(rw))
+    }
+
+    #[inline]
+    pub const fn is_rw_backed(&self) -> bool {
+        matches!(self, Self::Rw(_))
+    }
+
     pub fn from_spin_arc(vol: Arc<IrqSpinLock<NativeApfsVolume>>) -> Arc<Self> {
         match Arc::try_unwrap(vol) {
             Ok(spin) => Arc::new(Self::Rw(IrqRwLock::new(spin.into_inner()))),
@@ -210,6 +225,60 @@ impl MountedApfsRoot {
 }
 
 impl RamFs {
+    /// Mounts an owned Apple `NativeApfsVolume` lazily as the live root filesystem (`/`)
+    /// directly behind `IrqRwLock<NativeApfsVolume>` without constructing any `IrqSpinLock`.
+    pub fn mount_native_apfs_root_owned(
+        &self,
+        mut vol: NativeApfsVolume,
+    ) -> BsdResult<(u64, u64)> {
+        vol.set_cache_capacity(APFS_ROOT_METADATA_CACHE_BLOCKS);
+        vol.set_readahead_blocks(APFS_ROOT_METADATA_READAHEAD_BLOCKS);
+        let apsb = vol.apsb().clone();
+        let has_tmp_symlink = vol
+            .lookup_path_shared("/tmp", false)
+            .is_ok_and(|(_, info)| matches!(info.kind, ApfsNodeKind::Symlink { .. }));
+        let vol_name = apsb.volname;
+        let block_size = vol.block_size() as u32;
+        let total_blocks = vol.total_blocks();
+        let free_blocks = vol.free_blocks();
+        let num_files = apsb.num_files;
+        let num_directories = apsb.num_directories;
+
+        {
+            let mut g = self.files.write();
+            if has_tmp_symlink {
+                let tmp_has_children = g.keys().any(|k| k.starts_with("/tmp/"));
+                if !tmp_has_children && matches!(g.get("/tmp"), Some(VfsEntry::Directory(_))) {
+                    g.remove("/tmp");
+                }
+                g.entry(String::from("/private"))
+                    .or_insert_with(|| VfsEntry::Directory(String::from("/private")));
+                g.entry(String::from("/private/tmp"))
+                    .or_insert_with(|| VfsEntry::Directory(String::from("/private/tmp")));
+                g.entry(String::from("/private/var"))
+                    .or_insert_with(|| VfsEntry::Directory(String::from("/private/var")));
+                g.entry(String::from("/private/var/run"))
+                    .or_insert_with(|| VfsEntry::Directory(String::from("/private/var/run")));
+            }
+        }
+
+        // Bit 63 = 1 guarantees zero overlap with low-32-bit RamFs IDs and HFS+ `(id << 32)` namespaces.
+        let ns_slot = (alloc_file_page_cache_id() & 0x7FFF) << 48;
+        let volume_cache_ns = 0x8000_0000_0000_0000u64 | ns_slot;
+        let vol = SharedNativeApfsVol::from_owned(vol);
+        *self.apfs_root.write() = Some(Arc::new(MountedApfsRoot {
+            vol,
+            volume_cache_ns,
+            vol_name,
+            block_size: block_size.max(4096),
+            total_blocks,
+            free_blocks,
+            num_files,
+            num_directories,
+        }));
+        Ok((num_files, num_directories))
+    }
+
     /// Mounts a genuine Apple `NativeApfsVolume` lazily as the live root filesystem (`/`),
     /// matching `mount_hfsplus_root`: zero full-catalog RAM preload, `/tmp` placeholder cleanup
     /// when APFS provides `/tmp -> private/tmp`, and preserved writable `/private` & `/dev`.

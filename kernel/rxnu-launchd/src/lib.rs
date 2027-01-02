@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{BootstrapSpace, IpcPort, IpcSpace, KernReturn, MachMessage, PortName};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub struct ManagedJobStatus {
 /// `BootstrapSpace` XPC service registration/lookup, and `KeepAlive` crash recovery.
 pub struct RxLaunchdSupervisor {
     bootstrap: Arc<BootstrapSpace>,
-    ipc: IrqSpinLock<IpcSpace>,
+    ipc: IrqRwLock<IpcSpace>,
     bootstrap_recv_port: PortName,
     service_pset: PortName,
     active_jobs: AtomicUsize,
@@ -56,7 +56,7 @@ impl RxLaunchdSupervisor {
         let _ = ipc.insert_pset_member(boot_recv, pset);
         Arc::new(Self {
             bootstrap,
-            ipc: IrqSpinLock::new(ipc),
+            ipc: IrqRwLock::new(ipc),
             bootstrap_recv_port: boot_recv,
             service_pset: pset,
             active_jobs: AtomicUsize::new(0),
@@ -73,7 +73,7 @@ impl RxLaunchdSupervisor {
     }
 
     pub fn bootstrap_endpoint_arc(&self) -> Result<Arc<IpcPort>, KernReturn> {
-        self.ipc.lock().lookup_receive_or_send(self.bootstrap_recv_port)
+        self.ipc.read().lookup_receive_or_send(self.bootstrap_recv_port)
     }
 
     #[inline]
@@ -99,7 +99,7 @@ impl RxLaunchdSupervisor {
         let spec = parse_launchd_plist_xml(xml)?;
         let mut svc_ports = BTreeMap::new();
         {
-            let mut ipc = self.ipc.lock();
+            let mut ipc = self.ipc.write();
             for svc_name in &spec.mach_services {
                 let p = ipc.allocate_receive_port();
                 let _ = ipc.insert_pset_member(p, self.service_pset);
@@ -133,7 +133,7 @@ impl RxLaunchdSupervisor {
         if self.active_jobs.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
-        let ipc = self.ipc.lock();
+        let ipc = self.ipc.read();
         let g = self.jobs.read();
         let mut to_spawn = Vec::new();
         for job in g.values() {
@@ -204,7 +204,7 @@ impl RxLaunchdSupervisor {
         let mut handled = 0usize;
         loop {
             let dequeued = {
-                let mut ipc = self.ipc.lock();
+                let mut ipc = self.ipc.write();
                 ipc.try_recv_from_port_or_pset(self.service_pset)
                     .ok()
                     .flatten()
@@ -260,7 +260,7 @@ impl RxLaunchdSupervisor {
                     local_port: PortName::NULL,
                     payload: encode_xpc_dictionary(&rep_dict),
                 };
-                let _ = self.ipc.lock().post_message(msg.local_port, reply_msg);
+                let _ = self.ipc.write().post_message(msg.local_port, reply_msg);
             }
             handled += 1;
         }

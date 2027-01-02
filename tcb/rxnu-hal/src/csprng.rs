@@ -5,11 +5,12 @@
 //! generator seeded from `x86_64` `RDRAND` (`CPUID.01H:ECX[30]`), `RDTSC` hardware cycle jitter,
 //! external PCIe `virtio-rng-pci` TRNG DMA entropy reseeding, and fast-key-erasure rekeying!
 
-use crate::sync::IrqSpinLock;
+use crate::sync::IrqRwLock;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 struct ChaCha20RngState {
     initialized: bool,
+    reseed_epoch: u64,
     key: [u32; 8],
     nonce: [u32; 3],
     counter: u32,
@@ -22,6 +23,7 @@ impl ChaCha20RngState {
     const fn new() -> Self {
         Self {
             initialized: false,
+            reseed_epoch: 0,
             key: [0; 8],
             nonce: [0; 3],
             counter: 1,
@@ -32,13 +34,13 @@ impl ChaCha20RngState {
     }
 }
 
-const CSPRNG_SHARDS: usize = crate::smp_tlb::MAX_SMP_CPUS;
+const CSPRNG_SHARDS: usize = 64;
 
 #[repr(C, align(64))]
-struct CsprngShard(IrqSpinLock<ChaCha20RngState>);
+struct CsprngShard(IrqRwLock<ChaCha20RngState>);
 
 static CSPRNG_SHARDS_TBL: [CsprngShard; CSPRNG_SHARDS] =
-    [const { CsprngShard(IrqSpinLock::new(ChaCha20RngState::new())) }; CSPRNG_SHARDS];
+    [const { CsprngShard(IrqRwLock::new(ChaCha20RngState::new())) }; CSPRNG_SHARDS];
 
 #[inline(always)]
 fn current_shard_idx() -> usize {
@@ -169,6 +171,7 @@ impl ChaCha20RngState {
         self.buf.fill(0);
         self.buf_pos = 64;
         self.bytes_since_rekey = 0;
+        self.reseed_epoch = self.reseed_epoch.wrapping_add(1);
         self.initialized = true;
     }
 
@@ -241,13 +244,45 @@ impl ChaCha20RngState {
     }
 }
 
+/// Returns the byte alignment of each per-shard `CsprngShard` lock cell (64 bytes).
+#[inline]
+pub fn csprng_shard_align() -> usize {
+    core::mem::align_of::<CsprngShard>()
+}
+
+/// Returns the number of sharded ChaCha20 CSPRNG states in the global pool.
+#[inline]
+pub const fn csprng_shard_count() -> usize {
+    CSPRNG_SHARDS
+}
+
+/// Returns the monotonic reseed epoch of `shard_idx` (wrapped modulo `CSPRNG_SHARDS`)
+/// via a shared `IrqRwLock::read()` acquisition.
+#[inline]
+pub fn csprng_shard_reseed_epoch(shard_idx: usize) -> u64 {
+    CSPRNG_SHARDS_TBL[shard_idx & (CSPRNG_SHARDS - 1)]
+        .0
+        .read()
+        .reseed_epoch
+}
+
+/// Returns whether `shard_idx` (wrapped modulo `CSPRNG_SHARDS`) has been seeded
+/// via a shared `IrqRwLock::read()` acquisition.
+#[inline]
+pub fn csprng_shard_is_seeded(shard_idx: usize) -> bool {
+    CSPRNG_SHARDS_TBL[shard_idx & (CSPRNG_SHARDS - 1)]
+        .0
+        .read()
+        .initialized
+}
+
 /// Mixes external hardware TRNG entropy (e.g., from PCIe `virtio-rng-pci` DMA) into the global CSPRNG!
 pub fn mix_external_hw_entropy(seed: &[u8]) {
     if seed.is_empty() {
         return;
     }
     for (shard_idx, shard) in CSPRNG_SHARDS_TBL.iter().enumerate() {
-        shard.0.lock().mix_external_seed(shard_idx, seed);
+        shard.0.write().mix_external_seed(shard_idx, seed);
     }
     EXTERNAL_HW_ENTROPY_RESEEDS.fetch_add(1, Ordering::Relaxed);
     EXTERNAL_HW_ENTROPY_BYTES.fetch_add(seed.len() as u64, Ordering::Relaxed);
@@ -262,12 +297,23 @@ pub fn external_hw_entropy_stats() -> (u64, u64) {
 }
 
 /// Fills `dst` with cryptographically strong random bytes from the hardware-seeded ChaCha20 CSPRNG.
+///
+/// Uses `try_write()` spillover across up to 4 adjacent shards so concurrent callers hashing to
+/// the same shard never block on a busy shard, falling back to blocking `write()` on `idx` only
+/// if all 4 candidates are momentarily busy.
 pub fn fill_csprng_bytes(dst: &mut [u8]) {
     if dst.is_empty() {
         return;
     }
     let idx = current_shard_idx();
-    CSPRNG_SHARDS_TBL[idx].0.lock().fill(idx, dst);
+    for step in 0..4usize {
+        let cand = (idx + step) & (CSPRNG_SHARDS - 1);
+        if let Some(mut guard) = CSPRNG_SHARDS_TBL[cand].0.try_write() {
+            guard.fill(cand, dst);
+            return;
+        }
+    }
+    CSPRNG_SHARDS_TBL[idx].0.write().fill(idx, dst);
 }
 
 #[inline]

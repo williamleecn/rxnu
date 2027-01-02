@@ -75,7 +75,7 @@ impl VirtioGpuController {
         let resource_id = surface_id.max(1);
         let full_frame_bytes = (width as u64) * (height as u64) * 4;
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         Self::ensure_iosurface_resource_locked(
             &mut st,
             resource_id,
@@ -139,7 +139,7 @@ impl VirtioGpuController {
         let full_frame_bytes = (width as u64) * (height as u64) * 4;
         let dirty_bytes = (eff_w as u64) * (eff_h as u64) * 4;
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         Self::ensure_iosurface_resource_locked(
             &mut st,
             resource_id,
@@ -204,7 +204,7 @@ impl VirtioGpuController {
             clipped.push((rx, ry, eff_w, eff_h));
         }
         if clipped.is_empty() {
-            let st = self.state.lock();
+            let st = self.state.read();
             return Ok((st.damage_rect_flushes, st.page_flips));
         }
 
@@ -213,7 +213,7 @@ impl VirtioGpuController {
         let pitch_pixels = (stride_bytes / 4).max(width);
         let resource_id = surface_id.max(1);
 
-        let mut st = self.state.lock();
+        let mut st = self.state.write();
         Self::ensure_iosurface_resource_locked(
             &mut st,
             resource_id,

@@ -27,7 +27,7 @@ use rxnu_hal::mm::{PhysFrame, PAGE_SIZE};
 use rxnu_hal::smp_tlb::{
     any_tlb_shootdown_pending, current_cpu_slot, service_local_tlb_shootdown_if_pending,
 };
-use rxnu_hal::sync::{IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, Revocable};
 use rxnu_mach::KernReturn;
 
 const VIRTIO_RING_POLL_SPINS: usize = if cfg!(all(target_arch = "x86_64", target_os = "none")) {
@@ -121,7 +121,7 @@ pub struct VirtioGpuTelemetry {
 pub struct VirtioGpuController {
     bdf: PciBdf,
     num_scanouts: u32,
-    state: IrqSpinLock<VirtioGpuHwState>,
+    state: IrqRwLock<VirtioGpuHwState>,
 }
 
 impl VirtioGpuController {
@@ -133,7 +133,7 @@ impl VirtioGpuController {
         Arc::new(Self {
             bdf,
             num_scanouts,
-            state: IrqSpinLock::new(hw_state),
+            state: IrqRwLock::new(hw_state),
         })
     }
 
@@ -142,7 +142,7 @@ impl VirtioGpuController {
     }
 
     pub fn telemetry(&self) -> VirtioGpuTelemetry {
-        let g = self.state.lock();
+        let g = self.state.read();
         VirtioGpuTelemetry {
             bdf: self.bdf,
             num_scanouts: self.num_scanouts,

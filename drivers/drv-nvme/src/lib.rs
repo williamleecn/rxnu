@@ -27,7 +27,7 @@ use rxnu_hal::apic::online_cpu_count;
 use rxnu_hal::smp_tlb::current_cpu_slot;
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::IntelVtdEngine;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinGuard, IrqSpinLock};
+use rxnu_hal::sync::{IrqRwLock, IrqRwWriteGuard};
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
@@ -43,7 +43,7 @@ pub struct NvmeController {
     prp2_direct_cmds: AtomicU64,
     prp_list_cmds: AtomicU64,
     io_queue_spillovers: AtomicU64,
-    _admin: IrqSpinLock<NvmeAdminState>,
+    _admin: IrqRwLock<NvmeAdminState>,
     io_queues: Vec<AlignedQueueSlot<NvmeIoQueue>>,
 }
 
@@ -99,7 +99,7 @@ impl NvmeController {
     }
 
     #[inline]
-    fn acquire_io_queue(&self) -> IrqSpinGuard<'_, NvmeIoQueue> {
+    fn acquire_io_queue(&self) -> IrqRwWriteGuard<'_, NvmeIoQueue> {
         let (_qidx, spilled, guard) = acquire_io_queue_slot(&self.io_queues, current_cpu_slot());
         if spilled {
             self.io_queue_spillovers.fetch_add(1, Ordering::Relaxed);

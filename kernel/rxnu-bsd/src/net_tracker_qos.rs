@@ -4,6 +4,7 @@
 //! TLV Table (`xnu/bsd/sys/socketvar.h`), `#525 net_qos_guideline` DSCP / Traffic-Class Guideline
 //! Engine, & Monotonic Socket `SO_TIMESTAMP_MONOTONIC` (`0x0800`) Nanosecond Control-Message Encoder.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -16,8 +17,22 @@ use rxnu_hal::time::monotonic_ns;
 
 use crate::errno::{BsdResult, Errno};
 pub use crate::net_tracker_qos_consts::{
-    decode_scm_timestamp_monotonic_cmsg, decode_tracker_dump_entries, NetQosParamWire,
-    TrackerDomainRecord,
+    decode_scm_timestamp_monotonic_cmsg, decode_tracker_dump_entries, is_darwin_private_sockopt,
+    is_valid_flush_tc, private_bool_opt_flag, NetQosParamWire, SocketPrivateState,
+    TrackerDomainRecord, SO_APPLICATION_ID, SO_AWDL_UNRESTRICTED, SO_CFIL_SOCK_ID,
+    SO_CONNECTION_IDLE, SO_DEFUNCTIT, SO_DEFUNCTOK, SO_DELEGATED, SO_DELEGATED_UUID, SO_EXECPATH,
+    SO_EXTENDED_BK_IDLE, SO_FALLBACK_MODE, SO_FLOW_DIVERT_TOKEN, SO_FLUSH, SO_INTCOPROC_ALLOW,
+    SO_ISDEFUNCT, SO_MARK_APPROVED_APP_DOMAIN, SO_MARK_CELLFALLBACK, SO_MARK_CELLFALLBACK_UUID,
+    SO_MARK_DOMAIN_INFO_SILENT, SO_MARK_KNOWN_TRACKER, SO_MARK_KNOWN_TRACKER_NON_APP_INITIATED,
+    SO_MARK_WAKE_PKT, SO_MAX_PACING_RATE, SO_MPKL_SEND_INFO, SO_NECP_ATTRIBUTES,
+    SO_NECP_CLIENTUUID, SO_NECP_LISTENUUID, SO_NET_SERVICE_TYPE, SO_NOAPNFALLBK,
+    SO_NOWAKEFROMSLEEP, SO_OPPORTUNISTIC, SO_OPTION_UNUSED_0, SO_PRIVILEGED_TRAFFIC_CLASS,
+    SO_QOSMARKING_POLICY_OVERRIDE, SO_QOS_MARKING_POLICY_OVERRIDE, SO_RECV_ANYIF,
+    SO_RECV_TRAFFIC_CLASS, SO_RECV_WAKE_PKT, SO_RESTRICTIONS, SO_RESTRICT_DENY_CELLULAR,
+    SO_RESTRICT_DENY_CONSTRAINED, SO_RESTRICT_DENY_EXPENSIVE, SO_RESTRICT_DENY_IN,
+    SO_RESTRICT_DENY_OUT, SO_RESTRICT_VALID_MASK, SO_STATISTICS_EVENT, SO_TC_ALL, SO_TC_MAX,
+    SO_TC_UNSPEC, SO_TIMESTAMP_CONTINUOUS, SO_TRAFFIC_CLASS_DBG, SO_TRAFFIC_MGT_BACKGROUND,
+    SO_WANT_KEV_SOCKET_CLOSED,
 };
 use crate::net_tracker_qos_consts::*;
 use crate::proc::BsdProcess;
@@ -120,6 +135,43 @@ impl Drop for TrackerShardWriteGuard<'_> {
     }
 }
 
+#[repr(align(64))]
+struct AlignedPrivSockoptShard(IrqRwLock<BTreeMap<u32, SocketPrivateState>>);
+
+impl AlignedPrivSockoptShard {
+    const fn new() -> Self {
+        Self(IrqRwLock::new(BTreeMap::new()))
+    }
+}
+
+macro_rules! priv_sockopt_shard_array {
+    () => {
+        [
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+            AlignedPrivSockoptShard::new(),
+        ]
+    };
+}
+
+#[inline]
+const fn priv_sockopt_shard_idx(sid: u32) -> usize {
+    (tracker_splitmix64(sid as u64) as usize) & (NET_TRACKER_SHARDS - 1)
+}
+
 /// Pure Darwin `SO_TC_*` -> `(dscp, pacing_kbps)` mapping helper.
 #[inline]
 pub const fn map_traffic_class_to_dscp(tc: u32) -> Option<(u8, u32)> {
@@ -127,11 +179,14 @@ pub const fn map_traffic_class_to_dscp(tc: u32) -> Option<(u8, u32)> {
 }
 
 /// Kernel-wide Darwin Network Privacy Domain Tracker Filter (`#546 tracker_action`),
-/// Traffic-Class / DSCP Guideline Engine (`#525 net_qos_guideline`), & `SCM_TIMESTAMP_MONOTONIC`
-/// Control-Message Encoder backed by 16 64B-aligned `IrqRwLock` shards.
+/// Traffic-Class / DSCP Guideline Engine (`#525 net_qos_guideline`), `SCM_TIMESTAMP_MONOTONIC`
+/// Control-Message Encoder, & Darwin 25 `socket_private.h` per-socket option state
+/// backed by 16 64B-aligned `IrqRwLock` shards.
 pub struct NetTrackerQosSubsystem {
     shards: [AlignedTrackerShard; NET_TRACKER_SHARDS],
+    priv_sockopt_shards: [AlignedPrivSockoptShard; NET_TRACKER_SHARDS],
     active_entries: AtomicUsize,
+    active_priv_sockets: AtomicUsize,
     tracker_adds: AtomicU64,
     tracker_dumps: AtomicU64,
     tracker_matches: AtomicU64,
@@ -150,7 +205,9 @@ impl NetTrackerQosSubsystem {
     pub const fn new() -> Self {
         Self {
             shards: tracker_shard_array!(),
+            priv_sockopt_shards: priv_sockopt_shard_array!(),
             active_entries: AtomicUsize::new(0),
+            active_priv_sockets: AtomicUsize::new(0),
             tracker_adds: AtomicU64::new(0),
             tracker_dumps: AtomicU64::new(0),
             tracker_matches: AtomicU64::new(0),
@@ -423,12 +480,151 @@ impl NetTrackerQosSubsystem {
         cmsg
     }
 
+    /// Returns the number of sockets with modified Darwin 25 private options (0-lock).
+    #[inline]
+    pub fn private_socket_count(&self) -> usize {
+        self.active_priv_sockets.load(Ordering::Acquire)
+    }
+
+    /// Snapshots [`SocketPrivateState`] for `sid` (0-lock when no private options are set).
+    #[inline]
+    pub fn socket_private_state_snapshot(&self, sid: u32) -> SocketPrivateState {
+        if self.active_priv_sockets.load(Ordering::Acquire) == 0 {
+            return SocketPrivateState::default();
+        }
+        self.priv_sockopt_shards[priv_sockopt_shard_idx(sid)]
+            .0
+            .read()
+            .get(&sid)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Applies a Darwin 25 `bsd/sys/socket_private.h` `setsockopt(SOL_SOCKET, optname, raw)`.
+    pub fn set_socket_private_opt(
+        &self,
+        proc: &BsdProcess,
+        sid: u32,
+        optname: i32,
+        raw: &[u8],
+    ) -> BsdResult<()> {
+        let is_root = proc.euid.load(Ordering::Acquire) == 0;
+        let read_i32 = || -> BsdResult<i32> {
+            if raw.len() < 4 {
+                return Err(Errno::Einval);
+            }
+            Ok(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        };
+        let read_u32 = || -> BsdResult<u32> {
+            if raw.len() < 4 {
+                return Err(Errno::Einval);
+            }
+            Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        };
+
+        if optname == SO_ISDEFUNCT {
+            return Err(Errno::Einval);
+        }
+        if optname == SO_PRIVILEGED_TRAFFIC_CLASS && !is_root {
+            return Err(Errno::Eperm);
+        }
+        if optname == SO_DEFUNCTIT && !is_root {
+            return Err(Errno::Eperm);
+        }
+
+        let mut shard = self.priv_sockopt_shards[priv_sockopt_shard_idx(sid)]
+            .0
+            .write();
+        let existed = shard.contains_key(&sid);
+        let mut st = shard.get(&sid).copied().unwrap_or_default();
+
+        if let Some(bit) = private_bool_opt_flag(optname) {
+            let val = read_i32()?;
+            st.set_flag(bit, val != 0);
+        } else {
+            match optname {
+                SO_DEFUNCTIT => {
+                    if st.has_flag(SO_PRIV_FLAG_NODEFUNCT) {
+                        return Err(Errno::Eperm);
+                    }
+                    st.set_flag(SO_PRIV_FLAG_DEFUNCT, true);
+                }
+                SO_DEFUNCTOK => {
+                    let val = read_i32()?;
+                    if st.has_flag(SO_PRIV_FLAG_DEFUNCT) {
+                        return Err(Errno::Ebadf);
+                    }
+                    if val == 0 && !is_root {
+                        return Err(Errno::Eperm);
+                    }
+                    st.set_flag(SO_PRIV_FLAG_NODEFUNCT, val == 0);
+                }
+                SO_RESTRICTIONS => {
+                    let mask = read_u32()?;
+                    if (mask & !SO_RESTRICT_VALID_MASK) != 0 {
+                        return Err(Errno::Einval);
+                    }
+                    st.restrictions = mask;
+                }
+                SO_DELEGATED => {
+                    st.delegated_pid = read_i32()?;
+                }
+                SO_DELEGATED_UUID => {
+                    if raw.len() < 16 {
+                        return Err(Errno::Einval);
+                    }
+                    st.delegated_uuid.copy_from_slice(&raw[..16]);
+                }
+                SO_FLUSH => {
+                    let tc = read_i32()?;
+                    if !is_valid_flush_tc(tc) {
+                        return Err(Errno::Einval);
+                    }
+                    st.last_flushed_tc = tc;
+                    st.flush_count = st.flush_count.saturating_add(1);
+                }
+                _ => return Err(Errno::Enoprotoopt),
+            }
+        }
+
+        shard.insert(sid, st);
+        if !existed {
+            self.active_priv_sockets.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Reads a Darwin 25 `bsd/sys/socket_private.h` `getsockopt(SOL_SOCKET, optname)`.
+    pub fn get_socket_private_opt(&self, sid: u32, optname: i32) -> BsdResult<Vec<u8>> {
+        if optname == SO_FLUSH || optname == SO_DEFUNCTIT {
+            return Err(Errno::Einval);
+        }
+        let st = self.socket_private_state_snapshot(sid);
+        if let Some(bit) = private_bool_opt_flag(optname) {
+            return Ok((st.has_flag(bit) as i32).to_le_bytes().to_vec());
+        }
+        match optname {
+            SO_DEFUNCTOK => Ok((!st.has_flag(SO_PRIV_FLAG_NODEFUNCT) as i32)
+                .to_le_bytes()
+                .to_vec()),
+            SO_ISDEFUNCT => Ok((st.has_flag(SO_PRIV_FLAG_DEFUNCT) as i32)
+                .to_le_bytes()
+                .to_vec()),
+            SO_RESTRICTIONS => Ok(st.restrictions.to_le_bytes().to_vec()),
+            SO_DELEGATED => Ok(st.delegated_pid.to_le_bytes().to_vec()),
+            SO_DELEGATED_UUID => Ok(st.delegated_uuid.to_vec()),
+            _ => Err(Errno::Enoprotoopt),
+        }
+    }
+
     /// Formats `sysctl kern.net_tracker_qos_summary` (`[1, 164]`) telemetry string (0-lock).
     pub fn telemetry_summary(&self) -> String {
         let entries = self.active_entries.load(Ordering::Acquire);
+        let priv_socks = self.active_priv_sockets.load(Ordering::Acquire);
         format!(
-            "entries={} adds={} dumps={} matches={} blocks={} qos_evals={} ts_cmsgs={}",
+            "entries={} priv_socks={} adds={} dumps={} matches={} blocks={} qos_evals={} ts_cmsgs={}",
             entries,
+            priv_socks,
             self.tracker_adds.load(Ordering::Relaxed),
             self.tracker_dumps.load(Ordering::Relaxed),
             self.tracker_matches.load(Ordering::Relaxed),

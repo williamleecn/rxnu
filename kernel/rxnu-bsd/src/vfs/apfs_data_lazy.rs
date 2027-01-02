@@ -49,6 +49,40 @@ pub(super) fn data_volume_rel_path(norm_path: &str) -> Option<(&str, bool)> {
 }
 
 impl RamFs {
+    /// Mounts an owned sibling `APFS_VOL_ROLE_DATA` (`0x0040`) `NativeApfsVolume` lazily at
+    /// `/System/Volumes/Data` directly behind `IrqRwLock<NativeApfsVolume>` (zero `IrqSpinLock`).
+    pub fn mount_native_apfs_data_lazy_owned(
+        &self,
+        mut vol: NativeApfsVolume,
+    ) -> BsdResult<(u64, u64)> {
+        vol.set_cache_capacity(APFS_DATA_METADATA_CACHE_BLOCKS);
+        vol.set_readahead_blocks(APFS_DATA_METADATA_READAHEAD_BLOCKS);
+        let apsb = vol.apsb().clone();
+        let vol_name = apsb.volname;
+        let block_size = vol.block_size() as u32;
+        let total_blocks = vol.total_blocks();
+        let free_blocks = vol.free_blocks();
+        let num_files = apsb.num_files;
+        let num_directories = apsb.num_directories;
+        if !self.has_data_volume_firmlinks() {
+            self.enable_data_volume_firmlinks();
+        }
+        let ns_slot = (alloc_file_page_cache_id() & 0x7FFF) << 48;
+        let volume_cache_ns = 0x8000_0000_0000_0000u64 | ns_slot;
+        let vol = SharedNativeApfsVol::from_owned(vol);
+        *self.apfs_data_lazy.write() = Some(Arc::new(MountedApfsRoot {
+            vol,
+            volume_cache_ns,
+            vol_name,
+            block_size: block_size.max(4096),
+            total_blocks,
+            free_blocks,
+            num_files,
+            num_directories,
+        }));
+        Ok((num_files, num_directories))
+    }
+
     /// Mounts a sibling `APFS_VOL_ROLE_DATA` (`0x0040`) `NativeApfsVolume` lazily at
     /// `/System/Volumes/Data` (zero catalog preload, disjoint page/dylib cache namespace).
     pub fn mount_native_apfs_data_lazy(

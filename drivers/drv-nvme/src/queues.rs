@@ -7,7 +7,7 @@ use core::sync::atomic::{fence, AtomicU64, Ordering};
 use rxnu_hal::io::{DmaCoherent, IoMem};
 use rxnu_hal::iommu::VtdDomain;
 use rxnu_hal::smp_tlb::service_local_tlb_shootdown_poll;
-use rxnu_hal::sync::{IrqSpinGuard, IrqSpinLock, Revocable};
+use rxnu_hal::sync::{IrqRwLock, IrqRwReadGuard, IrqRwWriteGuard, Revocable};
 use rxnu_mach::KernReturn;
 use rxnu_storage::StorageError;
 
@@ -61,7 +61,7 @@ pub(crate) struct NvmeAdminState {
 }
 
 /// Independent hardware NVMe I/O Submission + Completion Queue pair (`QID = 1..=NVME_MAX_IO_QUEUES`)
-/// with its own `IrqSpinLock`, `PRP List`, and `64 KiB` scatter-gather DMA pages so all vCPUs submit
+/// with its own `IrqRwLock`, `PRP List`, and `64 KiB` scatter-gather DMA pages so all vCPUs submit
 /// concurrent NVMe reads/writes with ZERO cross-CPU lock contention!
 pub(crate) struct NvmeIoQueue {
     pub(crate) bar0: Arc<Revocable<IoMem>>,
@@ -271,7 +271,7 @@ impl NvmeAdminState {
 /// adjacent NVMe hardware I/O Submission/Completion Queue pairs.
 #[repr(align(64))]
 pub struct AlignedQueueSlot<T> {
-    lock: IrqSpinLock<T>,
+    lock: IrqRwLock<T>,
     submits: AtomicU64,
     spillovers: AtomicU64,
 }
@@ -279,20 +279,42 @@ pub struct AlignedQueueSlot<T> {
 impl<T> AlignedQueueSlot<T> {
     pub fn new(inner: T) -> Self {
         Self {
-            lock: IrqSpinLock::new(inner),
+            lock: IrqRwLock::new(inner),
             submits: AtomicU64::new(0),
             spillovers: AtomicU64::new(0),
         }
     }
 
     #[inline]
-    pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
-        self.lock.try_lock()
+    pub fn try_write(&self) -> Option<IrqRwWriteGuard<'_, T>> {
+        self.lock.try_write()
     }
 
     #[inline]
-    pub fn lock(&self) -> IrqSpinGuard<'_, T> {
-        self.lock.lock()
+    pub fn write(&self) -> IrqRwWriteGuard<'_, T> {
+        self.lock.write()
+    }
+
+    #[inline]
+    pub fn try_read(&self) -> Option<IrqRwReadGuard<'_, T>> {
+        self.lock.try_read()
+    }
+
+    #[inline]
+    pub fn read(&self) -> IrqRwReadGuard<'_, T> {
+        self.lock.read()
+    }
+
+    /// Source-compatible alias for `try_write()` so existing callers stay unchanged.
+    #[inline]
+    pub fn try_lock(&self) -> Option<IrqRwWriteGuard<'_, T>> {
+        self.lock.try_write()
+    }
+
+    /// Source-compatible alias for `write()` so existing callers stay unchanged.
+    #[inline]
+    pub fn lock(&self) -> IrqRwWriteGuard<'_, T> {
+        self.lock.write()
     }
 
     #[inline]
@@ -311,32 +333,32 @@ impl<T> AlignedQueueSlot<T> {
     }
 }
 
-/// Selects the per-CPU primary I/O queue slot and probes sibling slots via `try_lock`
-/// when contended before blocking on the primary slot.
+/// Selects the per-CPU primary I/O queue slot and probes sibling slots via `try_write`
+/// when contended before blocking on the primary slot via `write`.
 ///
 /// Returns `(selected_queue_index, is_spillover, guard)`.
 #[inline]
 pub fn acquire_io_queue_slot<T>(
     queues: &[AlignedQueueSlot<T>],
     preferred_cpu: usize,
-) -> (usize, bool, IrqSpinGuard<'_, T>) {
+) -> (usize, bool, IrqRwWriteGuard<'_, T>) {
     let n = queues.len();
     debug_assert!(n > 0);
     let primary = preferred_cpu % n;
-    if let Some(guard) = queues[primary].try_lock() {
+    if let Some(guard) = queues[primary].try_write() {
         queues[primary].record_submit(false);
         return (primary, false, guard);
     }
     if n > 1 {
         for off in 1..n {
             let idx = (primary + off) % n;
-            if let Some(guard) = queues[idx].try_lock() {
+            if let Some(guard) = queues[idx].try_write() {
                 queues[idx].record_submit(true);
                 return (idx, true, guard);
             }
         }
     }
-    let guard = queues[primary].lock();
+    let guard = queues[primary].write();
     queues[primary].record_submit(false);
     (primary, false, guard)
 }

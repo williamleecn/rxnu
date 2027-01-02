@@ -60,9 +60,21 @@ pub struct NativeApfsPageSource {
 
 impl NativeApfsPageSource {
     pub fn new(vol: Arc<IrqSpinLock<NativeApfsVolume>>, oid: u64, size_bytes: u64) -> Arc<Self> {
+        Self::new_shared(
+            super::apfs_root_mount::SharedNativeApfsVol::from_spin_arc(vol),
+            oid,
+            size_bytes,
+        )
+    }
+
+    pub fn new_shared(
+        vol: Arc<super::apfs_root_mount::SharedNativeApfsVol>,
+        oid: u64,
+        size_bytes: u64,
+    ) -> Arc<Self> {
         Arc::new(Self {
             cache_id: alloc_file_page_cache_id(),
-            vol: Arc::new(super::apfs_root_mount::SharedNativeApfsVol::Spin(vol)),
+            vol,
             oid,
             size_bytes,
             immutable_root: false,

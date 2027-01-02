@@ -181,3 +181,174 @@ pub fn decode_scm_timestamp_monotonic_cmsg(buf: &[u8]) -> Option<u64> {
         buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
     ]))
 }
+
+// ============================================================================
+// Darwin 25 `bsd/sys/socket_private.h` (`xnu-12377.121.6`) `SOL_SOCKET` Options
+// ============================================================================
+
+/// High-bit private `SOL_SOCKET` option flags (`xnu-12377.121.6/bsd/sys/socket_private.h`).
+pub const SO_NOWAKEFROMSLEEP: i32 = 0x10000;
+pub const SO_NOAPNFALLBK: i32 = 0x20000;
+pub const SO_TIMESTAMP_CONTINUOUS: i32 = 0x40000;
+
+/// `SO_RESTRICTIONS` (`0x1081`) and trapdoor deny flag bits (`SO_RESTRICT_DENY_*`).
+pub const SO_RESTRICTIONS: i32 = 0x1081;
+pub const SO_RESTRICT_DENY_IN: u32 = 0x1;
+pub const SO_RESTRICT_DENY_OUT: u32 = 0x2;
+pub const SO_RESTRICT_DENY_CELLULAR: u32 = 0x4;
+pub const SO_RESTRICT_DENY_EXPENSIVE: u32 = 0x8;
+pub const SO_RESTRICT_DENY_CONSTRAINED: u32 = 0x10;
+pub const SO_RESTRICT_VALID_MASK: u32 = SO_RESTRICT_DENY_IN
+    | SO_RESTRICT_DENY_OUT
+    | SO_RESTRICT_DENY_CELLULAR
+    | SO_RESTRICT_DENY_EXPENSIVE
+    | SO_RESTRICT_DENY_CONSTRAINED;
+
+/// Private `SOL_SOCKET` options (`0x1085..=0x1137`, `xnu-12377.121.6/bsd/sys/socket_private.h`).
+pub const SO_EXECPATH: i32 = 0x1085;
+pub const SO_RECV_TRAFFIC_CLASS: i32 = 0x1087;
+pub const SO_TRAFFIC_CLASS_DBG: i32 = 0x1088;
+pub const SO_OPTION_UNUSED_0: i32 = 0x1089;
+pub const SO_PRIVILEGED_TRAFFIC_CLASS: i32 = 0x1090;
+pub const SO_DEFUNCTIT: i32 = 0x1091;
+pub const SO_DEFUNCTOK: i32 = 0x1100;
+pub const SO_ISDEFUNCT: i32 = 0x1101;
+pub const SO_OPPORTUNISTIC: i32 = 0x1102;
+pub const SO_FLUSH: i32 = 0x1103;
+pub const SO_RECV_ANYIF: i32 = 0x1104;
+pub const SO_TRAFFIC_MGT_BACKGROUND: i32 = 0x1105;
+pub const SO_FLOW_DIVERT_TOKEN: i32 = 0x1106;
+pub const SO_DELEGATED: i32 = 0x1107;
+pub const SO_DELEGATED_UUID: i32 = 0x1108;
+pub const SO_NECP_ATTRIBUTES: i32 = 0x1109;
+pub const SO_CFIL_SOCK_ID: i32 = 0x1110;
+pub const SO_NECP_CLIENTUUID: i32 = 0x1111;
+pub const SO_AWDL_UNRESTRICTED: i32 = 0x1113;
+pub const SO_EXTENDED_BK_IDLE: i32 = 0x1114;
+pub const SO_MARK_CELLFALLBACK: i32 = 0x1115;
+pub const SO_NET_SERVICE_TYPE: i32 = 0x1116;
+pub const SO_QOSMARKING_POLICY_OVERRIDE: i32 = 0x1117;
+pub const SO_QOS_MARKING_POLICY_OVERRIDE: i32 = SO_QOSMARKING_POLICY_OVERRIDE;
+pub const SO_INTCOPROC_ALLOW: i32 = 0x1118;
+pub const SO_NECP_LISTENUUID: i32 = 0x1120;
+pub const SO_MPKL_SEND_INFO: i32 = 0x1122;
+pub const SO_STATISTICS_EVENT: i32 = 0x1123;
+pub const SO_WANT_KEV_SOCKET_CLOSED: i32 = 0x1124;
+pub const SO_MARK_KNOWN_TRACKER: i32 = 0x1125;
+pub const SO_MARK_KNOWN_TRACKER_NON_APP_INITIATED: i32 = 0x1126;
+pub const SO_MARK_WAKE_PKT: i32 = 0x1127;
+pub const SO_RECV_WAKE_PKT: i32 = 0x1128;
+pub const SO_MARK_APPROVED_APP_DOMAIN: i32 = 0x1129;
+pub const SO_FALLBACK_MODE: i32 = 0x1130;
+pub const SO_MARK_CELLFALLBACK_UUID: i32 = 0x1132;
+pub const SO_APPLICATION_ID: i32 = 0x1133;
+pub const SO_MARK_DOMAIN_INFO_SILENT: i32 = 0x1135;
+pub const SO_MAX_PACING_RATE: i32 = 0x1136;
+pub const SO_CONNECTION_IDLE: i32 = 0x1137;
+
+/// Traffic-class bounds and sentinels (`xnu-12377.121.6/bsd/sys/socket_private.h`).
+pub const SO_TC_MAX: i32 = 10;
+pub const SO_TC_UNSPEC: i32 = -1;
+pub const SO_TC_ALL: i32 = -1;
+
+/// Internal bit flags for [`SocketPrivateState`].
+pub const SO_PRIV_FLAG_NOWAKEFROMSLEEP: u32 = 1 << 0;
+pub const SO_PRIV_FLAG_NOAPNFALLBK: u32 = 1 << 1;
+pub const SO_PRIV_FLAG_TIMESTAMP_CONTINUOUS: u32 = 1 << 2;
+pub const SO_PRIV_FLAG_RECV_TRAFFIC_CLASS: u32 = 1 << 3;
+pub const SO_PRIV_FLAG_PRIVILEGED_TC: u32 = 1 << 4;
+pub const SO_PRIV_FLAG_DEFUNCT: u32 = 1 << 5;
+/// Inverted from `SO_DEFUNCTOK` so `SocketPrivateState::default()` reports `SO_DEFUNCTOK == 1`.
+pub const SO_PRIV_FLAG_NODEFUNCT: u32 = 1 << 6;
+pub const SO_PRIV_FLAG_RECV_ANYIF: u32 = 1 << 7;
+pub const SO_PRIV_FLAG_TRAFFIC_MGT_BG: u32 = 1 << 8;
+pub const SO_PRIV_FLAG_AWDL_UNRESTRICTED: u32 = 1 << 9;
+pub const SO_PRIV_FLAG_EXTENDED_BK_IDLE: u32 = 1 << 10;
+pub const SO_PRIV_FLAG_MARK_CELLFALLBACK: u32 = 1 << 11;
+pub const SO_PRIV_FLAG_INTCOPROC_ALLOW: u32 = 1 << 12;
+
+/// Per-socket state backing Darwin 25 `bsd/sys/socket_private.h` `SOL_SOCKET` options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SocketPrivateState {
+    pub flags: u32,
+    pub restrictions: u32,
+    pub delegated_pid: i32,
+    pub delegated_uuid: [u8; 16],
+    pub flush_count: u32,
+    pub last_flushed_tc: i32,
+}
+
+impl SocketPrivateState {
+    #[inline]
+    pub const fn set_flag(&mut self, bit: u32, enabled: bool) {
+        if enabled {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    #[inline]
+    pub const fn has_flag(&self, bit: u32) -> bool {
+        (self.flags & bit) != 0
+    }
+}
+
+/// Validates a `SO_FLUSH` traffic-class argument (`SO_TC_ALL`, `0..SO_TC_MAX`, or `SO_TC_*`).
+#[inline]
+pub const fn is_valid_flush_tc(tc: i32) -> bool {
+    if tc == SO_TC_ALL {
+        return true;
+    }
+    if tc >= 0 && tc < SO_TC_MAX {
+        return true;
+    }
+    tc >= 0 && lookup_traffic_class_dscp(tc as u32).is_some()
+}
+
+/// Maps a boolean/flag private `SOL_SOCKET` option name to its [`SocketPrivateState`] bit.
+#[inline]
+pub const fn private_bool_opt_flag(optname: i32) -> Option<u32> {
+    match optname {
+        SO_NOWAKEFROMSLEEP => Some(SO_PRIV_FLAG_NOWAKEFROMSLEEP),
+        SO_NOAPNFALLBK => Some(SO_PRIV_FLAG_NOAPNFALLBK),
+        SO_TIMESTAMP_CONTINUOUS => Some(SO_PRIV_FLAG_TIMESTAMP_CONTINUOUS),
+        SO_RECV_TRAFFIC_CLASS => Some(SO_PRIV_FLAG_RECV_TRAFFIC_CLASS),
+        SO_PRIVILEGED_TRAFFIC_CLASS => Some(SO_PRIV_FLAG_PRIVILEGED_TC),
+        SO_RECV_ANYIF => Some(SO_PRIV_FLAG_RECV_ANYIF),
+        SO_TRAFFIC_MGT_BACKGROUND => Some(SO_PRIV_FLAG_TRAFFIC_MGT_BG),
+        SO_AWDL_UNRESTRICTED => Some(SO_PRIV_FLAG_AWDL_UNRESTRICTED),
+        SO_EXTENDED_BK_IDLE => Some(SO_PRIV_FLAG_EXTENDED_BK_IDLE),
+        SO_MARK_CELLFALLBACK => Some(SO_PRIV_FLAG_MARK_CELLFALLBACK),
+        SO_INTCOPROC_ALLOW => Some(SO_PRIV_FLAG_INTCOPROC_ALLOW),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `optname` is a Darwin 25 private `SOL_SOCKET` option dispatched through
+/// `NetTrackerQosSubsystem`.
+#[inline]
+pub const fn is_darwin_private_sockopt(optname: i32) -> bool {
+    matches!(
+        optname,
+        SO_NOWAKEFROMSLEEP
+            | SO_NOAPNFALLBK
+            | SO_TIMESTAMP_CONTINUOUS
+            | SO_RESTRICTIONS
+            | SO_RECV_TRAFFIC_CLASS
+            | SO_PRIVILEGED_TRAFFIC_CLASS
+            | SO_DEFUNCTIT
+            | SO_DEFUNCTOK
+            | SO_ISDEFUNCT
+            | SO_FLUSH
+            | SO_RECV_ANYIF
+            | SO_TRAFFIC_MGT_BACKGROUND
+            | SO_DELEGATED
+            | SO_DELEGATED_UUID
+            | SO_AWDL_UNRESTRICTED
+            | SO_EXTENDED_BK_IDLE
+            | SO_MARK_CELLFALLBACK
+            | SO_INTCOPROC_ALLOW
+    )
+}
+

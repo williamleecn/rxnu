@@ -319,7 +319,7 @@ fn try_mount_root_from_disk(
                             let role = nvol.volume_role();
                             let vname = alloc::string::String::from(nvol.volume_name());
                             if let Ok((files, folders)) =
-                                root_vfs.mount_native_apfs_root(Arc::new(IrqSpinLock::new(nvol)))
+                                root_vfs.mount_native_apfs_root_owned(nvol)
                             {
                                 kprintln!(
                                     "[pid 0: kernel_task] Mounted Native Apple APFS root '/' ('{}', role=0x{:x}, xid={}) on {} ({} files, {} folders, lazy zero-preload, 64KiB meta-RA)",
@@ -338,9 +338,9 @@ fn try_mount_root_from_disk(
                                         let (dxid, drole) = (dvol.xid(), dvol.volume_role());
                                         let dvname =
                                             alloc::string::String::from(dvol.volume_name());
-                                        if let Ok((df, dd)) = root_vfs.mount_native_apfs_data_lazy(
-                                            Arc::new(IrqSpinLock::new(dvol)),
-                                        ) {
+                                        if let Ok((df, dd)) =
+                                            root_vfs.mount_native_apfs_data_lazy_owned(dvol)
+                                        {
                                             kprintln!(
                                                 "[pid 0: kernel_task] Mounted Sibling Native Apple APFS Data '/System/Volumes/Data' ('{}', role=0x{:x}, xid={}) from same container on {} ({} files, {} folders, lazy zero-preload, 64KiB meta-RA)",
                                                 dvname, drole, dxid, source_label, df, dd
@@ -351,10 +351,7 @@ fn try_mount_root_from_disk(
                                 return Some((Arc::clone(disk), (part_dev, part_lbas)));
                             }
                         } else {
-                            let _ = root_vfs.mount_native_apfs_streaming_volume(
-                                Arc::new(IrqSpinLock::new(nvol)),
-                                true,
-                            );
+                            let _ = root_vfs.mount_native_apfs_streaming_volume_owned(nvol, true);
                         }
                     }
                 } else if let Ok(vol) = ApfsVolume::mount_from_block_device(part_dev.as_ref()) {

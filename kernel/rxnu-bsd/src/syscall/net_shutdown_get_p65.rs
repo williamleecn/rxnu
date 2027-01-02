@@ -97,6 +97,16 @@ pub(crate) fn handle_sys_getsockopt(
     }
     let sid = proc.fds.lock().get_socket_id(fd)?;
     if level == rxnu_net::SOL_SOCKET_DARWIN
+        && crate::net_tracker_qos_consts::is_darwin_private_sockopt(optname)
+    {
+        let payload = proc
+            .vfs
+            .net_tracker_qos
+            .get_socket_private_opt(sid, optname)?;
+        ConnectxSubsystem::write_clamped_sockopt(proc, optval_va, optlen_va, &payload)?;
+        return Ok(0);
+    }
+    if level == rxnu_net::SOL_SOCKET_DARWIN
         && matches!(
             optname,
             crate::syscall::sockopt_pipe_p73::SO_LABEL_DARWIN

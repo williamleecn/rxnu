@@ -355,7 +355,7 @@ impl Driver<PciBus> for NvmeDriver {
             prp2_direct_cmds: AtomicU64::new(0),
             prp_list_cmds: AtomicU64::new(0),
             io_queue_spillovers: AtomicU64::new(0),
-            _admin: IrqSpinLock::new(admin),
+            _admin: IrqRwLock::new(admin),
             io_queues,
         });
         *self.bound_ctrl.write() = Some(Arc::clone(&ctrl));

@@ -35,7 +35,7 @@ use rxnu_apfs::{
 use rxnu_bsd::vfs::{register_hw_net_pump_hook, RamFs};
 use rxnu_hal::iommu::{probe_acpi_dmar, IntelVtdEngine};
 use rxnu_hal::kmod::default_kernel_symbol_allowlist;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_hal::time::monotonic_ns;
 use rxnu_hal::{kprintln, HalContext};
 use rxnu_net::{
