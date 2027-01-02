@@ -240,7 +240,7 @@ impl XnuSyscallRouter {
                     .lock()
                     .read_user_bytes(buf_uptr, size)
                     .map_err(Errno::from_kern_return)?;
-                let comm = proc.comm.lock().clone();
+                let comm = proc.comm.read().clone();
                 proc.vfs
                     .oslog
                     .append_log_data(proc.pid, &comm, tag, flags, &payload)?;

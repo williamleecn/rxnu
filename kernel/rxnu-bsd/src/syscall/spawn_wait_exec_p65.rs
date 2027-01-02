@@ -311,7 +311,7 @@ pub(crate) fn evaluate_exec_security_islands(
     exec_path: &str,
 ) -> BsdResult<()> {
     let (cdhash, cs_flags) = {
-        let sig = proc.code_sig.lock();
+        let sig = proc.code_sig.read();
         (sig.cdhash, sig.status_flags)
     };
     let lc = &proc.vfs.phase32.launch_constraints_v31;

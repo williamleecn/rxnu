@@ -140,7 +140,7 @@ impl XnuSyscallRouter {
                     .lock()
                     .read_user_cstring(frame.arg0_rdi, 1024)
                     .map_err(Errno::from_kern_return)?;
-                let cwd = proc.cwd.lock().clone();
+                let cwd = proc.cwd.read().clone();
                 let path = resolve_cwd_path(&cwd, &raw_path)?;
                 proc.vfs.revoke_path(&path)?;
                 Ok(0)
@@ -149,7 +149,7 @@ impl XnuSyscallRouter {
             SYS_CLOSE | SYS_CLOSE_NOCANCEL => {
                 let fd = frame.arg0_rdi as i32;
                 proc.fds.lock().close(fd)?;
-                proc.workq_kqueue.lock().remove_fd_knotes(fd);
+                proc.workq_kqueue.read().remove_fd_knotes(fd);
                 for wlq in proc.workloop_kqueues.lock().values() {
                     wlq.remove_fd_knotes(fd);
                 }
@@ -170,7 +170,7 @@ impl XnuSyscallRouter {
                     0
                 };
                 proc.fds.lock().guarded_close(fd, guard_id)?;
-                proc.workq_kqueue.lock().remove_fd_knotes(fd);
+                proc.workq_kqueue.read().remove_fd_knotes(fd);
                 for wlq in proc.workloop_kqueues.lock().values() {
                     wlq.remove_fd_knotes(fd);
                 }

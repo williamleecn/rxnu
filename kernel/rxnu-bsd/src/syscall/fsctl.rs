@@ -161,7 +161,7 @@ pub(super) fn handle_fsctl_or_ffsctl(
             .lock()
             .read_user_cstring(frame.arg0_rdi, 1024)
             .map_err(Errno::from_kern_return)?;
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         let norm = resolve_cwd_path(&cwd, &raw_path)?;
         let follow = (frame.arg3_r10 as u32 & FSOPT_NOFOLLOW) == 0;
         proc.vfs.resolve_path_with_symlinks(&norm, follow)?

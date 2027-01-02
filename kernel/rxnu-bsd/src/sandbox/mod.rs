@@ -160,7 +160,7 @@ pub fn register_sandbox_pid_signing_id(pid: u32, signing_id: &str) {
 
 pub fn resolve_container_path_for_pid(proc: &BsdProcess, eff_pid: u32) -> Option<String> {
     if eff_pid == proc.pid {
-        let local_cp = { proc.sandbox.lock().container_path.clone() };
+        let local_cp = { proc.sandbox.read().container_path.clone() };
         if local_cp.is_some() {
             return local_cp;
         }
@@ -182,7 +182,7 @@ pub fn resolve_container_path_for_pid(proc: &BsdProcess, eff_pid: u32) -> Option
         return None;
     }
     let sid = if eff_pid == proc.pid {
-        let local_id = proc.code_sig.lock().identity.clone();
+        let local_id = proc.code_sig.read().identity.clone();
         if !local_id.is_empty() {
             Some(local_id)
         } else if has_sid_tbl {

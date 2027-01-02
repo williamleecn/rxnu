@@ -297,3 +297,176 @@ impl SockaddrCtlWire {
         })
     }
 }
+
+// --- Wave 25 Track 7 (Phase 153): Darwin 25 (xnu-12377.121.6) parity ---
+
+/// Darwin `PF_SYSTEM` protocol family alias (`bsd/sys/socket.h`).
+pub const PF_SYSTEM: i32 = AF_SYSTEM_DARWIN;
+
+/// Darwin `SYSPROTO_EVENT` alias (`bsd/sys/sys_domain.h`).
+pub const SYSPROTO_EVENT: i32 = SYSPROTO_EVENT_DARWIN;
+
+/// Darwin `SYSPROTO_CONTROL` alias (`bsd/sys/sys_domain.h`).
+pub const SYSPROTO_CONTROL: i32 = SYSPROTO_CONTROL_DARWIN;
+
+/// Darwin `AF_SYS_CONTROL` alias (`bsd/sys/sys_domain.h`).
+pub const AF_SYS_CONTROL: u16 = AF_SYS_CONTROL_DARWIN;
+
+/// Darwin `sizeof(struct sockaddr_ctl)` alias (`bsd/sys/kern_control.h`).
+pub const SOCKADDR_CTL_LEN: usize = SOCKADDR_CTL_WIRE_LEN;
+
+/// Darwin `CTLIOCGCOUNT` (`_IOR('N', 2, int)`) alias (`bsd/sys/kern_control.h`).
+pub const CTLIOCGCOUNT: u64 = CTLIOCGCOUNT_CMD;
+
+/// Darwin `CTLIOCGINFO` (`_IOWR('N', 3, struct ctl_info)`) alias (`bsd/sys/kern_control.h`).
+pub const CTLIOCGINFO: u64 = CTLIOCGINFO_CMD;
+
+/// Darwin `kern_ctl_reg` flag: use caller-supplied `ctl_id`/`ctl_unit` (`bsd/sys/kern_control.h`).
+pub const CTL_FLAG_REG_ID_UNIT: u32 = 0x2;
+
+/// Darwin `kern_ctl_reg` flag: register `SOCK_STREAM` kernel control socket (`bsd/sys/kern_control.h`).
+pub const CTL_FLAG_REG_SOCK_STREAM: u32 = 0x4;
+
+/// Darwin `ctl_enqueuedata` / `ctl_enqueuembuf` flag: suppress immediate wakeup (`bsd/sys/kern_control.h`).
+pub const CTL_DATA_NOWAKEUP: u32 = 0x1;
+
+/// Darwin `ctl_enqueuedata` / `ctl_enqueuembuf` flag: end-of-record marker (`bsd/sys/kern_control.h`).
+pub const CTL_DATA_EOR: u32 = 0x2;
+
+/// Kernel control event subclass of `KEV_SYSTEM_CLASS` (`bsd/sys/kern_control.h`).
+pub const KEV_CTL_SUBCLASS: u32 = 2;
+
+/// Event code indicating a new kernel controller was registered (`bsd/sys/kern_control.h`).
+pub const KEV_CTL_REGISTERED: u32 = 1;
+
+/// Event code indicating a kernel controller was unregistered (`bsd/sys/kern_control.h`).
+pub const KEV_CTL_DEREGISTERED: u32 = 2;
+
+/// Default kernel event socket send buffer size (`bsd/sys/kern_event.h`).
+pub const KEV_SNDSPACE: usize = 4 * 1024;
+
+/// Default kernel event socket receive buffer size (`bsd/sys/kern_event.h`).
+pub const KEV_RECVSPACE: usize = 32 * 1024;
+
+/// Wildcard vendor code matching all kernel event vendors (`bsd/sys/kern_event.h`).
+pub const KEV_ANY_VENDOR: u32 = 0;
+
+/// Wildcard class code matching all kernel event classes (`bsd/sys/kern_event.h`).
+pub const KEV_ANY_CLASS: u32 = 0;
+
+/// Wildcard subclass code matching all kernel event subclasses (`bsd/sys/kern_event.h`).
+pub const KEV_ANY_SUBCLASS: u32 = 0;
+
+/// Apple kernel event vendor code alias (`bsd/sys/kern_event.h`).
+pub const KEV_VENDOR_APPLE: u32 = KEV_VENDOR_APPLE_DARWIN;
+
+/// IOKit kernel event class (`bsd/sys/kern_event.h`).
+pub const KEV_IOKIT_CLASS: u32 = 2;
+
+/// System kernel event class (`bsd/sys/kern_event.h`).
+pub const KEV_SYSTEM_CLASS: u32 = 3;
+
+/// AppleShare kernel event class (`bsd/sys/kern_event.h`).
+pub const KEV_APPLESHARE_CLASS: u32 = 4;
+
+/// Firewall kernel event class (`bsd/sys/kern_event.h`).
+pub const KEV_FIREWALL_CLASS: u32 = 5;
+
+/// IEEE 802.11 kernel event class (`bsd/sys/kern_event.h`).
+pub const KEV_IEEE80211_CLASS: u32 = 6;
+
+/// NKE kernel event class (`bsd/sys/kern_event.h`).
+pub const KEV_NKE_CLASS: u32 = 7;
+
+/// NKE Application Layer Firewall subclass (`bsd/sys/kern_event.h`).
+pub const KEV_NKE_ALF_SUBCLASS: u32 = 1;
+
+/// NKE Application Layer Firewall state-changed event (`bsd/sys/kern_event.h`).
+pub const KEV_NKE_ALF_STATE_CHANGED: u32 = 1;
+
+/// Network kernel event subclasses (`bsd/net/net_kev.h`).
+pub const KEV_INET_SUBCLASS: u32 = 1;
+pub const KEV_NETPOLICY_SUBCLASS: u32 = 3;
+pub const KEV_SOCKET_SUBCLASS: u32 = 4;
+pub const KEV_INET6_SUBCLASS: u32 = 6;
+pub const KEV_ND6_SUBCLASS: u32 = 7;
+pub const KEV_NECP_SUBCLASS: u32 = 8;
+pub const KEV_NETAGENT_SUBCLASS: u32 = 9;
+pub const KEV_LOG_SUBCLASS: u32 = 10;
+pub const KEV_NETEVENT_SUBCLASS: u32 = 11;
+pub const KEV_MPTCP_SUBCLASS: u32 = 12;
+pub const KEV_IPSEC_SUBCLASS: u32 = 13;
+pub const KEV_POWER_SUBCLASS: u32 = 14;
+
+/// Memory status kernel event subclass of `KEV_SYSTEM_CLASS` (`bsd/sys/kern_memorystatus.h`).
+pub const KEV_MEMORYSTATUS_SUBCLASS: u32 = 3;
+
+/// Size of `struct kern_event_msg` header before `event_data[0]` (`6 * 4 = 24`, `bsd/sys/kern_event.h`).
+pub const KEV_MSG_HEADER_SIZE: usize = 24;
+
+/// Maximum bundle string length in `struct kev_vendor_code` (`bsd/sys/kern_event.h`).
+pub const KEV_VENDOR_CODE_MAX_STR_LEN: usize = 200;
+
+/// Serialized size of `struct kev_request` (`3 * u32 = 12`, `bsd/sys/kern_event.h`).
+pub const KEV_REQUEST_WIRE_LEN: usize = 12;
+
+/// Serialized size of `#pragma pack(4) struct kev_vendor_code` (`4 + 200 = 204`, `bsd/sys/kern_event.h`).
+pub const KEV_VENDOR_CODE_WIRE_LEN: usize = 204;
+
+/// Maximum number of `kev_d_vectors` in kernel `struct kev_msg` (`bsd/sys/kern_event.h`).
+pub const N_KEV_VECTORS: usize = 5;
+
+/// Darwin `_IOR('e', 1, u_int32_t)` `SIOCGKEVID` (`0x4004_6501`, `bsd/sys/kern_event.h`).
+pub const SIOCGKEVID: u64 = 0x4004_6501;
+
+/// Darwin `_IOW('e', 2, struct kev_request)` `SIOCSKEVFILT` (`0x800C_6502`, `bsd/sys/kern_event.h`).
+pub const SIOCSKEVFILT: u64 = 0x800C_6502;
+
+/// Darwin `_IOR('e', 3, struct kev_request)` `SIOCGKEVFILT` (`0x400C_6503`, `bsd/sys/kern_event.h`).
+pub const SIOCGKEVFILT: u64 = 0x400C_6503;
+
+/// Darwin `_IOWR('e', 4, struct kev_vendor_code)` `SIOCGKEVVENDOR` (`0xC0CC_6504`, `bsd/sys/kern_event.h`).
+pub const SIOCGKEVVENDOR: u64 = 0xC0CC_6504;
+
+/// Wire representation of Darwin `struct kev_request` (`12` bytes, `bsd/sys/kern_event.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct KevRequestWire {
+    pub vendor_code: u32,
+    pub kev_class: u32,
+    pub kev_subclass: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<KevRequestWire>() == KEV_REQUEST_WIRE_LEN);
+
+/// Wire representation of Darwin `struct ctl_event_data` (`8` bytes, `bsd/sys/kern_control.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CtlEventDataWire {
+    pub ctl_id: u32,
+    pub ctl_unit: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CtlEventDataWire>() == 8);
+
+/// Matches a `(vendor, class, subclass)` tuple against a `kev_request` filter using Darwin wildcard rules.
+#[inline]
+pub const fn kev_match_filter(
+    filter_vendor: u32,
+    filter_class: u32,
+    filter_subclass: u32,
+    ev_vendor: u32,
+    ev_class: u32,
+    ev_subclass: u32,
+) -> bool {
+    if filter_vendor != KEV_ANY_VENDOR && filter_vendor != ev_vendor {
+        return false;
+    }
+    if filter_class != KEV_ANY_CLASS && filter_class != ev_class {
+        return false;
+    }
+    if filter_subclass != KEV_ANY_SUBCLASS && filter_subclass != ev_subclass {
+        return false;
+    }
+    true
+}

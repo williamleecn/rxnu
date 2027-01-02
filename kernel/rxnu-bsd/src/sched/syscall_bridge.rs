@@ -22,7 +22,7 @@ pub(super) fn preempt_syscall_bridge(frame: &SyscallFrame) -> SyscallAction {
             let cur = sched.active_idx();
             sched.tasks.get(cur).map(|t| {
                 let selected = if rxnu_trace::is_comm_mode() {
-                    rxnu_trace::comm_matches(t.proc.comm.lock().as_str())
+                    rxnu_trace::comm_matches(t.proc.comm.read().as_str())
                 } else {
                     rxnu_trace::is_tracing_pid(t.proc.pid)
                 };
@@ -204,7 +204,7 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
                                 return sched.switch_to_next_ready_or_park_cpu(cur);
                             }
                             let pid = sched.tasks[cur].proc.pid;
-                            let comm_s = sched.tasks[cur].proc.comm.lock().clone();
+                            let comm_s = sched.tasks[cur].proc.comm.read().clone();
                             rxnu_hal::kprintln!(
                                 "[pid {}: {}] intercepted non-PID-1 daemon SYS_REBOOT(RB_PANIC howto=0x{:x}) -> terminating caller process",
                                 pid,
@@ -242,7 +242,7 @@ fn preempt_syscall_bridge_inner(frame: &SyscallFrame) -> SyscallAction {
             };
             proc.signals.lock().remove_thread_mask(cur_tid);
             wait_sig::clear_sigsuspend_temp_mask(proc.pid, cur_tid);
-            proc.workq_kqueue.lock().clear_in_flight_oneshots_for_tid(cur_tid);
+            proc.workq_kqueue.read().clear_in_flight_oneshots_for_tid(cur_tid);
             for kq in proc.workloop_kqueues.lock().values() {
                 kq.clear_in_flight_oneshots_for_tid(cur_tid);
             }

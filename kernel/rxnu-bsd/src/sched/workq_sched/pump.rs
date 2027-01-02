@@ -228,7 +228,7 @@ impl SchedulerInner {
 
         // 1. Drain global `workq_kqueue` (`KEVENT_FLAG_WORKQ`) FIRST: `EventManager` is serial (`<= 1` owner),
         //    while `WorkqKevent` (`want_mgr = false`, e.g. `launchd` `EVFILT_PROC`) is concurrent!
-        let wq_kq = Arc::clone(&proc.workq_kqueue.lock());
+        let wq_kq = Arc::clone(&proc.workq_kqueue.read());
         let wq_may_ready = if let Some(ipc_guard) = proc.task.ipc.try_lock() {
             !wq_kq.is_empty() && wq_kq.may_have_ready_events(&ipc_guard, now_ns)
         } else {

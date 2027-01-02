@@ -220,7 +220,7 @@ impl SchedulerInner {
         }
         let mut best: Option<u64> = None;
         for proc in procs {
-            let wq_kq = Arc::clone(&proc.workq_kqueue.lock());
+            let wq_kq = Arc::clone(&proc.workq_kqueue.read());
             if !owners.has_event_mgr(proc.pid) {
                 if let Some(d) = wq_kq.earliest_timer_deadline_ns_for_bucket(Some(true)) {
                     best = Some(best.map_or(d, |cur| cur.min(d)));

@@ -583,3 +583,6 @@ pub const fn x86_thread_state_expected_count(flavor: i32) -> Option<u32> {
     }
 }
 
+#[path = "consts_sync_clock.rs"]
+mod consts_sync_clock;
+pub use self::consts_sync_clock::*;

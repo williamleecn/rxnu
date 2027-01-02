@@ -416,7 +416,7 @@ impl XnuSyscallRouter {
             cur_rbp = next_rbp;
         }
         drop(vm);
-        let comm = proc.comm.lock().clone();
+        let comm = proc.comm.read().clone();
         if is_520 && proc.pid == 1 && ns == 7 && code == 7 {
             kprintln!(
                 "[pid 1: {}] terminate_with_payload(ns=7, code=0x7, str=\"{}\") -> clean shutdown quiesce",

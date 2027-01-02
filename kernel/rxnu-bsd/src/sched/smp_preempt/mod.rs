@@ -188,12 +188,12 @@ pub fn classify_bsd_process(proc: &BsdProcess) -> ClutchProcRole {
             return role;
         }
     }
-    let ep = proc.exec_path.lock();
+    let ep = proc.exec_path.read();
     let computed = if !ep.is_empty() {
         classify_exec_basename(ep.rsplit('/').next().unwrap_or(ep.as_str()))
     } else {
         drop(ep);
-        let comm = proc.comm.lock();
+        let comm = proc.comm.read();
         if comm.is_empty()
             || (comm.starts_with("proc-") && comm[5..].bytes().all(|b| b.is_ascii_digit()))
         {

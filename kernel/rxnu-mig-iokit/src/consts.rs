@@ -430,6 +430,10 @@ pub const fn ioreturn_name(code: i32) -> &'static str {
 mod consts_mach_defs;
 pub use consts_mach_defs::*;
 
+#[path = "consts_host_voucher_defs.rs"]
+mod consts_host_voucher_defs;
+pub use consts_host_voucher_defs::*;
+
 /// Returns the Darwin MIG subsystem name for a given `msgh_id`.
 pub const fn mig_subsystem_name(msgh_id: i32) -> &'static str {
     match msgh_id {
@@ -438,7 +442,9 @@ pub const fn mig_subsystem_name(msgh_id: i32) -> &'static str {
         2400..=2499 => "exc",
         400..=499 => "host_priv",
         1000..=1099 => "clock",
+        1200..=1299 => "clock_priv",
         2800..=2899 => "iokit",
+        3000..=3099 => "processor",
         3200..=3299 => "mach_port",
         3400..=3499 => "task",
         3600..=3699 => "thread_act",
@@ -446,7 +452,10 @@ pub const fn mig_subsystem_name(msgh_id: i32) -> &'static str {
         4000..=4099 => "processor_set",
         4800..=4899 => "mach_vm",
         5400..=5499 => "mach_voucher",
+        5600..=5699 => "mach_voucher_attr_control",
         47200..=47299 => "dirhelper",
+        716200..=716299 => "mach_eventlink",
+        3125107 => "clock_reply",
         _ => "unknown",
     }
 }

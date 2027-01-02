@@ -102,7 +102,7 @@ pub fn handle_sys_chmod_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResul
         .lock()
         .read_user_cstring(frame.arg0_rdi, 1024)
         .map_err(Errno::from_kern_return)?;
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     let norm = resolve_cwd_path(&cwd, &raw_path)?;
     let st = proc.vfs.stat_path_ex(&norm, true)?;
     let mode = (frame.arg1_rsi as u16) & DARWIN_MODE_MASK;
@@ -170,7 +170,7 @@ pub fn handle_sys_kill_p72(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult
         Ok(0)
     } else if raw_pid > 0 {
         if sig == SIGKILL {
-            let c = proc.comm.lock().clone();
+            let c = proc.comm.read().clone();
             rxnu_hal::kprintln!(
                 "  [sys_kill_9] pid={} ({}) -> target_pid={}",
                 proc.pid,

@@ -82,15 +82,15 @@ fn resolve_pid_snapshot(caller: &BsdProcess, pid: u32) -> BsdResult<RespProcSnap
         return Ok(RespProcSnap {
             pid,
             audit_vals: caller.task.current_audit_token().vals,
-            exec_path: caller.exec_path.lock().clone(),
-            code_sig: caller.code_sig.lock().clone(),
+            exec_path: caller.exec_path.read().clone(),
+            code_sig: caller.code_sig.read().clone(),
         });
     }
     let meta = caller.vfs.clone_live_meta(pid)?;
     let task = meta.task.upgrade().ok_or(Errno::Esrch)?;
     let audit_vals = task.current_audit_token().vals;
-    let exec_path = meta.exec_path.lock().clone();
-    let code_sig = meta.code_sig.lock().clone();
+    let exec_path = meta.exec_path.read().clone();
+    let code_sig = meta.code_sig.read().clone();
     Ok(RespProcSnap {
         pid,
         audit_vals,

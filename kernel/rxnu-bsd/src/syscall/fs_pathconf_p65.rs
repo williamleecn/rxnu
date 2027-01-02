@@ -14,7 +14,7 @@ fn copyin_path_or_fd(proc: &BsdProcess, va_or_fd: u64, by_path: bool) -> BsdResu
             .lock()
             .read_user_cstring(va_or_fd, 1024)
             .map_err(Errno::from_kern_return)?;
-        let cwd = proc.cwd.lock().clone();
+        let cwd = proc.cwd.read().clone();
         resolve_cwd_path(&cwd, &raw)
     } else {
         proc.fds.lock().get_fd_path(va_or_fd as i32)

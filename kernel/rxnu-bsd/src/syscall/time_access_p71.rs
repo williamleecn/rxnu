@@ -183,7 +183,7 @@ pub fn handle_sys_utimes_p71(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResu
         .lock()
         .read_user_cstring(frame.arg0_rdi, 1024)
         .map_err(Errno::from_kern_return)?;
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     let norm = resolve_cwd_path(&cwd, &raw_path)?;
     let (mtime_sec, mtime_nsec) = read_utimes_mtime_ns(proc, frame.arg1_rsi)?;
     proc.vfs

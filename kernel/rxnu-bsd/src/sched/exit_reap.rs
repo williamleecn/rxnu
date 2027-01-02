@@ -52,7 +52,7 @@ pub(crate) fn notify_proc_all_kqueues_exit(
     enc_status: i32,
 ) {
     target.fds.lock().notify_kqueues_proc_exit(exited_pid, enc_status);
-    target.workq_kqueue.lock().notify_proc_exit(exited_pid, enc_status);
+    target.workq_kqueue.read().notify_proc_exit(exited_pid, enc_status);
     let workloops: Vec<Arc<crate::kqueue::KqueueInstance>> =
         target.workloop_kqueues.lock().values().cloned().collect();
     for kq in workloops {
@@ -200,7 +200,7 @@ impl SchedulerInner {
             ap_preempt::record_last_main_exit_code(raw_exit_or_neg_sig as i64);
         }
         if terminate_whole_proc {
-            let comm_s = self.tasks[cur].proc.comm.lock().clone();
+            let comm_s = self.tasks[cur].proc.comm.read().clone();
             ap_preempt::record_last_exited_proc(
                 self.tasks[cur].proc.pid,
                 self.tasks[cur].tid,

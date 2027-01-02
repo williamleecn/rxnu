@@ -48,7 +48,7 @@ impl XnuSyscallRouter {
                 let howto = frame.arg0_rdi as i32;
                 let poweroff = (howto & RB_HALT) != 0;
                 let quick = (howto & RB_QUICK) != 0;
-                let comm_s = proc.comm.lock().clone();
+                let comm_s = proc.comm.read().clone();
                 let leaf = comm_s.rsplit('/').next().unwrap_or(comm_s.as_str());
                 let base_comm = leaf.split_whitespace().next().unwrap_or(leaf);
                 let explicit_reboot_cli = matches!(base_comm, "reboot" | "halt" | "shutdown");

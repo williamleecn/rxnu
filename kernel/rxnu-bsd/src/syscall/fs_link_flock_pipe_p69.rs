@@ -74,7 +74,7 @@ fn copyin_cwd_path_checked(proc: &BsdProcess, va: u64) -> BsdResult<alloc::strin
         .lock()
         .read_user_cstring(checked, MAX_PATH_LEN)
         .map_err(Errno::from_kern_return)?;
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     resolve_cwd_path(&cwd, &raw)
 }
 
@@ -156,7 +156,7 @@ pub fn handle_sys_symlink_p69(proc: &BsdProcess, frame: &SyscallFrame) -> BsdRes
             .map_err(Errno::from_kern_return)?;
         (t, l)
     };
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     let link_path = resolve_cwd_path(&cwd, &raw_link)?;
     proc.vfs.insert_symlink(&link_path, &target)?;
     record_symlink_owner_if_nonroot(proc, &link_path);
@@ -198,7 +198,7 @@ pub fn handle_sys_link_p69(proc: &BsdProcess, frame: &SyscallFrame) -> BsdResult
             .map_err(Errno::from_kern_return)?;
         (s, d)
     };
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     let src_p = resolve_cwd_path(&cwd, &src_raw)?;
     let dst_p = resolve_cwd_path(&cwd, &dst_raw)?;
     proc.vfs.hard_link(&src_p, &dst_p)?;

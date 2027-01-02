@@ -23,7 +23,7 @@ impl SchedulerInner {
             return true;
         }
         let wq_ready = if !owners.has_event_mgr(proc.pid) || !owners.has_workq_kevent(proc.pid) {
-            let wq_kq = proc.workq_kqueue.lock();
+            let wq_kq = proc.workq_kqueue.read();
             match wq_kq.may_have_ready_events_lockfree(now_ns) {
                 Some(v) => v,
                 None => wq_kq.may_have_ready_events(&proc.task.ipc.lock(), now_ns),
@@ -205,7 +205,7 @@ impl SchedulerInner {
             let mut has_triggered = false;
             let mut has_fd_rw = false;
             {
-                let wq_kq = p.workq_kqueue.lock();
+                let wq_kq = p.workq_kqueue.read();
                 if wq_kq.has_triggered() {
                     has_triggered = true;
                 }
@@ -391,7 +391,7 @@ impl SchedulerInner {
                             (WQOPS_THREAD_WORKLOOP_RETURN, WorkqOwner::Workloop(kqid)) => {
                                 proc.workloop_kqueues.lock().get(&kqid).cloned()
                             }
-                            _ => Some(Arc::clone(&proc.workq_kqueue.lock())),
+                            _ => Some(Arc::clone(&proc.workq_kqueue.read())),
                         };
                         if let Some(kq) = target_kq {
                             let err_ready = {

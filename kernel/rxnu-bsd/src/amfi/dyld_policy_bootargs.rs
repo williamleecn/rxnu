@@ -128,7 +128,7 @@ pub fn xml_entitlements_allow_dyld_env(xml_blob: &[u8]) -> bool {
 /// (`amfi_get_out_of_my_way=1` / `amfi_allow_any_signature=1`), or process XML entitlements apply.
 pub fn compute_amfi_dyld_policy_self_mask(proc: &BsdProcess) -> u64 {
     let (cs_flags, has_dyld_entitlement) = {
-        let sig = proc.code_sig.lock();
+        let sig = proc.code_sig.read();
         let ent = sig
             .xml_entitlements_blob
             .as_deref()

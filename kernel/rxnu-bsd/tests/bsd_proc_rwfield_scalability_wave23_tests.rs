@@ -3,8 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+
+static LOCK_STATS_SERIAL: Mutex<()> = Mutex::new(());
 
 use rxnu_bsd::proc::{BsdProcess, BsdThreadMeta, ProcRwField};
 use rxnu_bsd::signal::SIGUSR1;
@@ -40,6 +42,7 @@ fn new_test_proc(pid: u32, uid: u32) -> Arc<BsdProcess> {
 
 #[test]
 fn test_w23_t5_eight_thread_concurrent_proc_rwfield_reads_zero_spin_zero_write() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let proc = new_test_proc(4001, 0);
     *proc.cwd.write() = String::from("/Users/developer/workspace");
     *proc.comm.write() = String::from("rxnu_worker");
@@ -99,6 +102,7 @@ fn test_w23_t5_eight_thread_concurrent_proc_rwfield_reads_zero_spin_zero_write()
 
 #[test]
 fn test_w23_t5_legacy_lock_shim_compatibility_on_all_eight_fields() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let proc = new_test_proc(4002, 0);
     *proc.cwd.lock() = String::from("/tmp/w23");
     *proc.comm.lock() = String::from("compat_comm");
@@ -127,6 +131,7 @@ fn test_w23_t5_legacy_lock_shim_compatibility_on_all_eight_fields() {
 
 #[test]
 fn test_w23_t5_fork_cow_child_clones_rwfields_independently() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let vfs = RamFs::new(false);
     if let Ok(parent) = BsdProcess::spawn_isolated_cr3(4010, 0, Arc::clone(&vfs)) {
         *parent.cwd.write() = String::from("/var/log");
@@ -196,6 +201,7 @@ fn test_w23_t5_fork_cow_child_clones_rwfields_independently() {
 
 #[test]
 fn test_w23_t5_thread_queries_take_shared_read_locks_only() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let proc = new_test_proc(4020, 0);
     let t2 = proc.alloc_tid();
     proc.register_thread(t2, 0x0000_7FFF_1234_5000);
@@ -221,6 +227,7 @@ fn test_w23_t5_thread_queries_take_shared_read_locks_only() {
 
 #[test]
 fn test_w23_t5_vfs_get_pid_code_sig_and_signal_use_proc_rwfield() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let proc = new_test_proc(4030, 0);
     *proc.comm.write() = String::from("sig_target");
     proc.code_sig.write().status_flags = 0x2000_0001;
@@ -250,6 +257,7 @@ fn test_w23_t5_vfs_get_pid_code_sig_and_signal_use_proc_rwfield() {
 
 #[test]
 fn test_w23_t5_stackshot_reads_comm_and_threads_without_spin_lock() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let proc = new_test_proc(4040, 0);
     *proc.comm.write() = String::from("shot_proc");
 
@@ -311,6 +319,7 @@ fn test_w23_t5_stackshot_reads_comm_and_threads_without_spin_lock() {
 
 #[test]
 fn test_w23_t5_top_ps_snapshot_and_proc_pidvnodepathinfo_read_rwfields() {
+    let _serial = LOCK_STATS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let proc = new_test_proc(4050, 0);
     *proc.cwd.write() = String::from("/usr/bin");
     *proc.comm.write() = String::from("inspect_me");

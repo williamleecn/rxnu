@@ -30,7 +30,7 @@ fn resolve_user_path_for_mac(proc: &BsdProcess, path_uptr: u64) -> Option<String
         return None;
     }
     let raw = proc.task.vm.lock().read_user_cstring(path_uptr, 1024).ok()?;
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     let abs = resolve_cwd_path(&cwd, &raw).ok()?;
     Some(canonicalize_seatbelt_path(&abs))
 }
@@ -48,7 +48,7 @@ fn resolve_dirfd_user_path_for_mac(
         return Some(canonicalize_seatbelt_path(&raw));
     }
     let base = if dirfd == -2 {
-        proc.cwd.lock().clone()
+        proc.cwd.read().clone()
     } else {
         proc.fds.lock().get_fd_path(dirfd).ok()?
     };
@@ -179,7 +179,7 @@ pub fn enforce_bsd_syscall_mac_policy(
             let domain = frame.arg0_rdi as i32;
             if domain == DARWIN_AF_INET || domain == DARWIN_AF_INET6 {
                 let deny_all_net =
-                    !proc.sandbox.lock().evaluate(SandboxOpKind::NetworkAll, None, true);
+                    !proc.sandbox.read().evaluate(SandboxOpKind::NetworkAll, None, true);
                 if deny_all_net {
                     global_sandbox()
                         .policy_checks

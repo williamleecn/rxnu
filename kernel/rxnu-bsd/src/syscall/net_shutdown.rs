@@ -243,7 +243,7 @@ pub(super) fn handle_sys_bind(
             .position(|&b| b == 0)
             .unwrap_or(path_slice.len());
         if let Ok(sun_p) = core::str::from_utf8(&path_slice[..end]) {
-            let cwd = proc.cwd.lock().clone();
+            let cwd = proc.cwd.read().clone();
             if let Ok(abs_p) = crate::vfs::resolve_cwd_path(&cwd, sun_p) {
                 let canon_p = crate::connectx::ConnectxSubsystem::canonicalize_unix_socket_path(
                     proc, &abs_p,

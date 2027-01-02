@@ -300,7 +300,7 @@ impl XnuSyscallRouter {
                 kprintln!(
                     "  [rxnu-bsd-enosys] pid={} ({}) bsd=#{} rip=0x{:x} rdi=0x{:x} rsi=0x{:x}",
                     proc.pid,
-                    proc.comm.lock().as_str(),
+                    proc.comm.read().as_str(),
                     num,
                     frame.user_rip,
                     frame.arg0_rdi,

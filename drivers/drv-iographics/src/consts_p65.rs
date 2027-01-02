@@ -239,3 +239,80 @@ pub const HID_DEFAULT_ABS_MAX: i32 = 32767;
 // ============================================================================
 
 pub const SYNTHETIC_SHMEM_PA_BASE: u64 = 0x0000_0002_0000_0000;
+// ============================================================================
+// Phase 150 (Wave 25 Track 4): IOGraphicsTypes.h & IOSurfaceTypes.h Parity
+// ============================================================================
+
+/// Extended `IOFramebuffer` Display Mode Flags (`IOGraphicsTypes.h`).
+/// Note: `VALID`, `SAFE`, `DEFAULT`, `ALWAYS_SHOW`, `VALID_FOR_MIRRORING`,
+/// `VALID_FOR_HIRES`, and `NATIVE` are defined in `consts.rs`.
+pub const K_IO_DISPLAY_MODE_NOT_RESIZE_FLAG: u32 = 0x0000_0010;
+pub const K_IO_DISPLAY_MODE_REQUIRES_PAN_FLAG: u32 = 0x0000_0020;
+pub const K_IO_DISPLAY_MODE_INTERLACED_FLAG: u32 = 0x0000_0040;
+pub const K_IO_DISPLAY_MODE_NEVER_SHOW_FLAG: u32 = 0x0000_0080;
+pub const K_IO_DISPLAY_MODE_SIMULSCAN_FLAG: u32 = 0x0000_0100;
+pub const K_IO_DISPLAY_MODE_NOT_PRESET_FLAG: u32 = 0x0000_0200;
+pub const K_IO_DISPLAY_MODE_BUILT_IN_FLAG: u32 = 0x0000_0400;
+pub const K_IO_DISPLAY_MODE_STRETCHED_FLAG: u32 = 0x0000_0800;
+pub const K_IO_DISPLAY_MODE_NOT_GRAPHICS_QUALITY_FLAG: u32 = 0x0000_1000;
+pub const K_IO_DISPLAY_MODE_VALIDATE_AGAINST_DISPLAY_FLAG: u32 = 0x0000_2000;
+pub const K_IO_DISPLAY_MODE_TELEVISION_FLAG: u32 = 0x0010_0000;
+pub const K_IO_DISPLAY_MODE_ACCELERATOR_BACKED_FLAG: u32 = 0x0040_0000;
+pub const K_IO_DISPLAY_MODE_VALID_FOR_AIRPLAY_FLAG: u32 = 0x0100_0000;
+
+/// Extended `IOSurface` / CoreVideo Pixel Format FourCCs (`IOSurfaceTypes.h` / `CVPixelBuffer.h`).
+/// Note: `K_IOSURFACE_PIXEL_FORMAT_{BGRA,RGBA,ARGB}` are defined in `iosurface_create_spec.rs`.
+pub const K_CV_PIXEL_FORMAT_32_ARGB: u32 = 0x0000_0020;
+pub const K_IOSURFACE_PIXEL_FORMAT_ABGR: u32 = 0x4142_4752; // 'ABGR'
+pub const K_IOSURFACE_PIXEL_FORMAT_W30R: u32 = 0x7733_3072; // 'w30r' 10-bit RGB
+pub const K_IOSURFACE_PIXEL_FORMAT_L10R: u32 = 0x6C31_3072; // 'l10r' 10-bit RGB
+pub const K_IOSURFACE_PIXEL_FORMAT_RGHA: u32 = 0x5247_6841; // 'RGhA' 64-bit float16 RGBA
+pub const K_IOSURFACE_PIXEL_FORMAT_RGFA: u32 = 0x5247_6641; // 'RGfA' 128-bit float32 RGBA
+pub const K_IOSURFACE_PIXEL_FORMAT_420V: u32 = 0x3432_3076; // '420v' NV12 video-range
+pub const K_IOSURFACE_PIXEL_FORMAT_420F: u32 = 0x3432_3066; // '420f' NV12 full-range
+pub const K_IOSURFACE_PIXEL_FORMAT_2VUY: u32 = 0x3276_7579; // '2vuy' YUV422
+pub const K_IOSURFACE_PIXEL_FORMAT_L008: u32 = 0x4C30_3038; // 'L008' 8-bit luma
+
+/// Returns the bytes per element for a known `IOSurface` / CoreVideo pixel format FourCC.
+/// For bi-planar 4:2:0 formats (`'420v'`, `'420f'`), returns plane 0 (luma) bytes per element (`1`).
+#[inline]
+pub const fn iosurface_pixel_format_bytes_per_element(fourcc: u32) -> Option<u32> {
+    match fourcc {
+        crate::K_IOSURFACE_PIXEL_FORMAT_BGRA
+        | crate::K_IOSURFACE_PIXEL_FORMAT_RGBA
+        | crate::K_IOSURFACE_PIXEL_FORMAT_ARGB
+        | K_CV_PIXEL_FORMAT_32_ARGB
+        | K_IOSURFACE_PIXEL_FORMAT_ABGR
+        | K_IOSURFACE_PIXEL_FORMAT_W30R
+        | K_IOSURFACE_PIXEL_FORMAT_L10R => Some(4),
+        K_IOSURFACE_PIXEL_FORMAT_RGHA => Some(8),
+        K_IOSURFACE_PIXEL_FORMAT_RGFA => Some(16),
+        K_IOSURFACE_PIXEL_FORMAT_2VUY => Some(2),
+        K_IOSURFACE_PIXEL_FORMAT_420V
+        | K_IOSURFACE_PIXEL_FORMAT_420F
+        | K_IOSURFACE_PIXEL_FORMAT_L008 => Some(1),
+        _ => None,
+    }
+}
+
+/// Returns the plane count for an `IOSurface` / CoreVideo pixel format FourCC.
+#[inline]
+pub const fn iosurface_pixel_format_plane_count(fourcc: u32) -> usize {
+    match fourcc {
+        K_IOSURFACE_PIXEL_FORMAT_420V | K_IOSURFACE_PIXEL_FORMAT_420F => 2,
+        _ => 1,
+    }
+}
+
+/// Additional `IOFramebuffer` Connection Attribute FourCCs (`IOGraphicsTypes.h`).
+/// Note: `vblm`, `clms`, `hdcp`, `mirr`, `pwrd`, and `pwrs` are defined in `consts.rs`.
+pub const K_IO_ATTR_PWR: u32 = 0x7077_7220;  // 'pwr ' power state
+pub const K_IO_ATTR_MIR: u32 = 0x206D_6972;  // ' mir' mirror
+pub const K_IO_ATTR_DITH: u32 = 0x6469_7468; // 'dith' dithering
+pub const K_IO_ATTR_CSWI: u32 = 0x6373_7769; // 'cswi' cursor switch
+pub const K_IO_ATTR_GSLC: u32 = 0x6773_6C63; // 'gslc' gamma slice
+
+/// `IOFramebuffer` Power States (`IOGraphicsTypes.h`).
+pub const K_IOFB_POWER_STATE_OFF: u32 = 0;
+pub const K_IOFB_POWER_STATE_DOZE: u32 = 1;
+pub const K_IOFB_POWER_STATE_ON: u32 = 2;

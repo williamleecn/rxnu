@@ -84,7 +84,7 @@ impl XnuSyscallRouter {
                 Ok(s) => s,
                 Err(kr) => return SyscallAction::ReturnBsdError(Errno::from_kern_return(kr).code()),
             };
-            let cwd = proc.cwd.lock().clone();
+            let cwd = proc.cwd.read().clone();
             let ep = match resolve_cwd_path(&cwd, &raw_ep) {
                 Ok(p) => p,
                 Err(e) => return SyscallAction::ReturnBsdError(e.code()),
@@ -169,7 +169,7 @@ impl XnuSyscallRouter {
                 let raw_ep = vm
                     .read_user_cstring(frame.arg1_rsi, 1024)
                     .map_err(Errno::from_kern_return)?;
-                let cwd = proc.cwd.lock().clone();
+                let cwd = proc.cwd.read().clone();
                 let ep = resolve_cwd_path(&cwd, &raw_ep)?;
                 let mut budget = crate::macos_cli_clang_git_consts::DARWIN_ARG_MAX_BYTES;
                 let mut args_vec = crate::macos_cli_clang_git::read_darwin_exec_string_array(

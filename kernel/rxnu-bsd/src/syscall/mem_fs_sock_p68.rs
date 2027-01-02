@@ -205,7 +205,7 @@ pub fn handle_sys_truncate_p68(proc: &BsdProcess, frame: &SyscallFrame) -> BsdRe
         .lock()
         .read_user_cstring(path_va, 1024)
         .map_err(Errno::from_kern_return)?;
-    let cwd = proc.cwd.lock().clone();
+    let cwd = proc.cwd.read().clone();
     let path = resolve_cwd_path(&cwd, &raw_path)?;
     let fd = proc.fds.lock().open(&path, 0x0002)?;
     let res = proc.fds.lock().ftruncate(fd, raw_len as usize);

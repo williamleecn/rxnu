@@ -5,6 +5,8 @@
 //! paired with `KauthCredCache` (`kauth_cred.rs`).
 
 pub use crate::bsm_audit_consts::*;
+pub mod consts_darwin25;
+pub use consts_darwin25::*;
 use crate::errno::{BsdResult, Errno};
 use crate::kauth_cred::{KauthCredCache, KauthCredEntry};
 use crate::proc::BsdProcess;

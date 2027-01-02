@@ -61,7 +61,7 @@ impl XnuSyscallRouter {
         } else {
             let kq_fd = frame.arg0_rdi as i32;
             if kq_fd == -1 || (kevent_flags & crate::kqueue::KEVENT_FLAG_WORKQ) != 0 {
-                let wk = Arc::clone(&proc.workq_kqueue.lock());
+                let wk = Arc::clone(&proc.workq_kqueue.read());
                 proc.vfs.bind_proc_egid_and_workq(proc.pid, &proc.egid, &wk);
                 wk
             } else {
