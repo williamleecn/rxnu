@@ -8,29 +8,29 @@ use std::sync::Arc;
 
 use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::vfs::RamFs;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_storage::{BlockDevice, PartitionSlice, StorageError, SECTOR_SIZE};
 
 struct MemBlockDev {
-    data: IrqSpinLock<Vec<u8>>,
+    data: IrqRwLock<Vec<u8>>,
 }
 
 impl MemBlockDev {
     fn new_blocks(blocks_4k: usize) -> Arc<Self> {
         Arc::new(Self {
-            data: IrqSpinLock::new(vec![0u8; blocks_4k * 4096]),
+            data: IrqRwLock::new(vec![0u8; blocks_4k * 4096]),
         })
     }
 }
 
 impl BlockDevice for MemBlockDev {
     fn total_sectors(&self) -> u64 {
-        (self.data.lock().len() / SECTOR_SIZE) as u64
+        (self.data.read().len() / SECTOR_SIZE) as u64
     }
 
     fn read_sectors(&self, lba: u64, dst: &mut [u8]) -> Result<(), StorageError> {
         let off = (lba as usize) * SECTOR_SIZE;
-        let g = self.data.lock();
+        let g = self.data.read();
         if off + dst.len() > g.len() {
             return Err(StorageError::OutOfBounds);
         }
@@ -40,7 +40,7 @@ impl BlockDevice for MemBlockDev {
 
     fn write_sectors(&self, lba: u64, src: &[u8]) -> Result<(), StorageError> {
         let off = (lba as usize) * SECTOR_SIZE;
-        let mut g = self.data.lock();
+        let mut g = self.data.write();
         if off + src.len() > g.len() {
             return Err(StorageError::OutOfBounds);
         }

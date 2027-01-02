@@ -31,6 +31,7 @@ pub mod cow_clone_snapshot;
 mod cow_commit;
 mod cow_ops;
 pub mod decmpfs;
+pub mod drec_hashed_key_utf8_norm_spec;
 pub mod file_crypto_dirstats_finfo_spec;
 mod decmpfs_codecs;
 pub mod hash;

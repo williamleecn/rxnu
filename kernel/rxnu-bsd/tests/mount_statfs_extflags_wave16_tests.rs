@@ -28,13 +28,13 @@ use rxnu_apfs::{NativeApfsVolume, APFS_VOL_ROLE_DATA, APFS_VOL_ROLE_SYSTEM};
 use rxnu_bsd::vfs::{RamFs, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC};
 use rxnu_hal::arch::{encode_xnu_syscall, SyscallAction, SyscallFrame, SYSCALL_CLASS_UNIX};
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::{IrqRwLock, IrqSpinLock};
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::VmProt;
 use rxnu_mig_iokit::IokitMigServer;
 use rxnu_storage::{BlockDevice, StorageError, SECTOR_SIZE};
 
 struct MemBlockDev {
-    data: IrqSpinLock<Vec<u8>>,
+    data: IrqRwLock<Vec<u8>>,
     sectors: u64,
 }
 
@@ -42,7 +42,7 @@ impl MemBlockDev {
     fn new_blocks(blocks_4k: u64) -> Arc<Self> {
         let bytes = (blocks_4k * 4096) as usize;
         Arc::new(Self {
-            data: IrqSpinLock::new(vec![0u8; bytes]),
+            data: IrqRwLock::new(vec![0u8; bytes]),
             sectors: (bytes / SECTOR_SIZE) as u64,
         })
     }
@@ -54,7 +54,7 @@ impl BlockDevice for MemBlockDev {
     }
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), StorageError> {
         let off = (lba as usize) * SECTOR_SIZE;
-        let data = self.data.lock();
+        let data = self.data.read();
         if off + buf.len() > data.len() {
             return Err(StorageError::IoError);
         }
@@ -63,7 +63,7 @@ impl BlockDevice for MemBlockDev {
     }
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), StorageError> {
         let off = (lba as usize) * SECTOR_SIZE;
-        let mut data = self.data.lock();
+        let mut data = self.data.write();
         if off + buf.len() > data.len() {
             return Err(StorageError::IoError);
         }

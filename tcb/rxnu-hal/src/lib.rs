@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod acpi_hpet_mcfg_ioapic_spec;
 pub mod apic;
 pub mod arch;
+pub mod circle_queue_arith128_filter_darwin25;
 pub mod console;
 pub mod csprng;
 pub mod ecc_counter_lockstat_memtag_darwin25;

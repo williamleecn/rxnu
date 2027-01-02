@@ -21,6 +21,7 @@ pub mod consts;
 pub mod curve25519;
 pub mod esp_chachapoly_md5;
 pub mod p256_ecdsa_verify;
+pub mod p384_ecdsa_verify;
 pub mod pbkdf2_hkdf_cmac;
 pub mod rsa_pss_pkcs1_verify;
 pub mod sha1_uuid;

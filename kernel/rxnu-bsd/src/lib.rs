@@ -373,3 +373,4 @@ pub mod fsevents_preoslog_msgbuf_overrides_darwin25;
 pub mod openbsm_oncrpc_nfsv3_darwin25;
 pub mod csr_csops_commpage_dtrace_darwin25;
 pub mod eventhandler_fileport_imageboot_darwin25;
+pub mod coalition_fcntl_triage_sfi_darwin25;

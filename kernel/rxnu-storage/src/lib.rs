@@ -22,6 +22,7 @@ pub mod apple_sparseimage_sparsebundle_spec;
 pub mod parallels_hdd_diskcopy42_spec;
 pub mod xar_pkg_archive_spec;
 pub mod applesingle_macbinary_spec;
+pub mod pbzx_cpio_odc_payload_spec;
 
 use alloc::sync::Arc;
 use alloc::vec;
