@@ -19,6 +19,7 @@ pub mod aes_kw_rfc3394;
 pub mod chacha20_poly1305;
 pub mod consts;
 pub mod curve25519;
+pub mod esp_chachapoly_md5;
 pub mod p256_ecdsa_verify;
 pub mod pbkdf2_hkdf_cmac;
 pub mod rsa_pss_pkcs1_verify;

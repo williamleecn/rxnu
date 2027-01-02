@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod bpb_fsinfo_dirty_spec;
+pub mod fsck_cluster_chain_spec;
 pub mod consts;
 pub mod exfat_appledouble_darwin25;
 pub mod exfat_fileset_stream_spec;

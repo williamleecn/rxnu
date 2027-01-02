@@ -28,6 +28,7 @@ pub mod iodataqueue_paniclog_dt_darwin25;
 pub mod ioreport_iohibernate_iorange_darwin25;
 pub mod kxld_prelink_mkext_darwin25;
 pub mod iomemorycursor_iostatistics_diag_darwin25;
+pub mod iodmacommand_iomapper_memdesc_darwin25;
 pub mod iopm_root_domain;
 pub mod matching;
 #[path = "registry_p64.rs"]

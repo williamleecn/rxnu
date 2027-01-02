@@ -24,6 +24,7 @@ use alloc::vec::Vec;
 use rxnu_storage::BlockDevice;
 
 pub mod block_cache;
+pub mod checkpoint_ephemeral_prange_spec;
 pub mod consts;
 pub mod crypto_keybag_spec;
 pub mod cow_clone_snapshot;

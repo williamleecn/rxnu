@@ -11,6 +11,7 @@ pub mod console;
 pub mod csprng;
 pub mod executor;
 pub mod heap;
+pub mod hv_pexpert_hypercall_darwin25;
 pub mod io;
 pub mod iommu;
 pub mod kmod;

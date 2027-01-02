@@ -20,6 +20,7 @@ pub mod vhd_vhdx_spec;
 pub mod vmdk_sparse_spec;
 pub mod apple_sparseimage_sparsebundle_spec;
 pub mod parallels_hdd_diskcopy42_spec;
+pub mod xar_pkg_archive_spec;
 
 use alloc::sync::Arc;
 use alloc::vec;

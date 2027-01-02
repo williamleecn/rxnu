@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use drv_iographics::*;
 use rio_kit::*;
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::{KernReturn, PortName};
 use rxnu_mig_iokit::client_wire::*;
@@ -22,10 +22,10 @@ struct MockFbBackend {
     modes: Vec<DisplayModeDesc>,
     cur_mode: AtomicI32,
     cur_depth: AtomicI32,
-    last_cursor_img: IrqSpinLock<Option<(u32, u32, u32, i16, i16, Vec<u8>)>>,
-    last_cursor_state: IrqSpinLock<Option<(i32, i32, bool, u32)>>,
-    last_gamma: IrqSpinLock<Option<(u32, u32, u32, usize)>>,
-    last_clut: IrqSpinLock<Option<(u32, u32, Vec<IoColorEntry>)>>,
+    last_cursor_img: IrqRwLock<Option<(u32, u32, u32, i16, i16, Vec<u8>)>>,
+    last_cursor_state: IrqRwLock<Option<(i32, i32, bool, u32)>>,
+    last_gamma: IrqRwLock<Option<(u32, u32, u32, usize)>>,
+    last_clut: IrqRwLock<Option<(u32, u32, Vec<IoColorEntry>)>>,
     edid: Option<Vec<u8>>,
 }
 
@@ -39,10 +39,10 @@ impl MockFbBackend {
             ],
             cur_mode: AtomicI32::new(1),
             cur_depth: AtomicI32::new(0),
-            last_cursor_img: IrqSpinLock::new(None),
-            last_cursor_state: IrqSpinLock::new(None),
-            last_gamma: IrqSpinLock::new(None),
-            last_clut: IrqSpinLock::new(None),
+            last_cursor_img: IrqRwLock::new(None),
+            last_cursor_state: IrqRwLock::new(None),
+            last_gamma: IrqRwLock::new(None),
+            last_clut: IrqRwLock::new(None),
             edid,
         })
     }
@@ -85,19 +85,19 @@ impl FramebufferBackend for MockFbBackend {
         hy: i16,
         rgba: &[u8],
     ) -> Result<(), KernReturn> {
-        *self.last_cursor_img.lock() = Some((frame, w, h, hx, hy, rgba.to_vec()));
+        *self.last_cursor_img.write() = Some((frame, w, h, hx, hy, rgba.to_vec()));
         Ok(())
     }
     fn set_cursor_state(&self, x: i32, y: i32, vis: bool, frame: u32) -> Result<(), KernReturn> {
-        *self.last_cursor_state.lock() = Some((x, y, vis, frame));
+        *self.last_cursor_state.write() = Some((x, y, vis, frame));
         Ok(())
     }
     fn set_gamma_table(&self, ch: u32, cnt: u32, w: u32, data: &[u8]) -> Result<(), KernReturn> {
-        *self.last_gamma.lock() = Some((ch, cnt, w, data.len()));
+        *self.last_gamma.write() = Some((ch, cnt, w, data.len()));
         Ok(())
     }
     fn set_clut(&self, start: u32, opts: u32, entries: &[IoColorEntry]) -> Result<(), KernReturn> {
-        *self.last_clut.lock() = Some((start, opts, entries.to_vec()));
+        *self.last_clut.write() = Some((start, opts, entries.to_vec()));
         Ok(())
     }
     fn extra_properties(&self, out: &mut PropMap) {

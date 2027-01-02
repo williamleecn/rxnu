@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use drv_iographics::*;
 use rio_kit::*;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::{IpcSpace, KernReturn};
 
 struct MockReclaimFbBackend {
@@ -50,15 +50,15 @@ impl FramebufferBackend for MockReclaimFbBackend {
 }
 
 struct TrackingAccelBackend {
-    allocated_ids: IrqSpinLock<Vec<u32>>,
-    freed_ids: IrqSpinLock<Vec<u32>>,
+    allocated_ids: IrqRwLock<Vec<u32>>,
+    freed_ids: IrqRwLock<Vec<u32>>,
 }
 
 impl TrackingAccelBackend {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            allocated_ids: IrqSpinLock::new(Vec::new()),
-            freed_ids: IrqSpinLock::new(Vec::new()),
+            allocated_ids: IrqRwLock::new(Vec::new()),
+            freed_ids: IrqRwLock::new(Vec::new()),
         })
     }
 }
@@ -92,7 +92,7 @@ impl AcceleratorBackend for TrackingAccelBackend {
         bytes_per_row: u32,
         pixel_format: u32,
     ) -> Result<AccelResourceDesc, KernReturn> {
-        self.allocated_ids.lock().push(resource_id);
+        self.allocated_ids.write().push(resource_id);
         Ok(AccelResourceDesc {
             resource_id,
             kind,
@@ -111,7 +111,7 @@ impl AcceleratorBackend for TrackingAccelBackend {
     }
 
     fn free_resource(&self, resource_id: u32) -> Result<(), KernReturn> {
-        self.freed_ids.lock().push(resource_id);
+        self.freed_ids.write().push(resource_id);
         Ok(())
     }
 }
@@ -192,7 +192,7 @@ fn test_ioaccel_shared_user_client_close_frees_unreleased_resources_shmems_and_m
         &[],
     )
     .unwrap();
-    assert_eq!(*backend.freed_ids.lock(), vec![id1]);
+    assert_eq!(*backend.freed_ids.read(), vec![id1]);
 
     let (st_before, _) = call_uc(shared_uc.as_ref(), K_IOACCEL_SHARED_GET_STATE, &[], &[]).unwrap();
     assert_eq!(st_before, vec![2, 2, 2]);
@@ -203,8 +203,8 @@ fn test_ioaccel_shared_user_client_close_frees_unreleased_resources_shmems_and_m
     // Second close must be idempotent (zero duplicate `backend.free_resource` calls).
     shared_uc.client_close();
 
-    assert_eq!(*backend.allocated_ids.lock(), vec![id1, id2, id3]);
-    assert_eq!(*backend.freed_ids.lock(), vec![id1, id2, id3]);
+    assert_eq!(*backend.allocated_ids.read(), vec![id1, id2, id3]);
+    assert_eq!(*backend.freed_ids.read(), vec![id1, id2, id3]);
 
     let (st_after, _) = call_uc(shared_uc.as_ref(), K_IOACCEL_SHARED_GET_STATE, &[], &[]).unwrap();
     assert_eq!(st_after, vec![0, 0, 0]);

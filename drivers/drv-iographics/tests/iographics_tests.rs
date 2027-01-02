@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 use drv_iographics::*;
 use rio_kit::*;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::KernReturn;
 use rxnu_osserialize::{OsValue, PropMap};
 
@@ -17,10 +17,10 @@ struct MockFbBackend {
     modes: Vec<DisplayModeDesc>,
     cur_mode: AtomicI32,
     cur_depth: AtomicI32,
-    last_cursor_img: IrqSpinLock<Option<(u32, u32, u32, i16, i16, Vec<u8>)>>,
-    last_cursor_state: IrqSpinLock<Option<(i32, i32, bool, u32)>>,
-    last_gamma: IrqSpinLock<Option<(u32, u32, u32, usize)>>,
-    last_clut: IrqSpinLock<Option<(u32, u32, Vec<IoColorEntry>)>>,
+    last_cursor_img: IrqRwLock<Option<(u32, u32, u32, i16, i16, Vec<u8>)>>,
+    last_cursor_state: IrqRwLock<Option<(i32, i32, bool, u32)>>,
+    last_gamma: IrqRwLock<Option<(u32, u32, u32, usize)>>,
+    last_clut: IrqRwLock<Option<(u32, u32, Vec<IoColorEntry>)>>,
     edid: Option<Vec<u8>>,
 }
 
@@ -34,10 +34,10 @@ impl MockFbBackend {
             ],
             cur_mode: AtomicI32::new(1),
             cur_depth: AtomicI32::new(0),
-            last_cursor_img: IrqSpinLock::new(None),
-            last_cursor_state: IrqSpinLock::new(None),
-            last_gamma: IrqSpinLock::new(None),
-            last_clut: IrqSpinLock::new(None),
+            last_cursor_img: IrqRwLock::new(None),
+            last_cursor_state: IrqRwLock::new(None),
+            last_gamma: IrqRwLock::new(None),
+            last_clut: IrqRwLock::new(None),
             edid,
         })
     }
@@ -80,19 +80,19 @@ impl FramebufferBackend for MockFbBackend {
         hy: i16,
         rgba: &[u8],
     ) -> Result<(), KernReturn> {
-        *self.last_cursor_img.lock() = Some((frame, w, h, hx, hy, rgba.to_vec()));
+        *self.last_cursor_img.write() = Some((frame, w, h, hx, hy, rgba.to_vec()));
         Ok(())
     }
     fn set_cursor_state(&self, x: i32, y: i32, vis: bool, frame: u32) -> Result<(), KernReturn> {
-        *self.last_cursor_state.lock() = Some((x, y, vis, frame));
+        *self.last_cursor_state.write() = Some((x, y, vis, frame));
         Ok(())
     }
     fn set_gamma_table(&self, ch: u32, cnt: u32, w: u32, data: &[u8]) -> Result<(), KernReturn> {
-        *self.last_gamma.lock() = Some((ch, cnt, w, data.len()));
+        *self.last_gamma.write() = Some((ch, cnt, w, data.len()));
         Ok(())
     }
     fn set_clut(&self, start: u32, opts: u32, entries: &[IoColorEntry]) -> Result<(), KernReturn> {
-        *self.last_clut.lock() = Some((start, opts, entries.to_vec()));
+        *self.last_clut.write() = Some((start, opts, entries.to_vec()));
         Ok(())
     }
     fn extra_properties(&self, out: &mut PropMap) {
@@ -195,13 +195,13 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
     let cursor_px = vec![0xAAu8; 16 * 16 * 4];
     fb.write_shmem_cursor_frame(1, 16, 16, 4, 5, &cursor_px).unwrap();
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_NEW_CURSOR, &[0, 1, 0], &[]).unwrap();
-    let got_cur = backend.last_cursor_img.lock().clone().unwrap();
+    let got_cur = backend.last_cursor_img.read().clone().unwrap();
     assert_eq!((got_cur.0, got_cur.1, got_cur.2, got_cur.3, got_cur.4), (1, 16, 16, 4, 5));
     assert_eq!(got_cur.5, cursor_px);
 
     let gamma_bytes = vec![0x11u8; 3 * 256 * 2];
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_GAMMA_TABLE, &[3, 256, 10, 0, 1], &gamma_bytes).unwrap();
-    assert_eq!(*backend.last_gamma.lock(), Some((3, 256, 10, 1536)));
+    assert_eq!(*backend.last_gamma.read(), Some((3, 256, 10, 1536)));
     assert_eq!(
         call_uc(uc.as_ref(), K_IOFB_EXT_SET_GAMMA_TABLE, &[2, 256, 10, 0, 1], &gamma_bytes),
         Err(KernReturn::IoBadArgument)
@@ -211,7 +211,7 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
 
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_VISIBLE, &[0], &[]).unwrap();
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_CURSOR_POSITION, &[320, 240, 1], &[]).unwrap();
-    assert_eq!(*backend.last_cursor_state.lock(), Some((320, 240, false, 1)));
+    assert_eq!(*backend.last_cursor_state.read(), Some((320, 240, false, 1)));
 
     call_uc(uc.as_ref(), K_IOFB_EXT_ACKNOWLEDGE_NOTIFICATION, &[], &[]).unwrap();
     call_uc(uc.as_ref(), K_IOFB_EXT_ACKNOWLEDGE_NOTIFICATION, &[0x10, 0, 0], &[]).unwrap();
@@ -234,7 +234,7 @@ fn test_iofb_all_21_selectors_and_wire_layouts() {
         clut_raw.extend_from_slice(&e.encode());
     }
     call_uc(uc.as_ref(), K_IOFB_EXT_SET_CLUT_WITH_ENTRIES, &[0, 1], &clut_raw).unwrap();
-    assert_eq!(backend.last_clut.lock().as_ref().unwrap().2, entries);
+    assert_eq!(backend.last_clut.read().as_ref().unwrap().2, entries);
 
     let timing_in = DisplayModeDesc::simple_32bpp(2, 1920, 1080, 60).to_detailed_timing_v2();
     let timing_out = call_uc(uc.as_ref(), K_IOFB_EXT_VALIDATE_DETAILED_TIMING, &[], &timing_in.encode()).unwrap().1;

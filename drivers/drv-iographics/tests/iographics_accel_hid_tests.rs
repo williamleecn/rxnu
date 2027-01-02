@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use drv_iographics::*;
 use rio_kit::*;
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::{KernReturn, PortName};
 use rxnu_mig_iokit::client_wire::*;
@@ -19,9 +19,9 @@ use rxnu_mig_iokit::*;
 use rxnu_osserialize::{encode_binary, OsValue};
 
 struct MockAccelBackend {
-    allocs: IrqSpinLock<Vec<(u32, AccelResourceKind)>>,
-    submissions: IrqSpinLock<Vec<AccelCommandSubmission>>,
-    flips: IrqSpinLock<Vec<AccelDisplayPipeFlip>>,
+    allocs: IrqRwLock<Vec<(u32, AccelResourceKind)>>,
+    submissions: IrqRwLock<Vec<AccelCommandSubmission>>,
+    flips: IrqRwLock<Vec<AccelDisplayPipeFlip>>,
     fence_seq: AtomicU64,
     flip_seq: AtomicU64,
 }
@@ -29,9 +29,9 @@ struct MockAccelBackend {
 impl MockAccelBackend {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            allocs: IrqSpinLock::new(Vec::new()),
-            submissions: IrqSpinLock::new(Vec::new()),
-            flips: IrqSpinLock::new(Vec::new()),
+            allocs: IrqRwLock::new(Vec::new()),
+            submissions: IrqRwLock::new(Vec::new()),
+            flips: IrqRwLock::new(Vec::new()),
             fence_seq: AtomicU64::new(100),
             flip_seq: AtomicU64::new(500),
         })
@@ -66,7 +66,7 @@ impl AcceleratorBackend for MockAccelBackend {
         bytes_per_row: u32,
         pixel_format: u32,
     ) -> Result<AccelResourceDesc, KernReturn> {
-        self.allocs.lock().push((resource_id, kind));
+        self.allocs.write().push((resource_id, kind));
         let iosurface_id = match kind {
             AccelResourceKind::IoSurface(sid) => Some(sid),
             _ => None,
@@ -85,11 +85,11 @@ impl AcceleratorBackend for MockAccelBackend {
         })
     }
     fn submit_command_buffer(&self, sub: &AccelCommandSubmission) -> Result<u64, KernReturn> {
-        self.submissions.lock().push(sub.clone());
+        self.submissions.write().push(sub.clone());
         Ok(self.fence_seq.fetch_add(1, Ordering::AcqRel))
     }
     fn display_pipe_flip(&self, flip: &AccelDisplayPipeFlip) -> Result<u64, KernReturn> {
-        self.flips.lock().push(*flip);
+        self.flips.write().push(*flip);
         Ok(self.flip_seq.fetch_add(1, Ordering::AcqRel))
     }
 }
@@ -168,7 +168,7 @@ fn test_ioaccelerator_all_connect_types_and_mig_roundtrip() {
     ).unwrap();
     let res_id = res_sc[0] as u32;
     assert_eq!((res_st.len(), read_u32_le(&res_st, 4)), (24, 1));
-    assert_eq!(backend.allocs.lock().as_slice(), &[(res_id, AccelResourceKind::IoSurface(0x42))]);
+    assert_eq!(backend.allocs.read().as_slice(), &[(res_id, AccelResourceKind::IoSurface(0x42))]);
 
     let (sh_sc, _) = call_uc(shared_uc.as_ref(), K_IOACCEL_SHARED_CREATE_SHMEM, &[8192], &[]).unwrap();
     let shmem_id = sh_sc[0] as u32;
@@ -185,7 +185,7 @@ fn test_ioaccelerator_all_connect_types_and_mig_roundtrip() {
 
     let pipe_uc = accel.new_user_client(&TaskCredentials::KERNEL_SELF, K_IOACCEL_CONNECT_DISPLAY_PIPE, None).unwrap();
     assert_eq!(call_uc(pipe_uc.as_ref(), K_IOACCEL_PIPE_SET_TRANSACTION, &[0, 0x42, 1, 0], &[]).unwrap().0, vec![500]);
-    assert_eq!(backend.flips.lock()[0].surface_id, 0x42);
+    assert_eq!(backend.flips.read()[0].surface_id, 0x42);
 
     let dev_uc = accel.new_user_client(&TaskCredentials::KERNEL_SELF, K_IOACCEL_CONNECT_DEVICE, None).unwrap();
     assert!(call_uc(dev_uc.as_ref(), K_IOACCEL_DEV_GET_NAME, &[], &[]).unwrap().1.starts_with(b"Intel UHD Graphics 630\0"));

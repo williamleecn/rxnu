@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use drv_iographics::*;
 use rio_kit::*;
 use rxnu_hal::executor::KernelExecutor;
-use rxnu_hal::sync::IrqSpinLock;
+use rxnu_hal::sync::IrqRwLock;
 use rxnu_mach::vm::MachTaskContext;
 use rxnu_mach::{KernReturn, PortName};
 use rxnu_mig_iokit::client_wire::*;
@@ -60,7 +60,7 @@ fn test_iohid_ring_pop_and_wraparound() {
 }
 
 struct DelegatingPciHidDevice {
-    hid: IrqSpinLock<Option<Arc<IoHidSystemService>>>,
+    hid: IrqRwLock<Option<Arc<IoHidSystemService>>>,
 }
 
 impl ServiceInstance for DelegatingPciHidDevice {
@@ -73,7 +73,7 @@ impl ServiceInstance for DelegatingPciHidDevice {
         connect_type: u32,
         init_props: Option<&OsValue>,
     ) -> Result<Arc<dyn UserClient>, KernReturn> {
-        let svc = self.hid.lock().clone().ok_or(KernReturn::IoUnsupported)?;
+        let svc = self.hid.read().clone().ok_or(KernReturn::IoUnsupported)?;
         svc.new_user_client(creds, connect_type, init_props)
     }
 }
@@ -91,7 +91,7 @@ fn test_iohid_nxopen_event_status_mig_2809_2862_2817_with_pci_delegator() {
     let pci_bus = RegistryEntry::new("PCI", "AppleACPIPCI", PropMap::new());
     RegistryEntry::attach_child(registry.root(), Arc::clone(&pci_bus));
     let pci_hid_svc = Arc::new(DelegatingPciHidDevice {
-        hid: IrqSpinLock::new(None),
+        hid: IrqRwLock::new(None),
     });
     let pci_hid_entry = pci_bus.publish_named_child(
         "virtio-hid@0",
@@ -101,7 +101,7 @@ fn test_iohid_nxopen_event_status_mig_2809_2862_2817_with_pci_delegator() {
 
     // Publish canonical IOHIDSystem AFTER PCI + virtio-hid (reproducing production_boot order).
     let (hid_svc, hid_entry) = publish_hid_system(&registry);
-    *pci_hid_svc.hid.lock() = Some(Arc::clone(&hid_svc));
+    *pci_hid_svc.hid.write() = Some(Arc::clone(&hid_svc));
 
     // 1. IOServiceMatching("IOHIDSystem") resolves to canonical `/IOResources/IOHIDSystem` FIRST!
     let match_dict = OsValue::Dict(vec![(
